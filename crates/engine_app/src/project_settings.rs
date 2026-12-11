@@ -112,7 +112,7 @@ impl InputSettings {
     pub const PATH: &'static str = "settings/input.settings";
 
     /// The file's text with its id; lines at their defaults left out (an action's kind
-    /// always written).
+    /// and a context's priority always written so that their map entries remain).
     pub fn to_text(&self, id: AssetId) -> String {
         let mut all = String::new();
         engine_scene::write_value(Self::KIND, Self::VERSION, Some(id), self, None, &mut all);
@@ -128,7 +128,8 @@ impl InputSettings {
             let default = matches!(line, "contexts = {}" | "actions = {}")
                 || field("actions[\"")
                     .is_some_and(|f| !f.starts_with("kind ") && action.iter().any(|d| d == f))
-                || field("contexts[\"").is_some_and(|f| context.iter().any(|d| d == f));
+                || field("contexts[\"")
+                    .is_some_and(|f| !f.starts_with("priority ") && context.iter().any(|d| d == f));
             if !default {
                 out.push_str(line);
                 out.push('\n');
@@ -269,7 +270,9 @@ mod tests {
     /// The file's text: defaults left out, kinds kept, read back the same.
     #[test]
     fn input_settings_round_trip() {
-        let s = sample();
+        let mut s = sample();
+        s.contexts
+            .insert(String::from("overlay"), ContextSettings::default());
         let id = AssetId::new();
         let text = s.to_text(id);
         assert!(text.contains("actions[\"jump\"].kind = Button"), "{text}");

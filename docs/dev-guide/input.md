@@ -6,8 +6,15 @@ them. Players can rebind them; your code does not change.
 
 ## 1. Define actions
 
-**In the project** (no code): `settings/input.settings` holds the actions, each with its
-bindings by context. A game that sets no map in code takes it at start:
+In the editor, open **Project: Settings…** from the command palette. The **Input** page
+edits contexts, actions, deadzones and bindings. Select a context and an action, then type
+a binding in the field or click **Listen** and press the control. For a keyboard axis, press
+the requested buttons in order. A stick can bind a 2D action directly. Escape cancels listening.
+
+Edits, undo and redo save to `settings/input.settings`. Play reads the saved map when it
+starts. A map supplied through `PlayerSettings::input` takes precedence.
+
+The file holds the actions and their bindings by context.
 
 ```text
 [input version=1 id=…]

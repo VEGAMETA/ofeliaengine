@@ -36,16 +36,17 @@ impl Game for Jumps {
 }
 
 fn space(player: &mut Player, pressed: bool) {
+    keyboard(player, Key::Space, pressed);
+}
+
+fn keyboard(player: &mut Player, key: Key, pressed: bool) {
     player
         .world_mut()
         .resource_mut::<Input>()
         .unwrap()
         .handle(&InputEvent {
             time: Instant::now(),
-            kind: EventKind::Key {
-                key: Key::Space,
-                pressed,
-            },
+            kind: EventKind::Key { key, pressed },
         });
 }
 
@@ -135,5 +136,27 @@ fn the_projects_input_settings_make_the_map() {
     space(&mut player, true);
     player.frame(&mut game).unwrap();
     assert_eq!(game.just_pressed, 1, "{game:?}");
+
+    // The editor's next Play reads the saved binding into the player it already has.
+    let path = dir.join(InputSettings::PATH);
+    file.actions
+        .get_mut("jump")
+        .unwrap()
+        .bindings
+        .insert(String::from("default"), vec![String::from("KeyJ")]);
+    std::fs::write(&path, file.to_text(engine_scene::AssetId::new())).unwrap();
+    player.reload_project_input().unwrap();
+    space(&mut player, true);
+    player.frame(&mut game).unwrap();
+    assert_eq!(game.just_pressed, 1, "{game:?}");
+    keyboard(&mut player, Key::KeyJ, true);
+    player.frame(&mut game).unwrap();
+    assert_eq!(game.just_pressed, 2, "{game:?}");
+
+    std::fs::write(&path, "broken input file").unwrap();
+    assert!(player.reload_project_input().is_err());
+    let held = game.held;
+    player.frame(&mut game).unwrap();
+    assert_eq!(game.held, held + 1);
     let _ = std::fs::remove_dir_all(&dir);
 }

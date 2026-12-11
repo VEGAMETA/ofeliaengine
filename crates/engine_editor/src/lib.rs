@@ -42,6 +42,7 @@ pub mod paint;
 mod palette;
 mod prefabs;
 mod profile;
+mod project_input;
 mod script;
 mod session;
 mod sheet;
