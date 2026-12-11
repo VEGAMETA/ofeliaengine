@@ -132,7 +132,8 @@ use std::sync::Mutex;
 /// `b2DestroyWorld` change without locking; creating or destroying worlds on several
 /// threads at once (parallel tests, editor previews) takes turns here. Stepping
 /// different worlds concurrently is safe: each step touches only its own world.
-static WORLDS: Mutex<()> = Mutex::new(());
+/// The counter gives each Rust world a new identity even when Box2D reuses a slot.
+static WORLDS: Mutex<u64> = Mutex::new(0);
 
 /// How a body moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +148,10 @@ pub enum BodyKind {
 
 /// A body handle. Stale handles (destroyed bodies) are detected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BodyId(u64);
+pub struct BodyId {
+    raw: u64,
+    world: u64,
+}
 
 /// A collision shape, centred on the body's origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -350,6 +354,7 @@ impl std::error::Error for Physics2dError {}
 /// A Box2D world.
 pub struct World2d {
     id: u32,
+    owner: u64,
     /// Begin-contact pairs of the last step.
     contacts: Vec<ContactBegin>,
     /// Raw pairs from the shim (reused).
@@ -369,13 +374,15 @@ impl World2d {
     /// An empty world with the given gravity (metres per second squared; Box2D's
     /// default is (0, -10)).
     pub fn new(gravity: Vec2) -> Self {
-        let _guard = WORLDS
+        let mut worlds = WORLDS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *worlds = worlds.wrapping_add(1);
         // SAFETY: plain creation; destroyed in `drop`.
         let id = unsafe { ffi::e2d_world_create(gravity.x, gravity.y) };
         Self {
             id,
+            owner: *worlds,
             contacts: Vec::new(),
             raw: Vec::new(),
             query_hits: RefCell::new((Vec::new(), Vec::new())),
@@ -392,13 +399,31 @@ impl World2d {
             BodyKind::Dynamic => 2,
         };
         // SAFETY: the world is alive.
-        BodyId(unsafe { ffi::e2d_body_create(self.id, kind, position.x, position.y, angle) })
+        let raw = unsafe { ffi::e2d_body_create(self.id, kind, position.x, position.y, angle) };
+        self.body_id(raw)
+    }
+
+    fn body_id(&self, raw: u64) -> BodyId {
+        BodyId {
+            raw,
+            world: self.owner,
+        }
+    }
+
+    fn ignored_body(&self, filter: QueryFilter2d) -> u64 {
+        filter
+            .ignore
+            .filter(|body| body.world == self.owner)
+            .map_or(0, |body| body.raw)
     }
 
     fn check(&self, body: BodyId) -> Result<u64, Physics2dError> {
-        // SAFETY: validity check on any id value (Box2D checks the world and generation).
-        if unsafe { ffi::e2d_body_valid(body.0) } != 0 {
-            Ok(body.0)
+        if body.world != self.owner {
+            return Err(Physics2dError::InvalidBody);
+        }
+        // SAFETY: the handle belongs to this world. Box2D checks the body generation.
+        if unsafe { ffi::e2d_body_valid(body.raw) } != 0 {
+            Ok(body.raw)
         } else {
             Err(Physics2dError::InvalidBody)
         }
@@ -500,7 +525,7 @@ impl World2d {
                 out.extend((0..count).map(|i| {
                     let h = &hits[i * 5..i * 5 + 5];
                     Hit2d {
-                        body: BodyId(bodies[i]),
+                        body: self.body_id(bodies[i]),
                         fraction: h[0],
                         point: Vec2::new(h[1], h[2]),
                         normal: Vec2::new(h[3], h[4]),
@@ -519,8 +544,8 @@ impl World2d {
         let tail = &mut hits[start..];
         tail.sort_unstable_by(|a, b| {
             a.body
-                .0
-                .cmp(&b.body.0)
+                .raw
+                .cmp(&b.body.raw)
                 .then(a.fraction.total_cmp(&b.fraction))
         });
         let mut end = start;
@@ -534,7 +559,7 @@ impl World2d {
         hits[start..].sort_unstable_by(|a, b| {
             a.fraction
                 .total_cmp(&b.fraction)
-                .then(a.body.0.cmp(&b.body.0))
+                .then(a.body.raw.cmp(&b.body.raw))
         });
     }
 
@@ -568,7 +593,7 @@ impl World2d {
         closest: bool,
         out: &mut Vec<Hit2d>,
     ) {
-        let ignore = filter.ignore.map_or(0, |b| b.0);
+        let ignore = self.ignored_body(filter);
         self.cast(closest, out, |hits, bodies, capacity, closest| {
             // SAFETY: the world is alive; the buffers hold `capacity` hits.
             unsafe {
@@ -635,7 +660,7 @@ impl World2d {
         let Some((kind, a, b)) = shape.raw() else {
             return;
         };
-        let ignore = filter.ignore.map_or(0, |b| b.0);
+        let ignore = self.ignored_body(filter);
         self.cast(closest, out, |hits, bodies, capacity, closest| {
             // SAFETY: the world is alive; the buffers hold `capacity` hits.
             unsafe {
@@ -673,7 +698,7 @@ impl World2d {
         let Some((kind, a, b)) = shape.raw() else {
             return;
         };
-        let ignore = filter.ignore.map_or(0, |b| b.0);
+        let ignore = self.ignored_body(filter);
         let start = out.len();
         let mut buffers = self.query_hits.borrow_mut();
         let bodies = &mut buffers.1;
@@ -697,12 +722,12 @@ impl World2d {
             }
             .max(0) as usize;
             if count <= capacity {
-                out.extend(bodies[..count].iter().map(|&b| BodyId(b)));
+                out.extend(bodies[..count].iter().map(|&body| self.body_id(body)));
                 break;
             }
             bodies.resize(count.next_power_of_two().max(16), 0);
         }
-        out[start..].sort_unstable_by_key(|b| b.0);
+        out[start..].sort_unstable_by_key(|body| body.raw);
         let mut end = start;
         for i in start..out.len() {
             if end == start || out[end - 1] != out[i] {
@@ -747,7 +772,7 @@ impl World2d {
         mover.position = Vec2::new(out[0], out[1]);
         mover.velocity = Vec2::new(out[2], out[3]);
         mover.ground = (out[10] != 0.0).then(|| Ground2d {
-            body: BodyId(ground_body),
+            body: self.body_id(ground_body),
             normal: Vec2::new(out[4], out[5]),
             point: Vec2::new(out[6], out[7]),
             velocity: Vec2::new(out[8], out[9]),
@@ -771,8 +796,14 @@ impl World2d {
                 self.contacts.clear();
                 self.contacts
                     .extend(self.raw[..count * 2].chunks_exact(2).map(|p| ContactBegin {
-                        a: BodyId(p[0]),
-                        b: BodyId(p[1]),
+                        a: BodyId {
+                            raw: p[0],
+                            world: self.owner,
+                        },
+                        b: BodyId {
+                            raw: p[1],
+                            world: self.owner,
+                        },
                     }));
                 break;
             }
