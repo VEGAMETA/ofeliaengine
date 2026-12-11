@@ -2499,6 +2499,7 @@ fn project_input(
             (Page::Input, "Input"),
             (Page::Physics, "Physics"),
             (Page::Navigation, "Navigation"),
+            (Page::Lighting, "Lighting"),
         ] {
             if project_button(ui, label, label, page.page == selected, p) {
                 request.button = Some(Edit::Page(selected));
@@ -2510,6 +2511,7 @@ fn project_input(
                 Page::Input => Edit::Reload,
                 Page::Physics => Edit::Physics(crate::project_physics::Edit::Reload),
                 Page::Navigation => Edit::Navigation(crate::navigation::Edit::Reload),
+                Page::Lighting => Edit::Lighting(crate::lighting::Edit::Reload),
             });
         }
     });
@@ -2519,6 +2521,10 @@ fn project_input(
     }
     if page.page == Page::Navigation {
         project_navigation(ui, &page.navigation, p, request);
+        return;
+    }
+    if page.page == Page::Lighting {
+        project_lighting(ui, &page.lighting, p, request);
         return;
     }
     ui.row(
@@ -2601,6 +2607,58 @@ fn project_input(
                     project_action(ui, page, p, request);
                 },
             );
+        },
+    );
+}
+
+fn project_lighting(
+    ui: &mut Ui,
+    page: &crate::lighting::ProjectLighting,
+    p: &Palette,
+    request: &mut crate::project_input::Edits,
+) {
+    use crate::lighting::{Edit, Group};
+    use crate::project_input::Edit::Lighting;
+
+    ui.container(
+        "lighting page",
+        Style {
+            background: Some(p.dock),
+            direction: Direction::Column,
+            padding: [12.0; 4],
+            gap: 7.0,
+            scroll: true,
+            clip: true,
+            ..Style::fill()
+        },
+        |ui| {
+            if !page.error.is_empty() {
+                text(ui, "lighting error", &page.error, TEXT, p.warning);
+            }
+            for ((group, label), fields) in Group::ALL.into_iter().zip(&page.fields) {
+                ui.push_id(group as u64);
+                if project_button(ui, "include", label, !fields.is_empty(), p) {
+                    request.button = Some(Lighting(Edit::Toggle(group)));
+                }
+                if group == Group::Exposure
+                    && !fields.is_empty()
+                    && project_button(
+                        ui,
+                        "automatic",
+                        "Automatic Exposure",
+                        page.automatic_exposure(),
+                        p,
+                    )
+                {
+                    request.button = Some(Lighting(Edit::AutomaticExposure));
+                }
+                for field in fields {
+                    if project_field(ui, field.path, field.label, &field.value, field.unit, p) {
+                        request.field = Some(Lighting(Edit::Value(field.path)));
+                    }
+                }
+                ui.pop_id();
+            }
         },
     );
 }

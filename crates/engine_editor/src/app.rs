@@ -15008,6 +15008,7 @@ impl Editor {
                 page.edit(crate::project_input::Edit::Reload, "");
                 page.physics.edit(crate::project_physics::Edit::Reload, "");
                 page.navigation.edit(crate::navigation::Edit::Reload, "");
+                page.lighting.edit(crate::lighting::Edit::Reload, "");
             }
             page.opened = true;
             page.active = true;

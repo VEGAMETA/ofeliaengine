@@ -23,6 +23,7 @@ pub(crate) enum Page {
     Input,
     Physics,
     Navigation,
+    Lighting,
 }
 
 /// What a control in the project settings tab asked for.
@@ -33,6 +34,7 @@ pub(crate) enum Edit {
     Page(Page),
     Physics(crate::project_physics::Edit),
     Navigation(crate::navigation::Edit),
+    Lighting(crate::lighting::Edit),
     Context(String),
     Action(String),
     AddContext,
@@ -73,6 +75,7 @@ pub(crate) struct ProjectSettings {
     pub(crate) page: Page,
     pub(crate) physics: ProjectPhysics,
     pub(crate) navigation: crate::navigation::ProjectNavigation,
+    pub(crate) lighting: crate::lighting::ProjectLighting,
     pub(crate) settings: InputSettings,
     pub(crate) context: String,
     pub(crate) action: String,
@@ -101,6 +104,7 @@ impl ProjectSettings {
             page: Page::Input,
             physics: ProjectPhysics::open(root),
             navigation: crate::navigation::ProjectNavigation::open(root),
+            lighting: crate::lighting::ProjectLighting::open(root),
             settings,
             context: DEFAULT.into(),
             action: String::new(),
@@ -146,6 +150,10 @@ impl ProjectSettings {
             }
             Edit::Navigation(edit) => {
                 self.navigation.edit(edit, value);
+                return;
+            }
+            Edit::Lighting(edit) => {
+                self.lighting.edit(edit, value);
                 return;
             }
             _ => {}
@@ -342,6 +350,10 @@ impl ProjectSettings {
         }
         if self.page == Page::Navigation {
             self.navigation.history(undo);
+            return;
+        }
+        if self.page == Page::Lighting {
+            self.lighting.history(undo);
             return;
         }
         self.listening = None;

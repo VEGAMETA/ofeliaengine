@@ -64,28 +64,6 @@ Unreal).
 4. Physics: gravity, tick, steps and named layers with a matrix now (а), or layers later (б)?
 5. Lighting: per scene with project defaults (а) or project-wide (б)?
 
-## As built (S6)
-
-New Scene reads `settings/lighting.settings` and creates ordinary scene entities
-for the configured defaults. Each section is optional.
-
-```text
-[lighting version=1]
-
-sun.color = (3, 3, 3)
-sun.ambient = (0.03, 0.03, 0.03)
-sun.rotation = (-45, -25, 0)
-sky.zenith = (0.12, 0.25, 0.6)
-fog.density = 0.01
-exposure.value = 1.0
-gi.spacing = 1.0
-```
-
-Sun rotation uses XYZ Euler angles in degrees. The environment entity supplies
-gradient sky radiance and height fog. Exposure belongs to the new scene's camera.
-Set `exposure.automatic = true` to use the value as compensation in EV. GI uses a
-probe volume with a center, half extents and spacing in metres.
-
 ## As built (S1, 2026-11-01): the input map in `settings/input.settings`
 
 - **Bindings as text** (`engine_input::text`): `Binding::to_text` and `Binding::parse`,
@@ -147,6 +125,29 @@ probe volume with a center, half extents and spacing in metres.
   build includes the sidecar with each reached source scene.
 - Play and project startup load the sidecar. Luau exposes `nav.closest(point)` and
   `nav.path(from, to)` with complete, partial and missing path results.
+
+## As built (S6)
+
+The Lighting page edits the optional defaults in `settings/lighting.settings`.
+New Scene reads that file and creates ordinary scene entities for the configured
+lighting.
+
+```text
+[lighting version=1]
+
+sun.color = (3, 3, 3)
+sun.ambient = (0.03, 0.03, 0.03)
+sun.rotation = (-45, -25, 0)
+sky.zenith = (0.12, 0.25, 0.6)
+fog.density = 0.01
+exposure.value = 1.0
+gi.spacing = 1.0
+```
+
+Sun rotation uses XYZ Euler angles in degrees. The environment entity supplies
+gradient sky radiance and height fog. Exposure belongs to the new scene's camera.
+Set `exposure.automatic = true` to use the value as compensation in EV. GI uses a
+probe volume with a center, half extents and spacing in metres.
 
 ## As built (S2, 2026-12-11)
 
