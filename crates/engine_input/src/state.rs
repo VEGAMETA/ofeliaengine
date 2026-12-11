@@ -1,10 +1,11 @@
 //! Turning input events into action states, per simulation tick and per rendered frame.
 
+use crate::capture::{AXIS_THRESHOLD, Capture};
 use crate::device::{
-    EventKind, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GamepadAxis, InputEvent, KEY_COUNT,
+    EventKind, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GamepadAxis, InputEvent, KEY_COUNT, Key,
     MAX_GAMEPADS, MouseButton,
 };
-use crate::map::{ActionId, ActionKind, Binding, ButtonSource, ContextId, InputMap};
+use crate::map::{ActionId, ActionKind, Binding, ButtonSource, ContextId, InputMap, Modifiers};
 use std::time::Instant;
 
 /// Fixed-point scale of action values: 16 fractional bits. Values are quantized when
@@ -31,6 +32,15 @@ const RAW_WHEEL_DOWN: usize = RAW_WHEEL_UP + 1;
 const RAW_BITS: usize = RAW_WHEEL_DOWN + 1;
 
 const _: () = assert!(KEY_COUNT <= 128 && GAMEPAD_BUTTON_COUNT <= 16);
+
+const CHORD_KEYS: [Key; 6] = [
+    Key::ControlLeft,
+    Key::ControlRight,
+    Key::ShiftLeft,
+    Key::ShiftRight,
+    Key::AltLeft,
+    Key::AltRight,
+];
 
 #[derive(Clone, Copy)]
 struct Bits<const W: usize>([u64; W]);
@@ -352,6 +362,7 @@ pub struct Input {
     /// Per binding: the slots it reads.
     binding_slots: Vec<SlotBits>,
     filter: DeviceFilter,
+    capture: Option<Capture>,
     down: RawBits,
     axes: [[f32; GAMEPAD_AXIS_COUNT]; MAX_GAMEPADS],
     tick: Interval,
@@ -460,6 +471,7 @@ impl Input {
             context_slots: Vec::new(),
             binding_slots: Vec::new(),
             filter: DeviceFilter::ALL,
+            capture: None,
             down: RawBits::default(),
             axes: [[0.0; GAMEPAD_AXIS_COUNT]; MAX_GAMEPADS],
             tick: Interval::new(),
@@ -563,10 +575,48 @@ impl Input {
         self.filter
     }
 
+    /// Starts capturing the next binding of `kind` from the enabled devices. A button can
+    /// be a chord, a 1D axis takes two buttons or an analog axis, and a 2D axis takes four
+    /// buttons (up, down, left, right) or a stick. Escape and loss of focus cancel capture.
+    ///
+    /// ```
+    /// use engine_input::{ActionKind, Binding, EventKind, Input, InputEvent, InputMap, Key};
+    /// let mut input = Input::new(InputMap::new());
+    /// input.start_binding_capture(ActionKind::Button);
+    /// input.handle(&InputEvent {
+    ///     time: std::time::Instant::now(),
+    ///     kind: EventKind::Key { key: Key::Space, pressed: true },
+    /// });
+    /// assert_eq!(input.take_captured_binding(), Some(Binding::button(Key::Space)));
+    /// ```
+    pub fn start_binding_capture(&mut self, kind: ActionKind) {
+        self.capture = Some(Capture::new(kind));
+    }
+
+    /// Whether the capture is still waiting for a binding.
+    pub fn capturing_binding(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(|capture| capture.binding.is_none())
+    }
+
+    /// Takes the captured binding once it is ready. Leaves an unfinished capture active.
+    pub fn take_captured_binding(&mut self) -> Option<Binding> {
+        let binding = self.capture.as_ref()?.binding?;
+        self.capture = None;
+        Some(binding)
+    }
+
+    /// Ends capture and clears any pending result.
+    pub fn cancel_binding_capture(&mut self) {
+        self.capture = None;
+    }
+
     /// Releases every key, button and stick: what the devices can no longer report once
     /// the window loses the focus (the player calls it then), so nothing stays held.
     /// Presses latched since the last sample are still seen by it.
     pub fn release_all(&mut self) {
+        self.cancel_binding_capture();
         for bit in 0..RAW_BITS {
             self.down.set(bit, false);
         }
@@ -583,6 +633,9 @@ impl Input {
 
     /// Applies one event. Call it for every event, in order, before sampling.
     pub fn handle(&mut self, event: &InputEvent) {
+        if self.capturing_binding() {
+            self.capture_event(event.kind);
+        }
         match event.kind {
             EventKind::Key { key, pressed } if self.filter.keyboard => {
                 self.press(key as usize, pressed, event.time);
@@ -629,6 +682,59 @@ impl Input {
                 self.axes[pad as usize] = [0.0; GAMEPAD_AXIS_COUNT];
             }
             _ => {}
+        }
+    }
+
+    fn capture_event(&mut self, event: EventKind) {
+        let modifiers = Modifiers::from_keys(
+            CHORD_KEYS
+                .into_iter()
+                .filter(|&key| self.down.get(key as usize)),
+        );
+        let button = match event {
+            EventKind::Key { key, pressed: true }
+                if self.filter.keyboard && !self.down.get(key as usize) =>
+            {
+                if key == Key::Escape {
+                    self.cancel_binding_capture();
+                    return;
+                }
+                if CHORD_KEYS.contains(&key) {
+                    return;
+                }
+                key.into()
+            }
+            EventKind::MouseButton {
+                button,
+                pressed: true,
+            } if self.filter.mouse && !self.down.get(RAW_MOUSE + button as usize) => button.into(),
+            EventKind::Wheel { y, .. } if self.filter.mouse && y > 0.0 => ButtonSource::WheelUp,
+            EventKind::Wheel { y, .. } if self.filter.mouse && y < 0.0 => ButtonSource::WheelDown,
+            EventKind::GamepadButton {
+                pad,
+                button,
+                pressed: true,
+            } if self.pad_allowed(pad)
+                && !self.down.get(RAW_PAD + pad as usize * 16 + button as usize) =>
+            {
+                button.into()
+            }
+            EventKind::GamepadAxis { pad, axis, value } if self.pad_allowed(pad) => {
+                let previous = self.axes[pad as usize][axis as usize];
+                let crossed = (value >= AXIS_THRESHOLD && previous < AXIS_THRESHOLD)
+                    || (value <= -AXIS_THRESHOLD && previous > -AXIS_THRESHOLD);
+                if value.is_finite()
+                    && crossed
+                    && let Some(capture) = self.capture.as_mut()
+                {
+                    capture.axis(axis, value, modifiers);
+                }
+                return;
+            }
+            _ => return,
+        };
+        if let Some(capture) = self.capture.as_mut() {
+            capture.button(button, modifiers);
         }
     }
 

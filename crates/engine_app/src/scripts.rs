@@ -2936,6 +2936,17 @@ fn install(lua: &Lua) -> mlua::Result<()> {
         // SAFETY: C functions of the fast path's, which check their arguments.
         input.set(name, unsafe { lua.create_c_function(f)? })?;
     }
+    input.set("listen", lua.create_function(input_listen)?)?;
+    // SAFETY: the C function checks that a stage is open before reading its world.
+    input.set("take_binding", unsafe {
+        lua.create_c_function(script_views::input_take_binding)?
+    })?;
+    input.set("cancel_listen", lua.create_function(input_cancel_listen)?)?;
+    input.set("rebind", lua.create_function(input_rebind)?)?;
+    input.set(
+        "reset",
+        lua.create_function(|lua, ()| change_input(lua, crate::input_user::reset))?,
+    )?;
     globals.set("input", input)?;
     // The world's generator (ADR 0114 §4), C functions too.
     let random = lua.create_table()?;
@@ -3107,6 +3118,68 @@ fn declare_component(
     };
     loading.declared.push((name, table.clone(), list));
     Ok(table)
+}
+
+/// A menu changes local input settings once, even when the network replays a tick.
+fn change_input(
+    lua: &Lua,
+    change: impl FnOnce(&mut World) -> Result<(), String>,
+) -> mlua::Result<(bool, Option<String>)> {
+    // SAFETY: the host's world for this stage (`world_ptr`), used within this callback only.
+    let world = unsafe { &mut *world_ptr(lua)? };
+    if engine_net::Resimulating::now(world) {
+        return Ok((
+            false,
+            Some("Input settings are local to the current frame".into()),
+        ));
+    }
+    Ok(match change(world) {
+        Ok(()) => (true, None),
+        Err(error) => (false, Some(error)),
+    })
+}
+
+fn input_listen(lua: &Lua, action: mlua::LuaString) -> mlua::Result<(bool, Option<String>)> {
+    let action = action.to_str()?;
+    change_input(lua, |world| {
+        let input = world
+            .resource_mut::<engine_input::Input>()
+            .ok_or("The player has no input map")?;
+        let id = input
+            .map()
+            .action(&action)
+            .ok_or_else(|| format!("No input action {action:?}"))?;
+        let kind = input.map().action_kind(id);
+        input.start_binding_capture(kind);
+        Ok(())
+    })
+}
+
+fn input_cancel_listen(lua: &Lua, (): ()) -> mlua::Result<()> {
+    // SAFETY: the host's world for this stage (`world_ptr`), used within this callback only.
+    let world = unsafe { &mut *world_ptr(lua)? };
+    if !engine_net::Resimulating::now(world)
+        && let Some(input) = world.resource_mut::<engine_input::Input>()
+    {
+        input.cancel_binding_capture();
+    }
+    Ok(())
+}
+
+fn input_rebind(
+    lua: &Lua,
+    (action, text, index): (mlua::LuaString, mlua::LuaString, Option<usize>),
+) -> mlua::Result<(bool, Option<String>)> {
+    let action = action.to_str()?;
+    let text = text.to_str()?;
+    change_input(lua, |world| {
+        let index = index
+            .unwrap_or(1)
+            .checked_sub(1)
+            .ok_or("Binding indices start at 1")?;
+        let binding = engine_input::Binding::parse(&text)?;
+        crate::input_user::rebind(world, &action, index, binding)
+    })
 }
 
 /// `audio.play(sound, bus?)` (ADR 0114 §4): an entity playing `sound` once as it is (no
@@ -5686,6 +5759,85 @@ return Spawner
         scripts.vm.lua().gc_collect().unwrap();
         drop(scripts);
         assert_eq!(script_views::dead_refs(), 0, "nothing left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_script_menu_captures_saves_and_resets_a_binding() {
+        use engine_input::{Binding, EventKind, Input, InputEvent, InputMap, Key};
+
+        let dir = project(
+            "rebind-menu",
+            &[(
+                "rebind.luau",
+                r#"local Menu = component("RebindMenu", { phase = 0 })
+function Menu.on_frame(self)
+    if self.phase == 0 then
+        assert(input.listen("jump"))
+        local binding, pending = input.take_binding()
+        assert(binding == nil and pending)
+    elseif self.phase == 1 then
+        local binding, pending = input.take_binding()
+        assert(binding == "KeyF" and not pending)
+        assert(input.take_binding() == nil)
+        assert(input.rebind("jump", binding))
+        local ok, reason = input.rebind("jump", "KeyC", 1)
+        assert(not ok and reason:find("already drives"))
+    elseif self.phase == 2 then
+        assert(input.listen("jump"))
+        input.cancel_listen()
+        local binding, pending = input.take_binding()
+        assert(binding == nil and not pending)
+        assert(input.reset())
+    end
+    self.phase += 1
+end
+return Menu
+"#,
+            )],
+        );
+        let folder = dir.join("saves");
+        let mut world = World::new();
+        let mut scripts = load(&dir, &mut world);
+        let mut map = InputMap::new();
+        let jump = map.add_button("jump").unwrap();
+        let crouch = map.add_button("crouch").unwrap();
+        map.bind(jump, Binding::button(Key::Space)).unwrap();
+        map.bind(crouch, Binding::button(Key::KeyC)).unwrap();
+        crate::input_user::PlayerBindings::install(&mut world, &folder, map.clone());
+        let menu = world.spawn((Transform::IDENTITY,));
+        scripts.add(&mut world, menu, "RebindMenu");
+
+        scripts.frame(&mut world, 0.016, 0.5);
+        assert!(world.resource::<Input>().unwrap().capturing_binding());
+        world.resource_mut::<Input>().unwrap().handle(&InputEvent {
+            time: std::time::Instant::now(),
+            kind: EventKind::Key {
+                key: Key::KeyF,
+                pressed: true,
+            },
+        });
+        scripts.frame(&mut world, 0.016, 0.5);
+        let saved = std::fs::read_to_string(folder.join("input.user")).unwrap();
+        assert!(saved.contains("KeyF"), "{saved}");
+        let binding = |world: &World| {
+            *world
+                .resource::<Input>()
+                .unwrap()
+                .map()
+                .bindings(jump)
+                .next()
+                .unwrap()
+                .1
+        };
+        assert_eq!(binding(&world), Binding::button(Key::KeyF));
+
+        scripts.frame(&mut world, 0.016, 0.5);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        assert_eq!(read_f32(&world, &scripts, menu, "RebindMenu", "phase"), 3.0);
+        assert_eq!(binding(&world), Binding::button(Key::Space));
+        crate::input_user::PlayerBindings::install(&mut world, &folder, map);
+        assert_eq!(binding(&world), Binding::button(Key::Space));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

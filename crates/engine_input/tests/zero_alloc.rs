@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used)]
 
 use engine_input::{
-    ActionState, Binding, EventKind, GamepadAxis, GamepadButton, Input, InputEvent, InputMap, Key,
-    MouseButton, Stick,
+    ActionKind, ActionState, Binding, EventKind, GamepadAxis, GamepadButton, Input, InputEvent,
+    InputMap, Key, MouseButton, Stick,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -125,9 +125,20 @@ fn steady_state_frames_do_not_allocate() {
         frame(n, &mut input);
     }
     let allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
+    let before_capture = ALLOCATIONS.load(Ordering::Relaxed);
+    for n in 500..950 {
+        input.start_binding_capture(ActionKind::Axis2d);
+        frame(n, &mut input);
+        std::hint::black_box(input.take_captured_binding());
+    }
+    let capture_allocations = ALLOCATIONS.load(Ordering::Relaxed) - before_capture;
     COUNTING.with(|c| c.set(false));
     assert_eq!(
         allocations, 0,
         "{allocations} heap allocations in 450 steady-state frames"
+    );
+    assert_eq!(
+        capture_allocations, 0,
+        "{capture_allocations} heap allocations in 450 frames with binding capture"
     );
 }

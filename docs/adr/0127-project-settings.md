@@ -110,3 +110,27 @@ Unreal).
   external edit is detected before writing and can be loaded through **Reload**. Contexts
   with all defaults keep their entry when saved.
 - Starting Play reloads the authored map. A map the game supplies in code keeps precedence.
+
+## As built (S3, 2026-12-11)
+
+- The player loads `input.user` from its save folder over the authored map at startup.
+  Play reloads both files when it builds the map from the project. Removing the project
+  map from a session leaves the saved overrides available for a later Play.
+- An override identifies the action, context, original binding and its occurrence.
+  Reordering the authored bindings keeps it associated with the same control. Missing
+  or conflicting overrides are reported and skipped. A valid group of exchanged
+  controls can be restored together.
+- The Rust API is `engine_app::input_user::rebind` and `reset`. Luau uses `input.rebind`
+  and `input.reset`. A successful edit replaces `input.user` atomically and updates the
+  live map. There is a write lock, and the snapshot is checked before a write so a
+  second running game cannot overwrite a newer profile from an older snapshot.
+- The game can capture a binding with `Input::start_binding_capture` or `input.listen`.
+  Capture uses new presses and stick movement, with a threshold of 0.6 on analog axes.
+  Escape and loss of focus cancel. The game can take the result once or cancel it
+  explicitly. The Rust event path and the Luau polling path have allocation tests.
+
+The capture follows the existing S2 control conventions. Cancel controls and an analog
+threshold also appear in Unity's input rebinding operation. Unreal exposes an explicit
+key-selection cancellation list.
+[Unity Input System 1.4](https://docs.unity3d.com/ja/Packages/com.unity.inputsystem%401.4/api/UnityEngine.InputSystem.InputActionRebindingExtensions.RebindingOperation.html)
+[Unreal 5.5 input key selector](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/UMG/Components/UInputKeySelector?application_version=5.5)

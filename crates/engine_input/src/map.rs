@@ -84,8 +84,12 @@ impl Modifiers {
 
     /// The given keys (at most three are kept).
     pub fn of(keys: &[Key]) -> Self {
+        Self::from_keys(keys.iter().copied())
+    }
+
+    pub(crate) fn from_keys(keys: impl Iterator<Item = Key>) -> Self {
         let mut m = Self::NONE;
-        for (slot, &k) in m.keys.iter_mut().zip(keys) {
+        for (slot, k) in m.keys.iter_mut().zip(keys) {
             *slot = Some(k);
         }
         m
@@ -285,6 +289,27 @@ impl core::fmt::Display for MapError {
 
 impl std::error::Error for MapError {}
 
+/// A failed replacement in a batch passed to [`InputMap::rebind_many`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RebindError {
+    /// The zero-based position of the replacement in the batch.
+    pub replacement: usize,
+    /// Why the replacement could not be applied.
+    pub reason: MapError,
+}
+
+impl core::fmt::Display for RebindError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.reason, f)
+    }
+}
+
+impl std::error::Error for RebindError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.reason)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Action {
     pub(crate) name: String,
@@ -441,7 +466,7 @@ impl InputMap {
         action: ActionId,
         binding: Binding,
     ) -> Result<(), MapError> {
-        self.check(context, action, &binding, None)?;
+        self.check(&self.bindings, context, action, &binding, None)?;
         self.bindings.push(BoundInput {
             action,
             context,
@@ -452,6 +477,7 @@ impl InputMap {
 
     fn check(
         &self,
+        bindings: &[BoundInput],
         context: ContextId,
         action: ActionId,
         binding: &Binding,
@@ -471,7 +497,7 @@ impl InputMap {
         let mut new = Vec::new();
         binding.sources(&mut new);
         let mut old = Vec::new();
-        for (i, b) in self.bindings.iter().enumerate() {
+        for (i, b) in bindings.iter().enumerate() {
             if Some(i) == skip || b.context != context || b.action == action {
                 continue;
             }
@@ -510,31 +536,73 @@ impl InputMap {
         index: usize,
         binding: Binding,
     ) -> Result<(), MapError> {
-        let (slot, context) = self
-            .bindings
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.action == action)
-            .nth(index)
-            .map(|(i, b)| (i, b.context))
-            .ok_or(MapError::NoSuchBinding)?;
-        self.check(context, action, &binding, Some(slot))?;
+        let slot = self.binding_slot(action, index)?;
+        let context = self.bindings[slot].context;
+        self.check(&self.bindings, context, action, &binding, Some(slot))?;
         self.bindings[slot].binding = binding;
+        Ok(())
+    }
+
+    /// Replaces several existing bindings together. The index of each binding is in
+    /// [`Self::bindings`] order. Conflicts are checked against the resulting map so inputs
+    /// can be exchanged between actions.
+    ///
+    /// # Errors
+    ///
+    /// Leaves the map intact if a slot is missing or a replacement conflicts or does
+    /// not fit its action.
+    pub fn rebind_many(
+        &mut self,
+        replacements: &[(ActionId, usize, Binding)],
+    ) -> Result<(), RebindError> {
+        if replacements.is_empty() {
+            return Ok(());
+        }
+        let mut bindings = self.bindings.clone();
+        let mut slots = Vec::with_capacity(replacements.len());
+        for (replacement, &(action, index, binding)) in replacements.iter().enumerate() {
+            let slot = self
+                .binding_slot(action, index)
+                .map_err(|reason| RebindError {
+                    replacement,
+                    reason,
+                })?;
+            bindings[slot].binding = binding;
+            slots.push(slot);
+        }
+        for (replacement, slot) in slots.into_iter().enumerate() {
+            let entry = &bindings[slot];
+            self.check(
+                &bindings,
+                entry.context,
+                entry.action,
+                &entry.binding,
+                Some(slot),
+            )
+            .map_err(|reason| RebindError {
+                replacement,
+                reason,
+            })?;
+        }
+        self.bindings = bindings;
         Ok(())
     }
 
     /// Removes the `index`-th binding of `action`.
     pub fn unbind(&mut self, action: ActionId, index: usize) -> Result<(), MapError> {
-        let slot = self
-            .bindings
+        let slot = self.binding_slot(action, index)?;
+        self.bindings.remove(slot);
+        Ok(())
+    }
+
+    fn binding_slot(&self, action: ActionId, index: usize) -> Result<usize, MapError> {
+        self.bindings
             .iter()
             .enumerate()
             .filter(|(_, b)| b.action == action)
             .nth(index)
             .map(|(i, _)| i)
-            .ok_or(MapError::NoSuchBinding)?;
-        self.bindings.remove(slot);
-        Ok(())
+            .ok_or(MapError::NoSuchBinding)
     }
 
     /// The action called `name`.
@@ -563,5 +631,10 @@ impl InputMap {
             .iter()
             .position(|c| c.name == name)
             .map(|i| ContextId(i as u16))
+    }
+
+    /// Name of `context`.
+    pub fn context_name(&self, context: ContextId) -> &str {
+        &self.contexts[context.0 as usize].name
     }
 }

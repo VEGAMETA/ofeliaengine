@@ -1056,7 +1056,7 @@ impl Player {
             _ => None,
         };
         let input = settings.input.as_ref().or(from_file.as_ref()).map(|map| {
-            world.insert_resource(engine_input::Input::new(map.clone()));
+            crate::input_user::PlayerBindings::install(&mut world, &save_folder, map.clone());
             PlayerInput::start(offscreen.is_none(), &mut startup.notes)
         });
         let mut scene_info = SceneInfo::default();
@@ -1607,6 +1607,9 @@ impl Player {
         self.end_script_stop();
         self.videos.close_all();
         self.sound.stop_all();
+        if let Some(input) = self.runtime.world.resource_mut::<engine_input::Input>() {
+            input.cancel_binding_capture();
+        }
         // The characters' graphs start again from their animators as the world is put back
         // (ADR 0124's E12-5e): their states are the player's, not the world's.
         self.assets.restart_graphs();
@@ -2374,7 +2377,8 @@ impl Player {
         &self.runtime.world
     }
 
-    /// Reads the project's authored input map again, for a new Play session (ADR 0127).
+    /// Reads the project's authored input map and saved overrides for a new Play session
+    /// (ADR 0127).
     /// A map supplied through [`PlayerSettings::input`] takes precedence.
     ///
     /// # Errors
@@ -2385,9 +2389,11 @@ impl Player {
             return Ok(());
         };
         if let Some(map) = project_input(root)? {
-            self.runtime
-                .world
-                .insert_resource(engine_input::Input::new(map));
+            crate::input_user::PlayerBindings::install(
+                &mut self.runtime.world,
+                &self.saves.folder,
+                map,
+            );
             if let Some(input) = &mut self.input {
                 if input.pads.is_some() {
                     input.pads = Some(engine_input::platform::XInput::new());
@@ -2401,6 +2407,9 @@ impl Player {
             }
         } else if self.input.take().is_some() {
             self.runtime.world.remove_resource::<engine_input::Input>();
+            self.runtime
+                .world
+                .remove_resource::<crate::input_user::PlayerBindings>();
         }
         Ok(())
     }
