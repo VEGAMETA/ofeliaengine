@@ -602,6 +602,9 @@ pub struct Player {
     /// The player's own physics world (`PlayerSettings::physics`, ADR 0114 E7-3), and its
     /// last error, said once.
     own_physics: Option<crate::ScenePhysics>,
+    /// The scene for which the player installed a baked navigation resource.
+    navigation_scene: Option<PathBuf>,
+    scene_navigation: bool,
     physics_error: Option<String>,
     /// The 2D world (ADR 0125): the sprites' poses before and after the ticks that moved
     /// them, the canvas a 2D view's frame records, the project's sorting layers.
@@ -1267,6 +1270,8 @@ impl Player {
             debugger: None,
             scene_error: None,
             own_physics: None,
+            navigation_scene: None,
+            scene_navigation: false,
             physics_error: None,
             sprites,
             assets: assets(settings),
@@ -1321,6 +1326,9 @@ impl Player {
         }
         if let Some(scene) = &settings.scene {
             player.load_scene(scene)?;
+            if let Err(error) = player.load_scene_navigation(scene) {
+                log::warn!(target: "engine_app::scene", "{error}");
+            }
         }
         // The player's own physics world, when the game asks for one (ADR 0114 E7-3): the
         // pack's bodies now, the scene's models and brushes before every frame's ticks.
@@ -2422,22 +2430,63 @@ impl Player {
         physics.load_pack(&path, &jobs, self.world_mut(), &instances)
     }
 
-    /// The pack's navigation mesh (ADR 0103) as the world's [`engine_nav::NavMesh`]
-    /// resource, for the game's paths: whether the pack has one (none without a pack, or
-    /// cooked without). A game that does not navigate never calls it, and the mesh is not
-    /// read.
+    /// Loads navigation for the startup scene, using its adjacent baked file when
+    /// present or the navigation entry in the pack. Returns whether a mesh was loaded.
     pub fn load_navigation(&mut self) -> Result<bool, AppError> {
+        if let Some(scene) = self.navigation_scene.clone()
+            && self.load_scene_navigation(scene)?
+        {
+            return Ok(true);
+        }
         let Some(path) = &self.settings.pack else {
             return Ok(false);
         };
         let pack = engine_assets::pack::Pack::open(path).map_err(AppError::at("the pack"))?;
         let data = engine_assets::navigation::load_navigation(&pack, &self.jobs)
             .map_err(AppError::at("the pack's navigation mesh"))?;
+        self.install_navigation(data, false)
+    }
+
+    /// Loads a project scene's adjacent baked mesh as the world's [`engine_nav::NavMesh`].
+    /// Returns false when the scene has no baked file.
+    ///
+    /// # Errors
+    ///
+    /// The file could not be read, or its mesh is invalid.
+    pub fn load_scene_navigation(&mut self, scene: impl AsRef<Path>) -> Result<bool, AppError> {
+        let scene = self.assets.root().join(scene);
+        self.clear_scene_navigation();
+        let data =
+            engine_assets::navigation::load_scene_navigation(&scene, &self.jobs).map_err(|error| {
+                let path = engine_assets::navigation::scene_navigation_path(&scene);
+                AppError::message(
+                    "the scene's navigation mesh",
+                    format!("{}: {error}", path.display()),
+                )
+            });
+        self.navigation_scene = Some(scene);
+        self.install_navigation(data?, true)
+    }
+
+    /// Removes the navigation mesh the player loaded for a source scene.
+    pub fn clear_scene_navigation(&mut self) {
+        self.navigation_scene = None;
+        if std::mem::take(&mut self.scene_navigation) {
+            self.runtime.world.remove_resource::<engine_nav::NavMesh>();
+        }
+    }
+
+    fn install_navigation(
+        &mut self,
+        data: Option<engine_nav::NavMeshData>,
+        from_scene: bool,
+    ) -> Result<bool, AppError> {
         let Some(data) = data else {
             return Ok(false);
         };
         let mesh = engine_nav::NavMesh::new(&data).map_err(AppError::at("the navigation mesh"))?;
         self.runtime.world.insert_resource(mesh);
+        self.scene_navigation = from_scene;
         Ok(true)
     }
 

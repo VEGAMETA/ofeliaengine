@@ -2983,6 +2983,10 @@ fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     globals.set("physics", physics)?;
+    let nav = lua.create_table()?;
+    nav.set("closest", lua.create_function(nav_closest)?)?;
+    nav.set("path", lua.create_function(nav_path)?)?;
+    globals.set("nav", nav)?;
     let time = lua.create_table()?;
     time.set(
         "now",
@@ -3572,6 +3576,52 @@ fn raycast(
         vector(hit.normal),
         Value::Number(f64::from(hit.fraction * max)),
     ))
+}
+
+const NAV_EXTENT: Vec3 = Vec3::new(1.0, 2.0, 1.0);
+
+fn nav_closest(lua: &Lua, point: Vector) -> mlua::Result<Option<Vector>> {
+    // SAFETY: the host's world for this stage, read only within this callback.
+    let world = unsafe { &*world_ptr(lua)? };
+    let point = Vec3::new(point.x(), point.y(), point.z());
+    if !point.is_finite() {
+        return Ok(None);
+    }
+    Ok(world
+        .resource::<engine_nav::NavMesh>()
+        .and_then(|mesh| mesh.nearest(point, NAV_EXTENT))
+        .map(|point| Vector::new(point.x, point.y, point.z)))
+}
+
+fn nav_path(
+    lua: &Lua,
+    (from, to): (Vector, Vector),
+) -> mlua::Result<(Option<Table>, &'static str)> {
+    use engine_nav::PathStatus;
+
+    let from = Vec3::new(from.x(), from.y(), from.z());
+    let to = Vec3::new(to.x(), to.y(), to.z());
+    if !from.is_finite() || !to.is_finite() {
+        return Ok((None, "none"));
+    }
+    let mut corners = Vec::new();
+    let status = {
+        // SAFETY: the host's world for this stage, with the borrow ending before any Lua
+        // values are made.
+        let world = unsafe { &mut *world_ptr(lua)? };
+        let Some(mesh) = world.resource_mut::<engine_nav::NavMesh>() else {
+            return Ok((None, "none"));
+        };
+        mesh.path(from, to, NAV_EXTENT, &mut corners)
+    };
+    let status = match status {
+        PathStatus::Complete => "complete",
+        PathStatus::Partial => "partial",
+        PathStatus::None => return Ok((None, "none")),
+    };
+    let corners =
+        lua.create_sequence_from(corners.into_iter().map(|p| Vector::new(p.x, p.y, p.z)))?;
+    Ok((Some(corners), status))
 }
 
 /// `physics.overlap_sphere(center, radius, filter?)`: the entities whose bodies overlap the
@@ -5686,6 +5736,58 @@ return Spawner
         scripts.vm.lua().gc_collect().unwrap();
         drop(scripts);
         assert_eq!(script_views::dead_refs(), 0, "nothing left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripts_query_the_scenes_navigation_mesh() {
+        let dir = project(
+            "scene-navigation",
+            &[(
+                "path.luau",
+                r#"local Probe = component("NavigationProbe", { done = 0 })
+function Probe.on_tick(self)
+    if self.done == 0 then
+        assert(nav.closest(vector.create(0, 0.5, 0)) == nil)
+        local empty, missing = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
+        assert(empty == nil and missing == "none")
+    else
+        local floor = nav.closest(vector.create(0, 0.5, 0))
+        assert(floor and math.abs(floor.y) < 0.3)
+        local points, status = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
+        assert(points and status == "complete" and #points >= 2)
+    end
+    self.done += 1
+end
+return Probe
+"#,
+            )],
+        );
+        let mut world = World::new();
+        let mut scripts = load(&dir, &mut world);
+        let probe = world.spawn((Transform::IDENTITY,));
+        scripts.add(&mut world, probe, "NavigationProbe");
+        scripts.tick(&mut world, 0.1);
+        let points = [
+            Vec3::new(-10.0, 0.0, -10.0),
+            Vec3::new(-10.0, 0.0, 10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(10.0, 0.0, -10.0),
+        ];
+        let data = engine_nav::bake(
+            &points,
+            &[[0, 1, 2], [0, 2, 3]],
+            &engine_nav::BakeSettings::default(),
+            None,
+        )
+        .unwrap();
+        world.insert_resource(engine_nav::NavMesh::new(&data).unwrap());
+        scripts.tick(&mut world, 0.1);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        assert_eq!(
+            read_f32(&world, &scripts, probe, "NavigationProbe", "done"),
+            2.0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

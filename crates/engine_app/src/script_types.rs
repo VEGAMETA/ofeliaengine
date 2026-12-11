@@ -336,6 +336,12 @@ declare physics: {
     filter: (layers: { string }) -> PhysicsFilter,
 }
 
+-- Queries the scene's baked navigation mesh.
+declare nav: {
+    closest: (point: vector) -> vector?,
+    path: (from: vector, to: vector) -> ({ vector }?, "complete" | "partial" | "none"),
+}
+
 -- The game's input, by its actions' names (the game's input map): in tick hooks the
 -- tick's view (a tap shorter than a tick still counts), in frame hooks the frame's.
 declare input: {

@@ -36,7 +36,40 @@ world.insert_resource(engine_nav::NavMesh::new(&data)?);
   one thread, 0.16 s on four workers and 0.09 s on eight; a few rooms in a millisecond or
   two.
 
+## Baking a scene in the editor
+
+Add `settings/navigation.settings` to enable background baking when a saved scene is
+opened or saved again. The fields below show the defaults. Heights, radius and climb
+are in metres, and slope is in degrees.
+
+```text
+[navigation version=1]
+
+agent_height = 1.8
+agent_radius = 0.4
+agent_max_climb = 0.4
+agent_max_slope = 45
+```
+
+Baking uses colliding blockout surfaces and static model colliders. **View → Navigation**
+previews the current geometry, including unsaved edits. The editor saves the bake of
+`level.scene` in `level.navmesh` beside it. Commit the two files together. The game build
+copies the bake with its scene. Play and the startup scene load the mesh for the saved
+scene revision after the bake completes.
+
+Rust tools can write a bake with
+`engine_assets::navigation::write_scene_navigation(&scene, source_hash, &data)`, where
+`source_hash` is `engine_core::hash::state_hash64` of the saved scene bytes.
+
 ## Finding paths
+
+`Player::load_navigation()` can also load the navigation entry from a cooked pack.
+
+Luau hooks use `nav.closest(point)` for the nearest walkable point and
+`nav.path(from, to)` for the path corners. The second return value from
+`nav.path` is `"complete"`, `"partial"` or `"none"`. With no path, the first value
+is `nil`. Both calls search within 1 metre horizontally and 2 metres vertically
+of each requested point.
 
 ```rust
 use engine_core::math::Vec3;

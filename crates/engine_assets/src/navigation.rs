@@ -3,11 +3,16 @@
 //! Detour's tile blobs in one pack entry (version 8), read only when a game navigates.
 
 use crate::colliders::{CookedBody, CookedCollider, Motion};
-use crate::pack::{EntryData, EntryKind, Pack, PackError, invalid};
-use engine_collision::{Hull, Shape};
+use crate::pack::{
+    DEFAULT_CHUNK_SHIFT, EntryData, EntryKind, Pack, PackError, PackStats, PackWriter,
+    PreparedEntry, invalid,
+};
+use engine_collision::{Collider, Hull, Shape};
+use engine_core::hash::state_hash64;
 use engine_core::jobs::ThreadPool;
 use engine_core::math::{Mat4, Vec3};
 use engine_nav::{NavMeshData, NavTile};
+use std::path::{Path, PathBuf};
 
 /// How far a round shape's faces may lie inside it (scene units): well under a cell.
 const ROUND_TOLERANCE: f32 = 0.02;
@@ -27,33 +32,47 @@ pub fn level_triangles(
         let Some(collider) = colliders.get(body.collider as usize) else {
             continue;
         };
-        let to_world = Mat4::from_cols_array(&body.world_from_object);
-        let mirrored = to_world.determinant() < 0.0;
-        let mut add = |points: &[Vec3], faces: &[[u32; 3]]| {
-            let base = vertices.len() as u32;
-            vertices.extend(points.iter().map(|&p| to_world.transform_point3(p)));
-            triangles.extend(faces.iter().map(|&[a, b, c]| {
-                let t = if mirrored { [a, c, b] } else { [a, b, c] };
-                t.map(|i| i + base)
-            }));
-        };
-        for s in &collider.collider.shapes {
-            match &s.shape {
-                Shape::Mesh {
-                    vertices: v,
-                    triangles: t,
-                    ..
-                } => add(v, t),
-                shape => {
-                    // A flat hull (no volume) has no faces to stand on.
-                    if let Ok(hull) = Hull::new(&shape.hull_points(ROUND_TOLERANCE)) {
-                        add(&hull.points, &hull.triangles);
-                    }
+        append_collider_triangles(
+            &collider.collider,
+            Mat4::from_cols_array(&body.world_from_object),
+            &mut vertices,
+            &mut triangles,
+        );
+    }
+    (vertices, triangles)
+}
+
+/// Appends a placed collider's triangles, preserving outward winding under mirroring.
+pub fn append_collider_triangles(
+    collider: &Collider,
+    to_world: Mat4,
+    vertices: &mut Vec<Vec3>,
+    triangles: &mut Vec<[u32; 3]>,
+) {
+    let mirrored = to_world.determinant() < 0.0;
+    let mut add = |points: &[Vec3], faces: &[[u32; 3]]| {
+        let base = vertices.len() as u32;
+        vertices.extend(points.iter().map(|&p| to_world.transform_point3(p)));
+        triangles.extend(faces.iter().map(|&[a, b, c]| {
+            let t = if mirrored { [a, c, b] } else { [a, b, c] };
+            t.map(|i| i + base)
+        }));
+    };
+    for s in &collider.shapes {
+        match &s.shape {
+            Shape::Mesh {
+                vertices: v,
+                triangles: t,
+                ..
+            } => add(v, t),
+            shape => {
+                // A flat hull (no volume) has no faces to stand on.
+                if let Ok(hull) = Hull::new(&shape.hull_points(ROUND_TOLERANCE)) {
+                    add(&hull.points, &hull.triangles);
                 }
             }
         }
     }
-    (vertices, triangles)
 }
 
 /// The navigation entry: `meta = [tiles]`; the grid's origin and tile width (four `f32`),
@@ -131,6 +150,74 @@ pub fn load_navigation(pack: &Pack, jobs: &ThreadPool) -> Result<Option<NavMeshD
         Ok(())
     })?;
     Ok(found.into_inner().ok().flatten())
+}
+
+/// The baked navigation file beside a source scene, for example `level.navmesh`.
+pub fn scene_navigation_path(scene: &Path) -> PathBuf {
+    scene.with_extension("navmesh")
+}
+
+fn scene_hash_matches(scene: &Path, hash: u64) -> Result<bool, PackError> {
+    match std::fs::read(scene) {
+        Ok(bytes) => Ok(state_hash64(&bytes) == hash),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Saves the mesh baked for `source_hash`, the `state_hash64` of the saved scene bytes.
+/// Returns `None` if the scene changed before the mesh could be saved. The pack writer
+/// replaces the previous file once the new one is complete.
+///
+/// # Errors
+///
+/// The file system refuses the write.
+pub fn write_scene_navigation(
+    scene: &Path,
+    source_hash: u64,
+    mesh: &NavMeshData,
+) -> Result<Option<PackStats>, PackError> {
+    engine_profiler::zone!("assets::write_scene_navigation");
+    if !scene_hash_matches(scene, source_hash)? {
+        return Ok(None);
+    }
+    let path = scene_navigation_path(scene);
+    let (mut meta, data) = nav_entry(mesh);
+    meta[1] = source_hash as u32;
+    meta[2] = (source_hash >> 32) as u32;
+    let entry = PreparedEntry::new(EntryKind::NavMesh, meta, &data, 3, DEFAULT_CHUNK_SHIFT);
+    let mut writer = PackWriter::create(&path, DEFAULT_CHUNK_SHIFT)?;
+    writer.add(&entry)?;
+    writer.finish().map(Some)
+}
+
+/// Reads the scene's baked navigation mesh if it exists for the current scene bytes.
+///
+/// # Errors
+///
+/// The file cannot be opened, is damaged, or contains no navigation entry.
+pub fn load_scene_navigation(
+    scene: &Path,
+    jobs: &ThreadPool,
+) -> Result<Option<NavMeshData>, PackError> {
+    let pack = match Pack::open(&scene_navigation_path(scene)) {
+        Ok(pack) => pack,
+        Err(PackError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let [entry] = pack.entries() else {
+        return Err(invalid("a scene navigation file must contain one entry"));
+    };
+    if entry.kind() != EntryKind::NavMesh {
+        return Err(invalid("the scene's navigation file has no mesh"));
+    }
+    let source_hash = u64::from(entry.meta[1]) | (u64::from(entry.meta[2]) << 32);
+    if !scene_hash_matches(scene, source_hash)? {
+        return Ok(None);
+    }
+    load_navigation(&pack, jobs)
 }
 
 #[cfg(test)]
@@ -295,8 +382,32 @@ mod tests {
         drop(pack);
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded, scene);
-        // It navigates: across the floor, at its height.
-        let mut mesh = NavMesh::new(loaded.navigation.as_ref().unwrap()).unwrap();
+
+        let source = path.with_extension("scene");
+        let sidecar = scene_navigation_path(&source);
+        assert_eq!(sidecar, path.with_extension("navmesh"));
+        let bytes = b"scene being baked";
+        std::fs::write(&source, bytes).unwrap();
+        let source_hash = state_hash64(bytes);
+        assert!(load_scene_navigation(&source, &jobs).unwrap().is_none());
+        let mesh = scene.navigation.as_ref().unwrap();
+        let stats = write_scene_navigation(&source, source_hash, mesh)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.entries, 1);
+        let baked = load_scene_navigation(&source, &jobs).unwrap().unwrap();
+        assert_eq!(Some(&baked), loaded.navigation.as_ref());
+        std::fs::write(&source, b"a newer scene").unwrap();
+        assert!(
+            write_scene_navigation(&source, source_hash, mesh)
+                .unwrap()
+                .is_none()
+        );
+        assert!(load_scene_navigation(&source, &jobs).unwrap().is_none());
+        std::fs::remove_file(source).unwrap();
+        let _ = std::fs::remove_file(&sidecar);
+        // The scene file's baked data navigates across the floor, at its height.
+        let mut mesh = NavMesh::new(&baked).unwrap();
         let mut corners = Vec::new();
         let extent = Vec3::new(1.0, 2.0, 1.0);
         let status = mesh.path(

@@ -348,6 +348,7 @@ local maths = require("@shared/maths") -- an alias of a .luaurc
 | `world.find(name)` | the entity with that `Name` (the first made, of several), or `nil` |
 | `input.pressed(a)`, `input.just_pressed(a)`, `input.just_released(a)` | your game's action `a` (its input map): held, gone down, gone up |
 | `input.strength(a)`, `input.axis(a)`, `input.vector(a)` | how far it is held (0 to 1), a 1D axis (−1 to 1), a 2D axis as a vector (x, y, 0) |
+| `nav.closest(point)`, `nav.path(from, to)` | snap to the scene's baked navigation mesh and get its path corners. See the [navigation guide](navigation.md#finding-paths). |
 | `random.number()`, `random.integer(a, b)`, `random.vector_in_sphere()` | the world's random numbers: in [0, 1), a whole number from `a` to `b` (both included), a point inside the sphere of radius 1. Seeded the same on every machine, kept by saves and network rollback; `math.random` is not |
 | `audio.play(sound, bus?)`, `audio.play_at(sound, position, bus?)` | a sound played once, as it is (bus `ui`) or at a place in the world (bus `effects`): an entity that despawns at the sound's end |
 | `audio.blend(name, weight, fade?)` | the mixer's snapshot `name` moved to `weight` (0 not heard, 1 all of it) over `fade` seconds (its own fade when none); whether the mixer has it ([audio.md](audio.md)) |

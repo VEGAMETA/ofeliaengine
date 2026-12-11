@@ -35,6 +35,7 @@ mod keying;
 mod marked;
 mod material;
 mod mixer;
+mod navigation;
 mod node_functions;
 mod outline;
 mod output;
