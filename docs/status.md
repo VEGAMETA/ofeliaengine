@@ -4,7 +4,7 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-10-28.
+Last updated: 2026-12-11.
 
 ## 0. Now (2026-10-22)
 
@@ -942,6 +942,7 @@ Last updated: 2026-10-28.
   - **S1, the input map in `settings/input.settings`** (#530, ADR 0127 accepted: team
     decision 2026-11-01, all а): bindings as text in `engine_input`, `InputSettings`
     with its map, the player reading the file when the game set no map in code.
+    Luau completion suggests the file's action names in the editor and its generated types.
   - **E14's project settings: research and ADR 0127** (#508, accepted 2026-11-01):
     `docs/research/ux/project-settings.md` (Godot, Unity, Unreal); files per area in
     `settings/`, rebinding as player overrides, editor-baked `<scene>.navmesh` with a paths

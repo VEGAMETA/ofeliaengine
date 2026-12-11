@@ -644,6 +644,10 @@ at it, so VS Code checks and completes your scripts the same way. The file is in
   offered as you type; in a `--!strict` script a misspelt one is underlined (a script
   without that line is nonstrict, where Luau does not check them). A name kept in a
   variable says what it is: `local name: AnimatorParam = "speed"`.
+- The `input` functions suggest action names from `settings/input.settings` inside the
+  quotes, for example `input.just_pressed("jump")`. When the file changes, the editor
+  updates its completions and the generated types. The functions also accept string
+  variables, including names supplied by a map in Rust.
 
 `input` reads the tick's view in a tick's hooks (`on_tick`, `on_start`, contacts, systems'
 `on_tick`), where a tap shorter than a tick still counts, and the frame's in `on_frame`.
