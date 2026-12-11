@@ -6,7 +6,7 @@
 //! character mover ([`Mover2d`], ADR 0066). Joints, polygons, chains, sensors,
 //! save/restore and multithreading come when a game needs them.
 //!
-//! Box2D is vendored as C source (`third_party/box2d`, v3.1.1, MIT) and reached through
+//! Box2D is vendored as C source (`third_party/box2d`, v3.2.0, MIT) and reached through
 //! `csrc/shim.c`, a flat C API with integer ids and plain arguments, so the Rust side does
 //! not mirror Box2D's structs.
 //!

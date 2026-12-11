@@ -60,7 +60,7 @@ fn main() {
         .collect();
     let down = Vec2::new(0.0, -100.0);
     let all = QueryFilter2d::default();
-    println!("### 2D queries over a settled pile of 1 000 bodies (Box2D 3.1.1, one thread)\n");
+    println!("### 2D queries over a settled pile of 1 000 bodies (Box2D 3.2.0, one thread)\n");
     println!("| query | µs per query | queries per µs |");
     println!("|---|---:|---:|");
     let row = |name: &str, us: f64| {

@@ -358,6 +358,7 @@ fn mover_snaps_down_steps_and_rides_platforms() {
     let g = m.ground.unwrap();
     assert_eq!(g.body, platform);
     assert!((g.velocity - Vec2::X).length() < 1e-3, "{g:?}");
+    assert!((g.point - m.position).length() < 0.02, "{g:?}");
     assert!((m.position.x - 2.0).abs() < 0.05, "{m:?}");
     assert!((m.position.y - 1.1).abs() < 0.01, "{m:?}");
 }

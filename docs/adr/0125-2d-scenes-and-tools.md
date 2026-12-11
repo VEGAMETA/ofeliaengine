@@ -1229,3 +1229,31 @@ the 2D gizmo, images dropped as sprites) is E13-1b.
   - random and scatter;
   - the hovered cell drawn in the view;
   - PageUp and PageDown between layers with the others dimmed.
+
+## As built (E13-5a, 2026-12-11)
+
+`engine_physics2d` vendors Box2D 3.2.0 and keeps one worker per world. The C shim
+passes explicit origins to shape queries and the character mover. It converts the
+mover's contact point from body space before sampling the platform's velocity. The
+MSVC build compiles the AVX2 solver separately and uses upstream runtime dispatch.
+
+Release tests covered rigid bodies, determinism, casts, overlap, slope limits, snapping
+and moving platforms. The allocation test measured zero Rust allocations for repeated
+queries and mover steps.
+
+One run of `cargo bench -p engine_physics2d --bench queries2d` on ref-1 used 1,000
+bodies with the same initial placement. Box2D settles that pile separately in each
+version. Times are in microseconds.
+
+| Operation | 3.1.1 | 3.2.0 |
+|---|---:|---:|
+| Nearest ray hit | 0.328 | 0.297 |
+| All ray hits | 1.106 | 0.978 |
+| Nearest circle cast | 0.770 | 0.799 |
+| Nearest capsule cast | 0.880 | 0.908 |
+| Nearest box cast | 0.879 | 0.931 |
+| Circle overlap | 0.933 | 0.962 |
+| Mover median | 1.80 | 0.20 |
+| Mover p99 | 7.80 | 1.80 |
+
+Scene components, their editor tools and script bindings follow in E13-5.
