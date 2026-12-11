@@ -4,7 +4,7 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-10-28.
+Last updated: 2026-12-11.
 
 ## 0. Now (2026-10-22)
 
@@ -939,6 +939,9 @@ Last updated: 2026-10-28.
   - **E13-1b-1, the editor's 2D view** (#509, ADR 0125's as-built): View: 2D (orthographic
     onto XY, the 3D camera kept), drags pan, the wheel zooms about the pointer by whole
     numbers of the art's pixels, Ctrl+0 is 100 %, F frames in XY.
+  - **S2, Project Settings Input page** (ADR 0127): contexts, actions and bindings, with
+    keyboard, mouse and XInput capture, undo and redo. Edits save to
+    `settings/input.settings` and take effect on the next Play.
   - **S1, the input map in `settings/input.settings`** (#530, ADR 0127 accepted: team
     decision 2026-11-01, all а): bindings as text in `engine_input`, `InputSettings`
     with its map, the player reading the file when the game set no map in code.

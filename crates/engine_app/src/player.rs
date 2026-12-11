@@ -1049,20 +1049,10 @@ impl Player {
         // The game's input: its actions a resource of the world. A game that sets no map
         // in code takes its project's `settings/input.settings` (ADR 0127's S1).
         let from_file = match (&settings.input, &settings.project) {
-            (None, Some(root)) => match crate::project_settings::InputSettings::load(root) {
-                Ok(Some(file)) => {
-                    let (map, problems) = file.to_map();
-                    for p in problems {
-                        log::warn!(target: "engine_app", "settings/input.settings: {p}");
-                    }
-                    Some(map)
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    log::warn!(target: "engine_app", "{e}");
-                    None
-                }
-            },
+            (None, Some(root)) => project_input(root).unwrap_or_else(|e| {
+                log::warn!(target: "engine_app", "{e}");
+                None
+            }),
             _ => None,
         };
         let input = settings.input.as_ref().or(from_file.as_ref()).map(|map| {
@@ -2382,6 +2372,37 @@ impl Player {
     /// The game's world, to read.
     pub fn world(&self) -> &World {
         &self.runtime.world
+    }
+
+    /// Reads the project's authored input map again, for a new Play session (ADR 0127).
+    /// A map supplied through [`PlayerSettings::input`] takes precedence.
+    ///
+    /// # Errors
+    ///
+    /// Returns the file's read or parse error. The current map is kept on error.
+    pub fn reload_project_input(&mut self) -> Result<(), String> {
+        let (None, Some(root)) = (&self.settings.input, &self.settings.project) else {
+            return Ok(());
+        };
+        if let Some(map) = project_input(root)? {
+            self.runtime
+                .world
+                .insert_resource(engine_input::Input::new(map));
+            if let Some(input) = &mut self.input {
+                if input.pads.is_some() {
+                    input.pads = Some(engine_input::platform::XInput::new());
+                }
+            } else {
+                let mut notes = Vec::new();
+                self.input = Some(PlayerInput::start(self.window.is_some(), &mut notes));
+                for note in notes {
+                    log::warn!(target: "engine_app", "{note}");
+                }
+            }
+        } else if self.input.take().is_some() {
+            self.runtime.world.remove_resource::<engine_input::Input>();
+        }
+        Ok(())
     }
 
     /// The game's text (the world's resource), if [`PlayerSettings::text`] gave one.
@@ -5249,6 +5270,18 @@ impl PlayerInput {
             pads.poll(Instant::now(), |event| input.handle(&event));
         }
     }
+}
+
+fn project_input(root: &Path) -> Result<Option<engine_input::InputMap>, String> {
+    Ok(
+        crate::project_settings::InputSettings::load(root)?.map(|file| {
+            let (map, problems) = file.to_map();
+            for problem in problems {
+                log::warn!(target: "engine_app", "settings/input.settings: {problem}");
+            }
+            map
+        }),
+    )
 }
 
 /// The assets of `settings`' project, with its derived data cache when it gives one (a

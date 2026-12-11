@@ -82,7 +82,7 @@ use crate::shell::{
     BreakOptionsView, CODE_LINE, CODE_TEXT, CodeRun, CodeSide, CodeView, Field, FieldAction,
     FieldEvent, FileItem, FileKind, MarkKind, MarkLook, MenuEntry, MenuItem, OpenFile, OutlineRow,
     Palette, PaletteAction, PaletteRow, PaletteView, Section, ShellModel, ShellResponse, Token,
-    TreeItem, Widget, build, dismissed,
+    TreeItem, Widget, dismissed,
 };
 use crate::snap::{Quantity, Snapping};
 use crate::sound_handles::{Shape, SoundChange, SoundDrag, SoundHandle, SoundHandles};
@@ -1124,6 +1124,7 @@ struct CommandIds {
     undo: CommandId,
     redo: CommandId,
     save: CommandId,
+    project_settings: CommandId,
     /// Scenes in tabs (E5-5a): open, new, close, reopen, the next and previous tab.
     open_scene: CommandId,
     open_script: CommandId,
@@ -1377,6 +1378,7 @@ fn commands() -> (Commands, CommandIds) {
         undo: c.register("edit.undo", "Edit", "Undo"),
         redo: c.register("edit.redo", "Edit", "Redo"),
         save: c.register("file.save", "File", "Save Scene"),
+        project_settings: c.register("project.settings", "Project", "Settings…"),
         open_scene: c.register("file.open", "File", "Open Scene…"),
         open_script: c.register("file.open_script", "File", "Open Script…"),
         code_find: c.register("code.find", "Code", "Find"),
@@ -3409,6 +3411,7 @@ struct Editor {
     /// in pixels, its bar's line, and a pan being dragged.
     sheets: Vec<crate::sheet::SheetDoc>,
     active_sheet: Option<usize>,
+    project_input: Option<Box<crate::project_input::ProjectInput>>,
     sheet_rect: Option<[u32; 4]>,
     sheet_status: String,
     sheet_labels: Vec<String>,
@@ -4682,6 +4685,7 @@ impl Editor {
             graph_rect: None,
             sheets: Vec::new(),
             active_sheet: None,
+            project_input: None,
             sheet_rect: None,
             sheet_status: String::new(),
             sheet_labels: Vec::new(),
@@ -5193,6 +5197,11 @@ impl Editor {
                 _ => {}
             }
         }
+        if let Some(page) = self.project_input.as_mut().filter(|p| p.active)
+            && page.event(&event.kind)
+        {
+            return;
+        }
         let input = &mut self.input;
         match event.kind {
             WindowEventKind::Resized { width, height } if width > 0 && height > 0 => {
@@ -5373,6 +5382,9 @@ impl Editor {
     /// The frame's editing (see [`Self::update`]).
     #[allow(clippy::too_many_lines)]
     fn update_frame(&mut self, world: &mut World) {
+        if let Some(page) = self.project_input.as_mut().filter(|p| p.active) {
+            page.poll();
+        }
         // The frame's time, for flying: at most a tenth of a second, so a stall does not
         // throw the camera.
         let now = Instant::now();
@@ -7884,7 +7896,12 @@ impl Editor {
             }
         }
         self.ui.begin_frame(self.input.ui_input(scale), logical);
-        let response = build(&mut self.ui, &model, &self.palette);
+        let (response, project_edit) = crate::shell::build_with_project(
+            &mut self.ui,
+            &model,
+            &self.palette,
+            self.project_input.as_deref(),
+        );
         self.ui.end_frame(&mut self.text);
         // The lists' rooms, for the next frame (the sections first: they borrow the
         // fields).
@@ -7927,6 +7944,12 @@ impl Editor {
         self.code_rect = (response.code != 0)
             .then(|| self.ui.rect_of(response.code))
             .flatten();
+        if let Some(edit) = project_edit.field {
+            self.project_input_edit(edit);
+        }
+        if let Some(edit) = project_edit.button {
+            self.project_input_edit(edit);
+        }
 
         if let Some(i) = response.tool {
             self.active_tool = i;
@@ -8969,9 +8992,17 @@ impl Editor {
                         .contains(&id)))
                 && (!coding || self.editor_command(id))
                 && (self.active_graph.is_none() || self.graph_command(id))
+                && (!self.project_input_active()
+                    || self.editor_command(id)
+                    || id == self.ids.undo
+                    || id == self.ids.redo)
             {
                 self.run(world, id);
             }
+        }
+        if self.project_input_active() {
+            self.input.next_frame();
+            return;
         }
         // An image's sheet covers the viewport (ADR 0125's E13-2c): its pointer and keys,
         // none of the viewport's tools.
@@ -13671,6 +13702,7 @@ impl Editor {
     /// place. A tab with nothing unsaved whose file changed on disk is read again. Not
     /// while playing.
     fn show_tab(&mut self, world: &mut World, index: usize) {
+        self.hide_project_input();
         let active = self.active_tab();
         if index == active || index >= self.tabs.len() {
             return;
@@ -13752,6 +13784,7 @@ impl Editor {
         let ids = &self.ids;
         [
             ids.save,
+            ids.project_settings,
             ids.open_scene,
             ids.open_script,
             ids.new_scene,
@@ -14949,11 +14982,58 @@ impl Editor {
         self.write_session(world);
     }
 
+    fn project_input_active(&self) -> bool {
+        self.project_input.as_ref().is_some_and(|page| page.active)
+    }
+
+    fn hide_project_input(&mut self) {
+        if let Some(page) = &mut self.project_input {
+            page.hide();
+        }
+    }
+
+    fn show_project_input(&mut self) {
+        if let Some(page) = &mut self.project_input {
+            if !page.opened {
+                page.edit(crate::project_input::Edit::Reload, "");
+            }
+            page.opened = true;
+            page.active = true;
+        } else {
+            match crate::project_input::ProjectInput::open(&self.root) {
+                Ok(page) => self.project_input = Some(Box::new(page)),
+                Err(error) => {
+                    self.say(error);
+                    return;
+                }
+            }
+        }
+        self.active_script = None;
+        self.active_graph = None;
+        self.active_sheet = None;
+        self.code_focus = false;
+        self.view_rect = None;
+    }
+
+    fn project_input_edit(&mut self, edit: crate::project_input::Edit) {
+        use crate::project_input::Edit;
+        if edit == Edit::Show {
+            self.show_project_input();
+        } else if let Some(page) = &mut self.project_input {
+            if edit == Edit::Close {
+                page.close();
+            } else if page.active {
+                page.edit(edit, self.ui.edited_text());
+            }
+        }
+    }
+
     /// Shows script tab `k`: its code where the viewport is, the keys to it.
     fn show_script(&mut self, world: &World, k: usize) {
         if k >= self.scripts.len() {
             return;
         }
+        self.hide_project_input();
         self.active_script = Some(k);
         self.active_graph = None;
         self.active_sheet = None;
@@ -14981,6 +15061,7 @@ impl Editor {
         if k >= self.sheets.len() {
             return;
         }
+        self.hide_project_input();
         self.active_script = None;
         self.active_graph = None;
         self.active_sheet = Some(k);
@@ -15615,6 +15696,7 @@ impl Editor {
         if g >= self.graphs.len() {
             return;
         }
+        self.hide_project_input();
         self.active_script = None;
         self.active_sheet = None;
         self.active_graph = Some(g);
@@ -19984,6 +20066,23 @@ impl Editor {
     fn run(&mut self, world: &mut World, id: CommandId) {
         self.commands.ran(id);
         let ids = self.ids;
+        if id == ids.project_settings {
+            self.show_project_input();
+            return;
+        }
+        if let Some(page) = self.project_input.as_mut().filter(|page| page.active) {
+            if id == ids.undo || id == ids.redo {
+                page.history(id == ids.undo);
+                return;
+            }
+            if id == ids.close_scene {
+                page.close();
+                return;
+            }
+            if id == ids.save {
+                return;
+            }
+        }
         // The game's build (ADR 0126's G4), from any tab.
         if [
             ids.build_game,
@@ -20319,10 +20418,12 @@ impl Editor {
             // The scenes' tabs, then the scripts', then the graphs'.
             let scenes = self.tabs.len();
             let scripts = self.scripts.len();
-            let n = scenes + scripts + self.graphs.len();
+            let documents = scenes + scripts + self.graphs.len();
+            let n = documents + usize::from(self.project_input.as_ref().is_some_and(|p| p.opened));
             let at = match (self.active_script, self.active_graph) {
                 (Some(k), _) => scenes + k,
                 (None, Some(g)) => scenes + scripts + g,
+                (None, None) if self.project_input_active() => documents,
                 (None, None) => self.active_tab(),
             };
             let to = if id == ids.next_tab {
@@ -20334,8 +20435,10 @@ impl Editor {
                 self.show_scene_tab(world, to);
             } else if to < scenes + scripts {
                 self.show_script(world, to - scenes);
-            } else {
+            } else if to < documents {
                 self.show_graph(world, to - scenes - scripts);
+            } else {
+                self.show_project_input();
             }
         } else if id == ids.save || id == ids.save_over_disk {
             let conflict = self.session.as_ref().is_some_and(|s| s.conflict);
@@ -30116,9 +30219,13 @@ impl<G> EditorGame<G> {
         if self.game.is_some() || self.shared.borrow().play.is_some() {
             return;
         }
+        if let Err(error) = player.reload_project_input() {
+            self.shared.borrow_mut().say(error);
+        }
         let asked = Instant::now();
         {
             let mut shared = self.shared.borrow_mut();
+            shared.hide_project_input();
             // The scene as it is goes to the session first, as before a restart.
             shared.save_session(player.world_mut());
             let playing = shared.prepare_play(player.world_mut(), from_here);
@@ -34544,6 +34651,83 @@ mod tests {
         ed.update(world);
         mouse(ed, at, Some(false));
         ed.update(world);
+    }
+
+    #[test]
+    fn project_input_tab_captures_a_chord_and_undoes_the_file_edit() {
+        use engine_app::project_settings::InputSettings;
+
+        let dir = folder("project-input-page");
+        let mut world = World::new();
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            Some(PathBuf::from("main.scene")),
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.run(&mut world, ed.ids.project_settings);
+        ed.update(&mut world);
+        assert!(ed.project_input_active());
+        assert_eq!(texts(&ed, "Project Settings").len(), 1);
+        for label in ["+ Context", "+ Action", "Listen"] {
+            // The clicks apply after layout. Draw the new list before locating its controls.
+            ed.update(&mut world);
+            let buttons = texts(&ed, label);
+            let r = buttons.first().unwrap_or_else(|| {
+                let frame = ed.ui.last_frame();
+                let drawn: Vec<_> = frame
+                    .commands
+                    .iter()
+                    .filter_map(|command| match command {
+                        DrawCmd::Text { range, .. } => Some(&frame.text[range.clone()]),
+                        _ => None,
+                    })
+                    .collect();
+                panic!("missing {label} in {drawn:?}");
+            });
+            click(
+                &mut ed,
+                &mut world,
+                [r.pos[0] + r.size[0] * 0.5, r.pos[1] + r.size[1] * 0.5],
+            );
+        }
+        assert!(ed.project_input.as_ref().unwrap().listen_hint().is_some());
+        key(&mut ed, 0x11, 0x1D, true); // Left Ctrl.
+        key(&mut ed, u16::from(b'K'), 0x25, true);
+        key(&mut ed, u16::from(b'K'), 0x25, false);
+        key(&mut ed, 0x11, 0x1D, false);
+        ed.update(&mut world);
+
+        let read = || InputSettings::load(&dir).unwrap().unwrap();
+        let settings = read();
+        assert!(settings.contexts.contains_key("context"));
+        assert_eq!(
+            settings.actions["action"].bindings["context"],
+            ["ControlLeft+KeyK"]
+        );
+        ed.run(&mut world, ed.ids.undo);
+        assert!(read().actions["action"].bindings.is_empty());
+        ed.run(&mut world, ed.ids.redo);
+        assert_eq!(read(), settings);
+
+        let path = dir.join(InputSettings::PATH);
+        let changed = settings.to_text(AssetId::new());
+        std::fs::write(&path, &changed).unwrap();
+        ed.run(&mut world, ed.ids.undo);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        assert!(
+            ed.project_input
+                .as_ref()
+                .unwrap()
+                .error
+                .contains("changed on disk")
+        );
+        ed.run(&mut world, ed.ids.close_scene);
+        assert!(!ed.project_input_active());
+        drop(ed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

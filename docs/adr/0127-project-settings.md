@@ -98,3 +98,15 @@ Unreal).
   - the Project Settings tab (S2);
   - the player's overrides and rebinding API (S3);
   - physics, navigation, lighting (S4–S6).
+
+## As built (S2, 2026-12-11)
+
+- **Project: Settings…** opens the **Input** page. It edits contexts, priorities and
+  activation rules, action names, kinds and deadzones, and bindings by context. Renaming
+  a context takes its action bindings along in the same step.
+- Bindings can be typed or captured while listening. Capture supports keys, chords, mouse
+  buttons, wheel, XInput buttons and axes, and paired or directional button bindings.
+- Each accepted edit updates the authored file atomically and is one undo step. An
+  external edit is detected before writing and can be loaded through **Reload**. Contexts
+  with all defaults keep their entry when saved.
+- Starting Play reloads the authored map. A map the game supplies in code keeps precedence.

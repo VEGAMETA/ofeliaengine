@@ -1742,8 +1742,18 @@ fn icon(ui: &mut Ui, key: &str, glyph: &str, color: Color) {
 
 /// Builds the shell into `ui` (between `begin_frame` and `end_frame`).
 pub fn build(ui: &mut Ui, model: &ShellModel<'_>, p: &Palette) -> ShellResponse {
+    build_with_project(ui, model, p, None).0
+}
+
+pub(crate) fn build_with_project(
+    ui: &mut Ui,
+    model: &ShellModel<'_>,
+    p: &Palette,
+    project: Option<&crate::project_input::ProjectInput>,
+) -> (ShellResponse, crate::project_input::Edits) {
     engine_profiler::zone!("editor::shell");
     let mut out = ShellResponse::default();
+    let mut project_edit = crate::project_input::Edits::default();
     // No background: the gaps between docks show the window's clear color
     // (`Palette::window`), and the viewport area stays open for the 3D view under the UI.
     let root = Style {
@@ -1764,7 +1774,15 @@ pub fn build(ui: &mut Ui, model: &ShellModel<'_>, p: &Palette) -> ShellResponse 
                 if let Some(side) = &model.code_side {
                     code_side(ui, side, p, &mut out);
                 }
-                center(ui, model, p, &mut out, &mut popups);
+                center(
+                    ui,
+                    model,
+                    p,
+                    &mut out,
+                    &mut popups,
+                    project,
+                    &mut project_edit,
+                );
                 if model.code_side.is_none() || model.docks_beside_code {
                     scene_dock(ui, model, p, &mut out, &mut popups);
                     inspector_dock(ui, model, p, &mut out, &mut popups);
@@ -1813,7 +1831,7 @@ pub fn build(ui: &mut Ui, model: &ShellModel<'_>, p: &Palette) -> ShellResponse 
     });
     out.popup = popups.open;
     out.popup_beside = popups.beside;
-    out
+    (out, project_edit)
 }
 
 /// Where a group menu opened at `at` goes so that it and the group opened beside it (to
@@ -1861,6 +1879,8 @@ fn center(
     p: &Palette,
     out: &mut ShellResponse,
     popups: &mut Popups,
+    project: Option<&crate::project_input::ProjectInput>,
+    project_edit: &mut crate::project_input::Edits,
 ) {
     let column = Style {
         direction: Direction::Column,
@@ -1869,13 +1889,20 @@ fn center(
     };
     ui.container("center", column, |ui| {
         ui.row("scene tabs", bar(p, 30.0), |ui| {
-            scene_tabs(ui, model, p, out);
+            scene_tabs(ui, model, p, out, project.is_some_and(|page| page.active));
             script_tabs(ui, model, p, out);
             graph_tabs(ui, model, p, out);
             sheet_tabs(ui, model, p, out);
+            if let Some(page) = project.filter(|page| page.opened) {
+                project_tab(ui, page.active, p, project_edit);
+            }
             ui.spacer("fill");
             play_controls(ui, model.playing, model.paused, p, out);
         });
+        if let Some(page) = project.filter(|page| page.active) {
+            project_input(ui, page, p, project_edit);
+            return;
+        }
         // An image's tab (ADR 0125's E13-2c): its bar, and its sheet where the tool bar
         // and the viewport are (the app draws it, under the panels).
         if let Some(sheet) = &model.sheet {
@@ -2240,11 +2267,18 @@ fn tabs(ui: &mut Ui, labels: &[&str], active: Option<usize>, p: &Palette) -> Opt
 }
 
 /// The scene tabs: each a label and, while several are open, a close mark beside it.
-fn scene_tabs(ui: &mut Ui, model: &ShellModel<'_>, p: &Palette, out: &mut ShellResponse) {
+fn scene_tabs(
+    ui: &mut Ui,
+    model: &ShellModel<'_>,
+    p: &Palette,
+    out: &mut ShellResponse,
+    project_active: bool,
+) {
     let closable = model.scenes.len() > 1;
     for (i, label) in model.scenes.iter().enumerate() {
         ui.push_id(i as u64);
         let on = model.active_scene == i
+            && !project_active
             && model.active_script.is_none()
             && model.active_graph.is_none()
             && model.active_sheet.is_none();
@@ -2412,6 +2446,362 @@ fn sheet_tabs(ui: &mut Ui, model: &ShellModel<'_>, p: &Palette, out: &mut ShellR
         }
         ui.pop_id();
     }
+}
+
+fn project_tab(ui: &mut Ui, active: bool, p: &Palette, request: &mut crate::project_input::Edits) {
+    use crate::project_input::Edit;
+    let mut close = 0;
+    let id = ui.row(
+        "project settings tab",
+        Style {
+            padding: [10.0, 5.0, 8.0, 5.0],
+            gap: 6.0,
+            radius: 3.0,
+            background: active.then_some(p.dock),
+            align_cross: Align::Center,
+            ..Style::default()
+        },
+        |ui| {
+            let color = if active { p.text } else { p.text_dim };
+            text(ui, "label", "Project Settings", TEXT, color);
+            close = icon_button_id(ui, "close", icons::CLOSE, p);
+        },
+    );
+    if ui.sense(close, true).clicked {
+        request.button = Some(Edit::Close);
+    } else if ui.sense(id, true).clicked {
+        request.button = Some(Edit::Show);
+    }
+}
+
+fn icon_button_id(ui: &mut Ui, key: &str, glyph: &str, p: &Palette) -> u64 {
+    ui.container(
+        key,
+        Style {
+            align_cross: Align::Center,
+            ..Style::default()
+        },
+        |ui| {
+            text(ui, "icon", glyph, ICON, p.text_dim);
+        },
+    )
+}
+
+fn project_input(
+    ui: &mut Ui,
+    page: &crate::project_input::ProjectInput,
+    p: &Palette,
+    request: &mut crate::project_input::Edits,
+) {
+    use crate::project_input::Edit;
+    ui.row("input bar", bar(p, 30.0).background(p.dock), |ui| {
+        text(ui, "title", "Input", TEXT, p.text);
+        ui.spacer("fill");
+        if project_button(ui, "reload input", "Reload", false, p) {
+            request.button = Some(Edit::Reload);
+        }
+    });
+    ui.row(
+        "input page",
+        Style {
+            gap: 1.0,
+            ..Style::fill()
+        },
+        |ui| {
+            ui.container(
+                "input lists",
+                Style {
+                    size: [Size::Fixed(154.0), Size::Grow(1.0)],
+                    background: Some(p.dock),
+                    direction: Direction::Column,
+                    padding: [8.0; 4],
+                    gap: 5.0,
+                    scroll: true,
+                    clip: true,
+                    ..Style::default()
+                },
+                |ui| {
+                    text(ui, "context heading", "Contexts", TEXT, p.text);
+                    if project_button(ui, "new context", "+ Context", false, p) {
+                        request.button = Some(Edit::AddContext);
+                    }
+                    for (i, label) in std::iter::once("default")
+                        .chain(
+                            page.settings
+                                .contexts
+                                .keys()
+                                .map(String::as_str)
+                                .filter(|&n| n != "default"),
+                        )
+                        .enumerate()
+                    {
+                        ui.push_id(i as u64);
+                        if project_button(ui, "select context", label, label == page.context, p) {
+                            request.button = Some(Edit::Context(label.into()));
+                        }
+                        ui.pop_id();
+                    }
+                    text(ui, "action heading", "Actions", TEXT, p.text);
+                    if project_button(ui, "new action", "+ Action", false, p) {
+                        request.button = Some(Edit::AddAction);
+                    }
+                    for (i, label) in page.settings.actions.keys().enumerate() {
+                        ui.push_id(i as u64);
+                        if project_button(ui, "select action", label, label == &page.action, p) {
+                            request.button = Some(Edit::Action(label.clone()));
+                        }
+                        ui.pop_id();
+                    }
+                },
+            );
+            ui.container(
+                "input details",
+                Style {
+                    background: Some(p.dock),
+                    direction: Direction::Column,
+                    padding: [12.0; 4],
+                    gap: 7.0,
+                    scroll: true,
+                    clip: true,
+                    ..Style::fill()
+                },
+                |ui| {
+                    if let Some(hint) = page.listen_hint() {
+                        text(ui, "listening", hint, TEXT, p.accent);
+                    }
+                    let issue = if page.error.is_empty() {
+                        &page.issue
+                    } else {
+                        &page.error
+                    };
+                    if !issue.is_empty() {
+                        text(ui, "input issue", issue, TEXT, p.warning);
+                    }
+                    project_context(ui, page, p, request);
+                    project_action(ui, page, p, request);
+                },
+            );
+        },
+    );
+}
+
+fn project_context(
+    ui: &mut Ui,
+    page: &crate::project_input::ProjectInput,
+    p: &Palette,
+    request: &mut crate::project_input::Edits,
+) {
+    use crate::project_input::Edit;
+    text(ui, "context title", "Context", TEXT, p.text);
+    let Some(context) = page
+        .settings
+        .contexts
+        .get(&page.context)
+        .filter(|_| page.context != "default")
+    else {
+        text(
+            ui,
+            "default context",
+            "Default · always enabled",
+            TEXT,
+            p.text_dim,
+        );
+        return;
+    };
+    ui.push_id(ui.id(&page.context));
+    if project_field(ui, "context name", "Name", &page.context, "", p) {
+        request.field = Some(Edit::RenameContext);
+    }
+    if project_field(ui, "context priority", "Priority", &page.priority, "", p) {
+        request.field = Some(Edit::Priority);
+    }
+    ui.row(
+        "context options",
+        Style {
+            gap: 6.0,
+            ..Style::default()
+        },
+        |ui| {
+            if project_button(ui, "context enabled", "Starts enabled", context.enabled, p) {
+                request.button = Some(Edit::Enabled);
+            }
+            if project_button(
+                ui,
+                "context blocks",
+                "Blocks lower priorities",
+                context.blocks_lower,
+                p,
+            ) {
+                request.button = Some(Edit::BlocksLower);
+            }
+            if project_button(ui, "remove context", "Remove context", false, p) {
+                request.button = Some(Edit::RemoveContext);
+            }
+        },
+    );
+    ui.pop_id();
+}
+
+fn project_action(
+    ui: &mut Ui,
+    page: &crate::project_input::ProjectInput,
+    p: &Palette,
+    request: &mut crate::project_input::Edits,
+) {
+    use crate::project_input::Edit;
+    use engine_app::project_settings::ActionKindSetting::{Axis1d, Axis2d, Button};
+    let Some(action) = page.selected() else {
+        return;
+    };
+    text(ui, "action title", "Action", TEXT, p.text);
+    ui.push_id(ui.id(&page.action));
+    if project_field(ui, "action name", "Name", &page.action, "", p) {
+        request.field = Some(Edit::RenameAction);
+    }
+    ui.row(
+        "action types",
+        Style {
+            gap: 6.0,
+            ..Style::default()
+        },
+        |ui| {
+            for (i, (kind, label)) in [(Button, "Button"), (Axis1d, "1D axis"), (Axis2d, "2D axis")]
+                .into_iter()
+                .enumerate()
+            {
+                ui.push_id(i as u64);
+                if project_button(ui, "action kind", label, kind == action.kind, p) {
+                    request.button = Some(Edit::Kind(kind));
+                }
+                ui.pop_id();
+            }
+            if project_button(ui, "remove action", "Remove action", false, p) {
+                request.button = Some(Edit::RemoveAction);
+            }
+        },
+    );
+    if project_field(ui, "action deadzone", "Deadzone", &page.deadzone, "", p) {
+        request.field = Some(Edit::Deadzone);
+    }
+    text(ui, "binding title", "Bindings", TEXT, p.text);
+    ui.push_id(ui.id(&page.context));
+    for (i, binding) in page.bindings().iter().enumerate() {
+        ui.push_id(i as u64);
+        ui.row(
+            "binding",
+            Style {
+                gap: 6.0,
+                ..Style::default()
+            },
+            |ui| {
+                if project_field(ui, "binding text", "", binding, "", p) {
+                    request.field = Some(Edit::Binding(Some(i)));
+                }
+                if project_button(ui, "listen binding", "Listen", false, p) {
+                    request.button = Some(Edit::Listen(Some(i)));
+                }
+                if project_button(ui, "remove binding", "Remove", false, p) {
+                    request.button = Some(Edit::RemoveBinding(i));
+                }
+            },
+        );
+        ui.pop_id();
+    }
+    ui.row(
+        "new binding",
+        Style {
+            gap: 6.0,
+            ..Style::default()
+        },
+        |ui| {
+            let hint = match action.kind {
+                Button => "e.g. Space or Pad.South",
+                Axis1d => "e.g. KeyA / KeyD or Axis.LeftX",
+                Axis2d => "e.g. KeyW, KeyS, KeyA, KeyD or Stick.Left",
+            };
+            if project_field(ui, "binding text", "", "", hint, p) {
+                request.field = Some(Edit::Binding(None));
+            }
+            if project_button(ui, "listen new binding", "Listen", false, p) {
+                request.button = Some(Edit::Listen(None));
+            }
+        },
+    );
+    ui.pop_id();
+    ui.pop_id();
+}
+
+fn project_field(
+    ui: &mut Ui,
+    key: &str,
+    label: &str,
+    value: &str,
+    hint: &str,
+    p: &Palette,
+) -> bool {
+    let mut committed = false;
+    ui.row(
+        key,
+        Style {
+            size: [Size::Grow(1.0), Size::Fit],
+            gap: 6.0,
+            align_cross: Align::Center,
+            ..Style::default()
+        },
+        |ui| {
+            if !label.is_empty() {
+                ui.text_node(
+                    "label",
+                    Style {
+                        size: [Size::Fixed(65.0), Size::Fit],
+                        ..Style::default()
+                    },
+                    label,
+                    TEXT,
+                    p.text_dim,
+                    false,
+                );
+            }
+            let style = Style {
+                size: [Size::Grow(1.0), Size::Fixed(23.0)],
+                radius: 3.0,
+                background: Some(p.field),
+                padding: [6.0, 0.0, 6.0, 0.0],
+                align_cross: Align::Center,
+                ..Style::default()
+            };
+            committed = ui
+                .text_field("value", value, &field_look(p, style, hint, false))
+                .committed;
+        },
+    );
+    committed
+}
+
+fn project_button(ui: &mut Ui, key: &str, label: &str, active: bool, p: &Palette) -> bool {
+    let hovered = ui.is_hovered(ui.id(key));
+    let background = if active {
+        p.selection
+    } else if hovered {
+        p.field_hover
+    } else {
+        p.field
+    };
+    let id = ui.container(
+        key,
+        Style {
+            size: [Size::Fit, Size::Fixed(23.0)],
+            padding: [6.0, 0.0, 6.0, 0.0],
+            radius: 3.0,
+            background: Some(background),
+            align_cross: Align::Center,
+            ..Style::default()
+        },
+        |ui| {
+            text(ui, "label", label, TEXT, p.text);
+        },
+    );
+    ui.sense(id, true).clicked
 }
 
 /// A script's code: the primary caret's line lit, the selections, the lines in view on
