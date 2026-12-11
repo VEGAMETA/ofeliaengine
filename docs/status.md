@@ -1460,8 +1460,9 @@ Last updated: 2026-12-11.
     (the owner, 2026-10-30).
     **The order after E12 (team decision 2026-10-31, а; "no hurry"):** what a game needs to
     ship first: from E14 the one-button build, the input map and the navigation, physics and
-    lighting settings; then 5a, the layer for Claude Code; then E13's rest (the editor's 2D
-    view onwards) and E14's other parts. On the Pro plan from 2026-10-31: small features
+    lighting settings, then E13's rest (the editor's 2D view onwards) and E14's other
+    parts. The owner deferred external AI-agent integration (5a) on 2026-12-11.
+    On the Pro plan from 2026-10-31: small features
     batched, full gates for big changes only.
   - **Settled (2026-10-30, ADR 0125 accepted, team decisions 1а 2а 3а 4а 5в 6а 7а 8а 9а
     10а):** 2D entities in the one world (the XY plane); metres, 16 pixels a metre by
@@ -1887,8 +1888,8 @@ water and impostors stay in §6):
    - **E10:** materials; **E11:** sound; **E12:** animation; **E13:** 2D; **E14:** the rest
      the engine has (navigation, physics, lighting, video, localization, saves,
      networking, input, profiler, the one-button build).
-5a. **A layer for Claude Code** (the owner, 2026-10-16: "a convenient layer so that Claude
-    Code can be connected as simply as possible and make games by itself, without
+5a. **A layer for Claude Code (deferred 2026-12-11)** (the owner, 2026-10-16: "a convenient
+    layer so that Claude Code can be connected as simply as possible and make games by itself, without
     difficulties or crutches"). Design it with 9; the likely parts:
     - every step headless from the CLI, with machine-readable (JSON) output: cook, build,
       run offscreen, capture frames, compare golden images, read logs and the profiler's
