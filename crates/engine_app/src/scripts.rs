@@ -5740,58 +5740,6 @@ return Spawner
     }
 
     #[test]
-    fn scripts_query_the_scenes_navigation_mesh() {
-        let dir = project(
-            "scene-navigation",
-            &[(
-                "path.luau",
-                r#"local Probe = component("NavigationProbe", { done = 0 })
-function Probe.on_tick(self)
-    if self.done == 0 then
-        assert(nav.closest(vector.create(0, 0.5, 0)) == nil)
-        local empty, missing = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
-        assert(empty == nil and missing == "none")
-    else
-        local floor = nav.closest(vector.create(0, 0.5, 0))
-        assert(floor and math.abs(floor.y) < 0.3)
-        local points, status = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
-        assert(points and status == "complete" and #points >= 2)
-    end
-    self.done += 1
-end
-return Probe
-"#,
-            )],
-        );
-        let mut world = World::new();
-        let mut scripts = load(&dir, &mut world);
-        let probe = world.spawn((Transform::IDENTITY,));
-        scripts.add(&mut world, probe, "NavigationProbe");
-        scripts.tick(&mut world, 0.1);
-        let points = [
-            Vec3::new(-10.0, 0.0, -10.0),
-            Vec3::new(-10.0, 0.0, 10.0),
-            Vec3::new(10.0, 0.0, 10.0),
-            Vec3::new(10.0, 0.0, -10.0),
-        ];
-        let data = engine_nav::bake(
-            &points,
-            &[[0, 1, 2], [0, 2, 3]],
-            &engine_nav::BakeSettings::default(),
-            None,
-        )
-        .unwrap();
-        world.insert_resource(engine_nav::NavMesh::new(&data).unwrap());
-        scripts.tick(&mut world, 0.1);
-        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
-        assert_eq!(
-            read_f32(&world, &scripts, probe, "NavigationProbe", "done"),
-            2.0
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn scripts_read_the_ticks_view_of_input_in_ticks_and_the_frames_in_frames() {
         use engine_input::{Binding, EventKind, Input, InputEvent, InputMap, Key};
         let dir = project(
@@ -6773,6 +6721,58 @@ return Pawn
         assert_eq!(read_f32(&world, &scripts, mine, "Pawn", "ticks"), 3.0);
         assert_eq!(read_f32(&world, &scripts, theirs, "Pawn", "ticks"), 1.0);
         assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripts_query_the_scenes_navigation_mesh() {
+        let dir = project(
+            "scene-navigation",
+            &[(
+                "path.luau",
+                r#"local Probe = component("NavigationProbe", { done = 0 })
+function Probe.on_tick(self)
+    if self.done == 0 then
+        assert(nav.closest(vector.create(0, 0.5, 0)) == nil)
+        local empty, missing = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
+        assert(empty == nil and missing == "none")
+    else
+        local floor = nav.closest(vector.create(0, 0.5, 0))
+        assert(floor and math.abs(floor.y) < 0.3)
+        local points, status = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
+        assert(points and status == "complete" and #points >= 2)
+    end
+    self.done += 1
+end
+return Probe
+"#,
+            )],
+        );
+        let mut world = World::new();
+        let mut scripts = load(&dir, &mut world);
+        let probe = world.spawn((Transform::IDENTITY,));
+        scripts.add(&mut world, probe, "NavigationProbe");
+        scripts.tick(&mut world, 0.1);
+        let points = [
+            Vec3::new(-10.0, 0.0, -10.0),
+            Vec3::new(-10.0, 0.0, 10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(10.0, 0.0, -10.0),
+        ];
+        let data = engine_nav::bake(
+            &points,
+            &[[0, 1, 2], [0, 2, 3]],
+            &engine_nav::BakeSettings::default(),
+            None,
+        )
+        .unwrap();
+        world.insert_resource(engine_nav::NavMesh::new(&data).unwrap());
+        scripts.tick(&mut world, 0.1);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        assert_eq!(
+            read_f32(&world, &scripts, probe, "NavigationProbe", "done"),
+            2.0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
