@@ -33,6 +33,7 @@ engine_audio_decode.workspace = true
 engine_assets.workspace = true
 engine_collision.workspace = true
 engine_physics.workspace = true
+engine_physics2d.workspace = true
 engine_physics_jolt.workspace = true
 # The game's text (ADR 0102): strings packs, or a `loc/` folder compiled and kept live.
 engine_loc.workspace = true

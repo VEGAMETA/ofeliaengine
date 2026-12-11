@@ -886,6 +886,9 @@ Last updated: 2026-10-28.
   - **E13-5a, Box2D 3.2.0** (ADR 0125): updated the vendored backend and the C shim
     for query origins and kinematic targets. Resting contact, casts, deterministic
     stepping, platforms and steady-state allocations passed their release tests.
+  - **E13-5 2D scene bodies** (ADR 0125): `Collider2d` and `Body2d` are saved as
+    scene components and synchronized with Box2D during the player's fixed tick.
+    Dynamic bodies update their XY pose, and Stop clears their physics world.
   - **Remaining tile map tools and auto-tiling deferred** (the owner, 2026-12-11).
   - **E13-3c-1, painting tile maps** (#529): Image: New Tile Set…, a dropped `.tileset`
     makes a map, Tab paints (left), erases (right), Ctrl+click picks; a stroke one undo

@@ -602,6 +602,7 @@ pub struct Player {
     /// The player's own physics world (`PlayerSettings::physics`, ADR 0114 E7-3), and its
     /// last error, said once.
     own_physics: Option<crate::ScenePhysics>,
+    physics2d: Option<Box<crate::ScenePhysics2d>>,
     physics_error: Option<String>,
     /// The 2D world (ADR 0125): the sprites' poses before and after the ticks that moved
     /// them, the canvas a 2D view's frame records, the project's sorting layers.
@@ -1266,6 +1267,7 @@ impl Player {
             debugger: None,
             scene_error: None,
             own_physics: None,
+            physics2d: None,
             physics_error: None,
             sprites,
             assets: assets(settings),
@@ -1348,6 +1350,16 @@ impl Player {
     /// The player's own physics world, to add bodies of the game's own or query it.
     pub fn physics_mut(&mut self) -> Option<&mut crate::ScenePhysics> {
         self.own_physics.as_mut()
+    }
+
+    /// The scene's 2D physics world, created when its first collider reaches a tick.
+    pub fn physics2d(&self) -> Option<&crate::ScenePhysics2d> {
+        self.physics2d.as_deref()
+    }
+
+    /// The scene's 2D world, for game code to control bodies or run queries.
+    pub fn physics2d_mut(&mut self) -> Option<&mut crate::ScenePhysics2d> {
+        self.physics2d.as_deref_mut()
     }
 
     /// Loads a scene file (ADR 0108; a path relative to `PlayerSettings::project`) into the
@@ -1617,6 +1629,7 @@ impl Player {
         self.end_script_stop();
         self.videos.close_all();
         self.sound.stop_all();
+        self.physics2d = None;
         // The characters' graphs start again from their animators as the world is put back
         // (ADR 0124's E12-5e): their states are the player's, not the world's.
         self.assets.restart_graphs();
@@ -2209,6 +2222,7 @@ impl Player {
             {
                 say_once(&mut self.physics_error, &e.to_string());
             }
+            crate::physics2d::step(&mut self.physics2d, world, dt);
             if let Some(host) = self.net.as_deref_mut()
                 && !host.is_client()
             {
@@ -3412,6 +3426,7 @@ impl Player {
             // The player's own physics world, stepped after each tick's game hook and
             // interpolated in the presentation; scripts query the game's, else this one.
             let own_physics = RefCell::new(self.own_physics.as_mut());
+            let physics2d = &mut self.physics2d;
             // The debugger's stage (ADR 0119): the scripts' stages run on its fiber, but a
             // joined client's, whose ticks its prediction drives.
             let debug = RefCell::new(if joined {
@@ -3609,6 +3624,7 @@ impl Player {
                         {
                             say_once(physics_error, &e.to_string());
                         }
+                        crate::physics2d::step(physics2d, world, dt);
                         // Hosting: the pawns given, the events, the snapshots out.
                         if let Some(host) = net.as_mut() {
                             host.host_tick_end(world, Instant::now());

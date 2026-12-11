@@ -1263,4 +1263,23 @@ to eight finite body-space points. Box2D computes the hull and rejects degenerat
 point sets before adding a shape. The same ray and overlap queries see these colliders
 on their assigned layers.
 
-Scene components, their editor tools and script bindings follow in E13-5.
+## Scene bodies in E13-5
+
+A `Collider2d` holds a box, circle, capsule or polygon, its material and its query
+layer. A collider alone is static. Add `Body2d` to choose dynamic or kinematic
+motion. Both components use the scene grammar.
+
+```text
+Body2d.motion = Dynamic
+Collider2d.shape = Box
+Collider2d.half_extents = (0.5, 0.5)
+```
+
+The player creates a `ScenePhysics2d` when a collider first reaches the fixed tick.
+It steps the Box2D world after the game hook. Dynamic motion updates XY and the
+rotation about Z. The entity's Z still controls its position out of the plane.
+Disabled or removed colliders leave the world, and stopping Play drops that world's
+body handles. Rust games can query the world through `Player::physics2d`.
+
+The scene round-trip test covers a polygon floor, a dynamic body under a parent and
+disabling the floor. The offscreen test exercises the player's tick and restart.

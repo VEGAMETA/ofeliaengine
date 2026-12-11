@@ -281,6 +281,7 @@ dependencies = [
  "engine_net",
  "engine_net_transport",
  "engine_physics",
+ "engine_physics2d",
  "engine_physics_jolt",
  "engine_platform",
  "engine_profiler",

@@ -1,0 +1,549 @@
+//! Scene bodies and colliders in the XY plane (ADR 0125, E13-5).
+
+use engine_core::math::{Affine3A, Mat2, Quat, Vec2, Vec3};
+use engine_ecs::{Entity, QueryState, Transform, Without, World};
+use engine_physics2d::{
+    BodyId, BodyKind, MAX_POLYGON_POINTS, Material, Physics2dError, Shape, Transform2d, Velocity2d,
+    World2d,
+};
+use engine_reflect::Reflect;
+use engine_runtime::{Disabled, Inactive};
+use std::collections::BTreeMap;
+
+/// What drives a 2D body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
+#[repr(u8)]
+pub enum Motion2d {
+    /// Geometry that stands still.
+    Static,
+    /// Follows the scene transform and pushes dynamic bodies.
+    Kinematic,
+    /// Moves under gravity and contacts.
+    #[default]
+    Dynamic,
+}
+
+impl From<Motion2d> for BodyKind {
+    fn from(motion: Motion2d) -> Self {
+        match motion {
+            Motion2d::Static => Self::Static,
+            Motion2d::Kinematic => Self::Kinematic,
+            Motion2d::Dynamic => Self::Dynamic,
+        }
+    }
+}
+
+/// Motion for an entity with a [`Collider2d`]. A collider by itself is static.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
+pub struct Body2d {
+    /// What drives the body.
+    pub motion: Motion2d,
+}
+
+engine_ecs::reflect_component!(Body2d);
+
+/// Which local dimensions a collider uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
+#[repr(u8)]
+pub enum ColliderShape2d {
+    /// A box in local XY.
+    #[default]
+    Box,
+    /// A circle at the entity's origin.
+    Circle,
+    /// A capsule along local Y, around the origin.
+    Capsule,
+    /// Convex hull of three to eight points in local XY.
+    Polygon,
+}
+
+/// A shape on an entity's XY transform and the surface it gives Box2D.
+#[derive(Debug, Clone, PartialEq, Reflect)]
+pub struct Collider2d {
+    /// Local geometry.
+    pub shape: ColliderShape2d,
+    /// Half the dimensions of a box.
+    pub half_extents: Vec2,
+    /// The radius of a circle or capsule.
+    pub radius: f32,
+    /// Half the distance between the centres of a capsule's caps.
+    pub half_length: f32,
+    /// Local points of a polygon's hull.
+    pub points: Vec<Vec2>,
+    /// Mass per square metre.
+    pub density: f32,
+    /// Coulomb friction.
+    pub friction: f32,
+    /// Bounciness.
+    pub restitution: f32,
+    /// A layer for casts and overlaps, from 0 to 63.
+    pub layer: u8,
+}
+
+impl Default for Collider2d {
+    fn default() -> Self {
+        let material = Material::default();
+        Self {
+            shape: ColliderShape2d::Box,
+            half_extents: Vec2::splat(0.5),
+            radius: 0.5,
+            half_length: 0.5,
+            points: Vec::new(),
+            density: material.density,
+            friction: material.friction,
+            restitution: material.restitution,
+            layer: 0,
+        }
+    }
+}
+
+engine_ecs::reflect_component!(Collider2d);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Geometry {
+    Primitive(Shape),
+    Polygon {
+        points: [Vec2; MAX_POLYGON_POINTS],
+        count: usize,
+    },
+}
+
+fn polygon(points: &[Vec2], x: Vec2, y: Vec2) -> Option<Geometry> {
+    if !(3..=MAX_POLYGON_POINTS).contains(&points.len())
+        || points.iter().any(|point| !point.is_finite())
+    {
+        return None;
+    }
+    let mut placed = [Vec2::ZERO; MAX_POLYGON_POINTS];
+    for (out, point) in placed.iter_mut().zip(points) {
+        *out = x * point.x + y * point.y;
+    }
+    Some(Geometry::Polygon {
+        points: placed,
+        count: points.len(),
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Description {
+    motion: Motion2d,
+    shape: Geometry,
+    material: Material,
+    layer: u8,
+}
+
+impl Description {
+    fn new(collider: &Collider2d, motion: Motion2d, x: Vec2, y: Vec2) -> Option<Self> {
+        if collider.layer >= 64
+            || [collider.density, collider.friction, collider.restitution]
+                .into_iter()
+                .any(|value| !value.is_finite() || value < 0.0)
+            || collider.restitution > 1.0
+        {
+            return None;
+        }
+        let scale = Vec2::new(x.length(), y.length());
+        let half = collider.half_extents;
+        let valid_box = half.is_finite() && half.min_element() > 0.0;
+        let radius = collider.radius;
+        let half_length = collider.half_length;
+        let valid_radius = radius.is_finite() && radius > 0.0;
+        let shape = match collider.shape {
+            ColliderShape2d::Box if valid_box && y.x.abs() > 1e-5 => {
+                let [a, b] = half.to_array();
+                polygon(
+                    &[
+                        Vec2::new(-a, -b),
+                        Vec2::new(a, -b),
+                        Vec2::new(a, b),
+                        Vec2::new(-a, b),
+                    ],
+                    x,
+                    y,
+                )?
+            }
+            ColliderShape2d::Box if valid_box => Geometry::Primitive(Shape::Box {
+                half_extents: half * scale,
+            }),
+            ColliderShape2d::Circle if valid_radius => Geometry::Primitive(Shape::Circle {
+                radius: radius * scale.max_element(),
+            }),
+            ColliderShape2d::Capsule
+                if valid_radius && half_length.is_finite() && half_length >= 0.0 =>
+            {
+                Geometry::Primitive(Shape::Capsule {
+                    half_length: half_length * scale.y,
+                    radius: radius * scale.max_element(),
+                })
+            }
+            ColliderShape2d::Polygon => polygon(&collider.points, x, y)?,
+            _ => return None,
+        };
+        Some(Self {
+            motion,
+            shape,
+            material: Material {
+                density: collider.density,
+                friction: collider.friction,
+                restitution: collider.restitution,
+            },
+            layer: collider.layer,
+        })
+    }
+
+    fn attach(self, world: &mut World2d, body: BodyId) -> Result<(), Physics2dError> {
+        match self.shape {
+            Geometry::Primitive(shape) => {
+                world.add_shape_on_layer(body, shape, self.material, self.layer)
+            }
+            Geometry::Polygon { points, count } => {
+                world.add_polygon_on_layer(body, &points[..count], self.material, self.layer)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Input {
+    entity: Entity,
+    description: Description,
+    local: Transform,
+    parent: Affine3A,
+    pose: Transform2d,
+}
+
+fn xy_basis(transform: Affine3A) -> Mat2 {
+    Mat2::from_cols(
+        Vec3::from(transform.matrix3.x_axis).truncate(),
+        Vec3::from(transform.matrix3.y_axis).truncate(),
+    )
+}
+
+impl Input {
+    fn read(
+        world: &World,
+        entity: Entity,
+        collider: &Collider2d,
+        body: Option<&Body2d>,
+        local: Transform,
+    ) -> Option<Self> {
+        if world.get::<Disabled>(entity).is_some() {
+            return None;
+        }
+        let mut parent = Affine3A::IDENTITY;
+        let mut at = world.parent(entity);
+        while let Some(ancestor) = at {
+            if world.get::<Disabled>(ancestor).is_some() {
+                return None;
+            }
+            if let Some(transform) = world.get::<Transform>(ancestor) {
+                parent = transform.to_affine() * parent;
+            }
+            at = world.parent(ancestor);
+        }
+        let placed = parent * local.to_affine();
+        let basis = xy_basis(placed);
+        let (x, y) = (basis.x_axis, basis.y_axis);
+        let at = Vec3::from(placed.translation);
+        if !at.is_finite()
+            || !x.is_finite()
+            || !y.is_finite()
+            || x.perp_dot(y).abs() <= 1e-8
+            || xy_basis(parent).determinant().abs() <= 1e-8
+        {
+            return None;
+        }
+        let angle = x.y.atan2(x.x);
+        let (sin, cos) = angle.sin_cos();
+        let unrotate =
+            |axis: Vec2| Vec2::new(axis.x * cos + axis.y * sin, axis.y * cos - axis.x * sin);
+        let parent_basis = xy_basis(parent);
+        let scale_x2 = parent_basis.x_axis.length_squared();
+        let tolerance = 8.0 * f32::EPSILON * scale_x2;
+        let uniform = (parent_basis.y_axis.length_squared() - scale_x2).abs() <= tolerance
+            && parent_basis.x_axis.dot(parent_basis.y_axis).abs() <= tolerance;
+        let (body_x, body_y) = if uniform && local.rotation.x == 0.0 && local.rotation.y == 0.0 {
+            // Turning a body under a uniform placement keeps its collider.
+            let scale = scale_x2.sqrt();
+            let sign = (parent_basis.determinant() * local.scale.x).signum();
+            (
+                Vec2::new(scale * local.scale.x.abs(), 0.0),
+                Vec2::new(0.0, scale * local.scale.y * sign),
+            )
+        } else {
+            (unrotate(x), unrotate(y))
+        };
+        let description = Description::new(
+            collider,
+            body.map_or(Motion2d::Static, |body| body.motion),
+            body_x,
+            body_y,
+        )?;
+        Some(Self {
+            entity,
+            description,
+            local,
+            parent,
+            pose: Transform2d {
+                position: at.truncate(),
+                angle,
+            },
+        })
+    }
+
+    fn placed(self, pose: Transform2d) -> Transform {
+        let inverse = xy_basis(self.parent).inverse();
+        let (sin, cos) = pose.angle.sin_cos();
+        let direction = inverse * Vec2::new(cos, sin) * self.local.scale.x.signum();
+        let angle = direction.y.atan2(direction.x);
+        let origin = self
+            .parent
+            .transform_point3(Vec3::new(0.0, 0.0, self.local.translation.z))
+            .truncate();
+        let at = inverse * (pose.position - origin);
+        let mut local = self.local;
+        local.translation = at.extend(local.translation.z);
+        local.rotation = Quat::from_rotation_z(angle);
+        local
+    }
+}
+
+struct Placed {
+    description: Description,
+    body: Option<BodyId>,
+    local: Transform,
+    parent: Affine3A,
+    tick: u64,
+}
+
+type Colliders = QueryState<
+    (
+        Entity,
+        &'static Collider2d,
+        Option<&'static Body2d>,
+        &'static Transform,
+    ),
+    Without<Inactive>,
+>;
+
+/// A Box2D world synchronized with the scene's active 2D colliders.
+pub struct ScenePhysics2d {
+    backend: World2d,
+    colliders: Colliders,
+    inputs: Vec<Input>,
+    bodies: BTreeMap<Entity, Placed>,
+    tick: u64,
+}
+
+impl ScenePhysics2d {
+    /// A world that simulates on the XY plane.
+    pub fn new(world: &mut World, gravity: Vec2) -> Self {
+        Self {
+            backend: World2d::new(gravity),
+            colliders: QueryState::new(world),
+            inputs: Vec::new(),
+            bodies: BTreeMap::new(),
+            tick: 0,
+        }
+    }
+
+    /// The Box2D world, for casts, overlaps and contacts.
+    pub fn backend(&self) -> &World2d {
+        &self.backend
+    }
+
+    /// The Box2D world, for game code to control the bodies.
+    pub fn backend_mut(&mut self) -> &mut World2d {
+        &mut self.backend
+    }
+
+    /// The current Box2D body of a scene entity.
+    pub fn body_of(&self, entity: Entity) -> Option<BodyId> {
+        self.bodies.get(&entity)?.body
+    }
+
+    /// Synchronizes colliders, takes a fixed Box2D step and places the dynamic bodies.
+    pub fn step(&mut self, world: &mut World, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        engine_profiler::zone!("app::ScenePhysics2d::step");
+        self.tick = self.tick.wrapping_add(1);
+        self.inputs.clear();
+        self.inputs.extend(
+            self.colliders
+                .iter_readonly(world)
+                .filter_map(|(e, c, body, t)| Input::read(world, e, c, body, *t)),
+        );
+        self.inputs.sort_unstable_by_key(|input| input.entity);
+        let tick = self.tick;
+        let backend = &mut self.backend;
+        for &input in &self.inputs {
+            let body = self
+                .bodies
+                .entry(input.entity)
+                .or_insert_with(|| Self::make(backend, input, tick));
+            if input.description != body.description {
+                let velocity = body.body.and_then(|id| {
+                    let velocity = backend.velocity(id).ok();
+                    let _ = backend.destroy_body(id);
+                    velocity
+                });
+                *body = Self::make(backend, input, tick);
+                if input.description.motion == Motion2d::Dynamic
+                    && let (Some(id), Some(velocity)) = (body.body, velocity)
+                {
+                    let _ = backend.set_velocity(id, velocity);
+                }
+            }
+            if let Some(id) = body.body {
+                match input.description.motion {
+                    Motion2d::Kinematic => {
+                        if backend.transform(id).is_ok_and(|at| {
+                            at.position.distance_squared(input.pose.position) < 1e-8
+                                && (at.angle - input.pose.angle).cos() > 1.0 - 4.0 * f32::EPSILON
+                        }) {
+                            let _ = backend.set_velocity(id, Velocity2d::default());
+                        } else {
+                            let _ = backend.move_kinematic(id, input.pose, dt);
+                        }
+                    }
+                    _ if input.local != body.local || input.parent != body.parent => {
+                        let _ = backend.set_transform(id, input.pose);
+                    }
+                    _ => {}
+                }
+            }
+            body.tick = tick;
+            body.local = input.local;
+            body.parent = input.parent;
+        }
+        self.bodies.retain(|_, body| {
+            if body.tick == tick {
+                return true;
+            }
+            if let Some(id) = body.body {
+                let _ = backend.destroy_body(id);
+            }
+            false
+        });
+        backend.step(dt, 4);
+        for &input in &self.inputs {
+            if input.description.motion != Motion2d::Dynamic {
+                continue;
+            }
+            if let Some(body) = self.bodies.get_mut(&input.entity)
+                && let Some(id) = body.body
+                && let Ok(pose) = backend.transform(id)
+            {
+                let local = input.placed(pose);
+                if local != input.local
+                    && let Some(transform) = world.get_mut::<Transform>(input.entity)
+                {
+                    *transform = local;
+                }
+                body.local = local;
+            }
+        }
+    }
+
+    fn make(backend: &mut World2d, input: Input, tick: u64) -> Placed {
+        let pose = input.pose;
+        let id = backend.create_body(input.description.motion.into(), pose.position, pose.angle);
+        let body = match input.description.attach(backend, id) {
+            Ok(()) => Some(id),
+            Err(error) => {
+                let _ = backend.destroy_body(id);
+                log::warn!(target: "engine_app::physics2d", "Collider on {:?} failed ({error})", input.entity);
+                None
+            }
+        };
+        Placed {
+            description: input.description,
+            body,
+            local: input.local,
+            parent: input.parent,
+            tick,
+        }
+    }
+}
+
+pub(crate) fn step(physics: &mut Option<Box<ScenePhysics2d>>, world: &mut World, dt: f32) {
+    if physics.is_none() && world.component_id::<Collider2d>().is_some() {
+        *physics = Some(Box::new(ScenePhysics2d::new(world, Vec2::new(0.0, -9.81))));
+    }
+    if let Some(physics) = physics {
+        physics.step(world, dt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use engine_scene::{Name, SceneId, SceneRegistry};
+
+    #[test]
+    fn saved_2d_colliders_and_bodies_simulate_under_a_parent() {
+        let mut scene = World::new();
+        let parent = scene.spawn((
+            SceneId::new(),
+            Name::new("Parent"),
+            Transform::from_xyz(3.0, 0.0, 8.0),
+        ));
+        scene.spawn((
+            SceneId::new(),
+            Name::new("Ground"),
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            Collider2d {
+                shape: ColliderShape2d::Polygon,
+                points: vec![
+                    Vec2::new(-8.0, -0.5),
+                    Vec2::new(8.0, -0.5),
+                    Vec2::new(8.0, 0.5),
+                    Vec2::new(-8.0, 0.5),
+                ],
+                ..Collider2d::default()
+            },
+        ));
+        let sprite = scene.spawn((
+            SceneId::new(),
+            Name::new("Crate"),
+            Transform::from_xyz(0.0, 3.0, 2.0),
+            Collider2d::default(),
+            Body2d::default(),
+        ));
+        scene.set_parent(sprite, Some(parent)).unwrap();
+        let registry = SceneRegistry::from_program();
+        let mut text = String::new();
+        engine_scene::save_with(
+            &mut scene,
+            &registry,
+            &engine_scene::SaveOptions::default(),
+            &mut text,
+        )
+        .unwrap();
+        let mut world = World::new();
+        let loaded = engine_scene::load(&mut world, &registry, &text).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let sprite = engine_scene::find_named(&mut world, "Crate").unwrap();
+        let floor = engine_scene::find_named(&mut world, "Ground").unwrap();
+        let mut physics = ScenePhysics2d::new(&mut world, Vec2::new(0.0, -10.0));
+        for _ in 0..180 {
+            physics.step(&mut world, 1.0 / 60.0);
+        }
+        let at = world.get::<Transform>(sprite).unwrap().translation;
+        assert!((at.y - 0.5).abs() < 0.03, "{at:?}");
+        assert_eq!(at.z, 2.0);
+        let body = physics.body_of(sprite).unwrap();
+        let pose = physics.backend().transform(body).unwrap();
+        assert!((pose.position.x - 3.0).abs() < 0.01, "{pose:?}");
+        world.insert(floor, Disabled::default());
+        for _ in 0..30 {
+            physics.step(&mut world, 1.0 / 60.0);
+        }
+        assert!(physics.body_of(floor).is_none());
+        assert!(world.get::<Transform>(sprite).unwrap().translation.y < 0.0);
+    }
+}

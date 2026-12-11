@@ -72,6 +72,7 @@ mod loading;
 mod net;
 mod overlay;
 mod physics;
+mod physics2d;
 mod player;
 pub mod prelude;
 mod previews;
@@ -123,6 +124,7 @@ pub use net::{
 };
 pub use overlay::{Overlay, OverlayOutput, OverlayPass, OverlayView};
 pub use physics::{SceneBodies, ScenePhysics, Trigger, TriggerShape};
+pub use physics2d::{Body2d, Collider2d, ColliderShape2d, Motion2d, ScenePhysics2d};
 pub use player::{AppError, MAX_UI_CANVASES, Player, Presentation, SceneInfo, Setup, UiLayer};
 /// Previews the player draws (ADR 0112): an asset's parts alone, read back.
 pub use previews::{
