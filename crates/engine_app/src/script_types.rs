@@ -339,6 +339,15 @@ declare physics: {
 -- The game's input, by its actions' names (the game's input map): in tick hooks the
 -- tick's view (a tap shorter than a tick still counts), in frame hooks the frame's.
 declare input: {
+    -- Starts capturing a binding for the action.
+    listen: (action: string) -> (boolean, string?),
+    -- Returns the captured binding once, and whether capture is still pending.
+    take_binding: () -> (string?, boolean),
+    cancel_listen: () -> (),
+    -- Saves a replacement for the authored binding. Indices start at 1.
+    rebind: (action: string, binding: string, index: number?) -> (boolean, string?),
+    -- Restores the authored bindings.
+    reset: () -> (boolean, string?),
     -- Whether the action is held.
     pressed: (action: string) -> boolean,
     -- Whether it went down in this view.
@@ -351,15 +360,6 @@ declare input: {
     axis: (action: string) -> number,
     -- A 2D axis as a vector (x, y, 0), at most 1 long.
     vector: (action: string) -> vector,
-    -- Starts capturing a binding for the action.
-    listen: (action: string) -> (boolean, string?),
-    -- Returns the captured binding once, and whether capture is still pending.
-    take_binding: () -> (string?, boolean),
-    cancel_listen: () -> (),
-    -- Saves a replacement for the authored binding. Indices start at 1.
-    rebind: (action: string, binding: string, index: number?) -> (boolean, string?),
-    -- Restores the authored bindings.
-    reset: () -> (boolean, string?),
 }
 
 -- The world's random numbers: seeded, the same on every machine, kept by saves and
