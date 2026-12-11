@@ -1256,4 +1256,11 @@ version. Times are in microseconds.
 | Mover median | 1.80 | 0.20 |
 | Mover p99 | 7.80 | 1.80 |
 
+## Convex colliders in E13-5
+
+`World2d::add_polygon` and `add_polygon_on_layer` attach a convex hull from three
+to eight finite body-space points. Box2D computes the hull and rejects degenerate
+point sets before adding a shape. The same ray and overlap queries see these colliders
+on their assigned layers.
+
 Scene components, their editor tools and script bindings follow in E13-5.

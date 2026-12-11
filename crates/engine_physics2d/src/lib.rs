@@ -1,9 +1,9 @@
 //! 2D physics on Box2D v3 (ADR 0028).
 //!
-//! A deliberately small layer: rigid bodies (static, kinematic, dynamic) with box, circle
-//! and capsule shapes on up to 64 query layers, stepping, transforms, velocities,
+//! A deliberately small layer: rigid bodies (static, kinematic, dynamic) with box, circle,
+//! capsule and convex polygon colliders on up to 64 query layers, stepping, transforms, velocities,
 //! kinematic targets, begin-contact events, ray and shape casts, overlaps and a capsule
-//! character mover ([`Mover2d`], ADR 0066). Joints, polygons, chains, sensors,
+//! character mover ([`Mover2d`], ADR 0066). Joints, chains, sensors,
 //! save/restore and multithreading come when a game needs them.
 //!
 //! Box2D is vendored as C source (`third_party/box2d`, v3.2.0, MIT) and reached through
@@ -66,6 +66,15 @@ mod ffi {
             restitution: f32,
             layer: i32,
         );
+        pub(crate) fn e2d_body_add_polygon(
+            body: u64,
+            xy: *const f32,
+            count: i32,
+            density: f32,
+            friction: f32,
+            restitution: f32,
+            layer: i32,
+        ) -> i32;
         pub(crate) fn e2d_body_set_target(body: u64, x: f32, y: f32, angle: f32, dt: f32);
         pub(crate) fn e2d_cast_ray(
             world: u32,
@@ -152,6 +161,9 @@ pub struct BodyId {
     raw: u64,
     world: u64,
 }
+
+/// The maximum number of points in a convex polygon collider.
+pub const MAX_POLYGON_POINTS: usize = 8;
 
 /// A collision shape, centred on the body's origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -333,7 +345,7 @@ pub struct ContactBegin {
 pub enum Physics2dError {
     /// The body was destroyed (or never existed in this world).
     InvalidBody,
-    /// Shape dimensions must be positive and finite.
+    /// The primitive dimensions or polygon geometry are invalid.
     InvalidShape,
     /// Layers are `0..64`.
     InvalidLayer,
@@ -343,7 +355,7 @@ impl core::fmt::Display for Physics2dError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidBody => write!(f, "the body does not exist"),
-            Self::InvalidShape => write!(f, "shape dimensions must be positive and finite"),
+            Self::InvalidShape => write!(f, "invalid shape geometry"),
             Self::InvalidLayer => write!(f, "layers are 0..64"),
         }
     }
@@ -474,6 +486,65 @@ impl World2d {
                 1 => ffi::e2d_body_add_box(raw, a, b, density, friction, restitution, layer),
                 _ => ffi::e2d_body_add_capsule(raw, a, b, density, friction, restitution, layer),
             }
+        }
+        Ok(())
+    }
+
+    /// Attaches a convex polygon in body space on query layer zero.
+    ///
+    /// # Errors
+    ///
+    /// The body is invalid, or the points do not form a polygon. See
+    /// [`Self::add_polygon_on_layer`].
+    pub fn add_polygon(
+        &mut self,
+        body: BodyId,
+        points: &[Vec2],
+        material: Material,
+    ) -> Result<(), Physics2dError> {
+        self.add_polygon_on_layer(body, points, material, 0)
+    }
+
+    /// Attaches the convex hull of three to [`MAX_POLYGON_POINTS`] body-space points.
+    /// The points can be unordered. The polygon uses the given query layer.
+    ///
+    /// # Errors
+    ///
+    /// The body or layer is invalid, or the points are nonfinite or fail to form a hull.
+    pub fn add_polygon_on_layer(
+        &mut self,
+        body: BodyId,
+        points: &[Vec2],
+        material: Material,
+        layer: u8,
+    ) -> Result<(), Physics2dError> {
+        let raw = self.check(body)?;
+        if layer >= 64 {
+            return Err(Physics2dError::InvalidLayer);
+        }
+        if !(3..=MAX_POLYGON_POINTS).contains(&points.len())
+            || points.iter().any(|point| !point.is_finite())
+        {
+            return Err(Physics2dError::InvalidShape);
+        }
+        let mut xy = [0.0; 2 * MAX_POLYGON_POINTS];
+        for (pair, point) in xy.chunks_exact_mut(2).zip(points) {
+            pair.copy_from_slice(&point.to_array());
+        }
+        // SAFETY: the body belongs to this world and the array has two floats per point.
+        let made = unsafe {
+            ffi::e2d_body_add_polygon(
+                raw,
+                xy.as_ptr(),
+                points.len() as i32,
+                material.density,
+                material.friction,
+                material.restitution,
+                i32::from(layer),
+            )
+        };
+        if made == 0 {
+            return Err(Physics2dError::InvalidShape);
         }
         Ok(())
     }

@@ -108,6 +108,21 @@ void e2d_body_add_capsule(uint64_t body, float half_length, float radius, float 
 	b2CreateCapsuleShape(body_from_u64(body), &def, &capsule);
 }
 
+int e2d_body_add_polygon(uint64_t body, const float* xy, int count, float density, float friction, float restitution, int layer)
+{
+	_Static_assert(B2_MAX_POLYGON_VERTICES == 8, "Rust uses the same polygon point limit");
+	b2Vec2 points[B2_MAX_POLYGON_VERTICES];
+	for (int i = 0; i < count; ++i)
+		points[i] = (b2Vec2){xy[2 * i], xy[2 * i + 1]};
+	b2Hull hull = b2ComputeHull(points, count);
+	if (hull.count < 3)
+		return 0;
+	b2ShapeDef def = shape_def(density, friction, restitution, layer);
+	b2Polygon polygon = b2MakePolygon(&hull, 0.0f);
+	b2ShapeId shape = b2CreatePolygonShape(body_from_u64(body), &def, &polygon);
+	return B2_IS_NON_NULL(shape) ? 1 : 0;
+}
+
 // out: x, y, angle.
 void e2d_body_transform(uint64_t body, float* out)
 {

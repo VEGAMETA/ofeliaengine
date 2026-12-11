@@ -5,10 +5,43 @@
 
 use engine_core::math::Vec2;
 use engine_physics2d::{
-    BodyId, BodyKind, Material, Mover2d, QueryFilter2d, Shape, Transform2d, World2d,
+    BodyId, BodyKind, Material, Mover2d, Physics2dError, QueryFilter2d, Shape, Transform2d, World2d,
 };
 
 const DT: f32 = 1.0 / 60.0;
+
+#[test]
+fn polygon_points_form_a_collider_on_the_requested_layer() {
+    let mut world = World2d::new(Vec2::ZERO);
+    let body = world.create_body(BodyKind::Static, Vec2::new(3.0, 2.0), 0.0);
+    let material = Material::default();
+    assert_eq!(
+        world.add_polygon(body, &[Vec2::ZERO, Vec2::X, 2.0 * Vec2::X], material),
+        Err(Physics2dError::InvalidShape)
+    );
+    assert_eq!(
+        world.add_polygon(
+            body,
+            &[Vec2::ZERO, Vec2::X, Vec2::new(f32::NAN, 1.0)],
+            material
+        ),
+        Err(Physics2dError::InvalidShape)
+    );
+    let points = [Vec2::new(0.0, 0.25), Vec2::Y, Vec2::NEG_X, Vec2::X];
+    world
+        .add_polygon_on_layer(body, &points, material, 3)
+        .unwrap();
+    let from = Vec2::new(3.0, 5.0);
+    let ray = Vec2::new(0.0, -4.0);
+    let layer = |layers| QueryFilter2d {
+        layers,
+        ignore: None,
+    };
+    assert!(world.raycast(from, ray, layer(1)).is_none());
+    let hit = world.raycast(from, ray, layer(1 << 3)).unwrap();
+    assert_eq!(hit.body, body);
+    assert!((hit.point.y - 3.0).abs() < 0.005);
+}
 
 fn fixed_box(w: &mut World2d, center: Vec2, half: Vec2, angle: f32, layer: u8) -> BodyId {
     let b = w.create_body(BodyKind::Static, center, angle);
