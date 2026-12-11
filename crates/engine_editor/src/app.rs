@@ -91,6 +91,7 @@ use crate::transform::{self, KeyTransform};
 use crate::undo::{PlayChange, PlayMark, WorldSnapshot};
 use crate::{Chord, CommandId, Commands, Fuzzy, History, KeyContext, Keymap, Match};
 use core::any::TypeId;
+use engine_app::project_settings::{InputSettings, SETTINGS_FOLDER};
 use engine_app::scripts::{ErrorStops, Place, Resume};
 use engine_app::{
     AppError, AssetMeta, AudioListener, AudioSource, AudioSource3D, Brush, BrushGroup, BrushOp,
@@ -116,7 +117,7 @@ use engine_scene::{
 };
 use engine_ui::{Theme, Ui, UiKey};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -3967,6 +3968,9 @@ struct Editor {
     graph_names: engine_app::script_types::GraphNames,
     graph_names_at: Option<u64>,
     graph_files: Option<u64>,
+    /// Input action names for Luau. Read on open and after a settings-file change.
+    input_action_names: BTreeSet<String>,
+    input_action_names_pending: bool,
     /// The active brush's side handles (ADR 0110 E2b-3c), the one under the pointer, and
     /// a side being dragged.
     handles: Handles,
@@ -4988,6 +4992,8 @@ impl Editor {
             graph_names: engine_app::script_types::GraphNames::default(),
             graph_names_at: None,
             graph_files: None,
+            input_action_names: BTreeSet::new(),
+            input_action_names_pending: true,
             handles: Handles::default(),
             hovered_side: None,
             side_drag: None,
@@ -13871,7 +13877,11 @@ impl Editor {
                         let first_letter = (c.is_alphabetic() || c == '_')
                             && script.completing.is_none()
                             && word == c.len_utf8();
-                        ask_list |= c == '.' || c == ':' || first_letter;
+                        let new_string = script.language == Language::Luau
+                            && matches!(c, '"' | '\'')
+                            && complete::quoted_at(script.doc.line(head.line), head.col)
+                                .is_some_and(|s| s.start == head.col);
+                        ask_list |= c == '.' || c == ':' || first_letter || new_string;
                         // Inside a call's parentheses, its signature.
                         ask_signature |= c == '(' || c == ',';
                         Effect::Edited
@@ -13953,33 +13963,41 @@ impl Editor {
         }
         if ask_list && let Some(checker) = self.checkers.of(script.language) {
             let head = script.doc.primary().head;
-            let start = complete::word_start(&script.doc, head);
+            let quoted = if script.language == Language::Luau {
+                complete::quoted_at(script.doc.line(head.line), head.col)
+            } else {
+                None
+            };
+            let start = quoted.map_or_else(
+                || complete::word_start(&script.doc, head),
+                |s| Pos::new(head.line, s.start),
+            );
             let stamp = Stamp {
                 generation: script.generation,
                 version: script.doc.version(),
             };
-            let at = (start.line as u32, start.col as u32);
             let mut text = script.doc.text();
-            // A string being typed is closed at the caret for the question, so Luau answers
-            // with its string choices (an animator's parameters, ADR 0124's E12-5c) and not
-            // with every global.
-            if script.language == Language::Luau
-                && let Some(quote) = complete::open_quote(script.doc.line(head.line), head.col)
-            {
+            // Close an unfinished string in the analysis copy so Luau offers string choices.
+            if let Some(s) = quoted.filter(|s| s.end.is_none()) {
                 let before: usize = (0..head.line).map(|l| script.doc.line(l).len() + 1).sum();
-                text.insert(before + head.col, quote);
+                let mut end = before + head.col;
+                if s.escaped {
+                    text.insert(end, '\\');
+                    end += 1;
+                }
+                text.insert(end, s.quote);
             }
-            checker.complete(&script.module(), text, stamp, at);
-            script.completing = Some(Completing::new(start));
+            checker.complete(
+                &script.module(),
+                text,
+                stamp,
+                (start.line as u32, start.col as u32),
+            );
+            script.completing = Some(Completing::new(start, quoted.map(|s| s.quote)));
         }
         // Open while the caret is in its word, narrowed to what is typed of it.
         if let Some(list) = &mut script.completing {
-            let head = script.doc.primary().head;
-            let line = script.doc.line(head.line);
-            let typed = (head.line == list.start.line && head.col >= list.start.col)
-                .then(|| &line[list.start.col..head.col])
-                .filter(|t| t.chars().all(|c| c.is_alphanumeric() || c == '_'));
-            match typed {
+            match list.typed(&script.doc) {
                 Some(typed) => {
                     list.narrow(typed);
                     if list.answered && list.shown.is_empty() {
@@ -14552,17 +14570,23 @@ impl Editor {
     }
 
     /// The engine's scripting API as Luau definitions (E7-2), made again when the scripts
-    /// declared other components or the project's animation graphs other parameters
-    /// (ADR 0124's E12-5c): given to Luau's checker (the open scripts checked again), and
+    /// declared other components or the project's animation parameters or input actions
+    /// changed: given to Luau's checker (the open scripts checked again), and
     /// written as `types/ofelia.d.luau` for luau-lsp when the project has scripts.
     fn refresh_script_types(&mut self) {
         let version = engine_ecs::runtime_types_version();
         let graphs = self.refresh_graph_names();
-        if self.script_types_at == Some(version) && !graphs {
+        let actions = self.assets_changed.is_none()
+            && std::mem::take(&mut self.input_action_names_pending)
+            && self.refresh_input_action_names();
+        if self.script_types_at == Some(version) && !graphs && !actions {
             return;
         }
         self.script_types_at = Some(version);
-        let text = engine_app::script_types::definitions_with(&self.graph_names);
+        let text = engine_app::script_types::definitions_for_project(
+            &self.graph_names,
+            &self.input_action_names,
+        );
         if text == self.script_types {
             return;
         }
@@ -14589,9 +14613,27 @@ impl Editor {
             for s in &mut self.scripts {
                 if s.language == Language::Luau {
                     s.sent = None;
+                    if graphs || actions {
+                        s.completing = None;
+                    }
                 }
             }
         }
+    }
+
+    fn refresh_input_action_names(&mut self) -> bool {
+        let names = match InputSettings::load(&self.root) {
+            Ok(file) => file.map_or_else(BTreeSet::new, |file| file.actions.into_keys().collect()),
+            Err(error) => {
+                log::warn!(target: "engine_editor", "input names for the script types: {error}");
+                return false;
+            }
+        };
+        if names == self.input_action_names {
+            return false;
+        }
+        self.input_action_names = names;
+        true
     }
 
     /// The project's animation graphs' parameters' names (ADR 0124's E12-5c), read again
@@ -21109,21 +21151,25 @@ impl Editor {
     /// paths to the player and the inspector.
     fn tick_assets(&mut self, world: &mut World) {
         if let Some(watch) = &self.asset_watch {
-            // The editor's own folder, the build's and git's are not the project's assets.
-            let skipped = |path: &Path| {
-                path.strip_prefix(&self.root)
-                    .ok()
-                    .and_then(|p| p.components().next())
-                    .is_some_and(|c| {
-                        [".ofelia", "target", ".git"]
-                            .iter()
-                            .any(|s| c.as_os_str() == std::ffi::OsStr::new(s))
-                    })
-            };
             while let Some(event) = watch.try_next() {
-                if !skipped(&event.path) {
-                    self.assets_changed = Some(Instant::now());
+                let folder = event
+                    .path
+                    .strip_prefix(&self.root)
+                    .ok()
+                    .and_then(|p| p.iter().next());
+                if folder.is_some_and(|name| {
+                    [".ofelia", "target", ".git"]
+                        .iter()
+                        .any(|s| name == std::ffi::OsStr::new(s))
+                }) {
+                    continue;
                 }
+                self.input_action_names_pending |= event.kind
+                    == engine_platform::fs_watch::FileEventKind::Rescan
+                    || folder.is_some_and(|name| {
+                        name.eq_ignore_ascii_case(std::ffi::OsStr::new(SETTINGS_FOLDER))
+                    });
+                self.assets_changed = Some(Instant::now());
             }
         }
         if self
@@ -41944,12 +41990,12 @@ return Coin
         );
         let fire_at = "    self.Animator:trigger(\"".len() as u32;
         assert_eq!(labels(luau.complete("rider", 4, fire_at)), ["jump"]);
-        // A string being typed, closed at the caret as the editor asks (`open_quote`): the
+        // A string being typed, closed at the caret as the editor asks: the
         // same, whether the parenthesis is there yet or not.
         for typed in ["set(\"s", "set(\"s)"] {
             let line = format!("    self.Animator:{typed}");
             let caret = "    self.Animator:set(\"s".len();
-            let quote = crate::complete::open_quote(&line, caret).unwrap();
+            let quote = crate::complete::quoted_at(&line, caret).unwrap().quote;
             let mut closed = line.clone();
             closed.insert(caret, quote);
             let text = rider_script("--!strict\n", "", "")
@@ -42083,6 +42129,98 @@ return Coin
             checked(ed) && ed.scripts[0].found.is_empty()
         });
         assert_eq!(ed.scripts[0].found, []);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_projects_input_actions_complete_in_luau() {
+        let dir = project("input-action-names");
+        let settings_path = dir.join(InputSettings::PATH);
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        let id = AssetId::new();
+        let write_actions = |names: &[&str]| {
+            let settings = InputSettings {
+                actions: names
+                    .iter()
+                    .map(|&name| (name.into(), Default::default()))
+                    .collect(),
+                ..InputSettings::default()
+            };
+            session::write_whole(
+                &settings_path,
+                settings.to_text(id).as_bytes(),
+                0,
+                Duration::ZERO,
+            )
+            .unwrap();
+        };
+        write_actions(&["jump", "move.left", "move.right"]);
+        let script = "scripts/control.luau";
+        std::fs::write(
+            dir.join(script),
+            "--!strict\nlocal function read(action: string)\n    return input.just_pressed(action)\nend\nreturn read('custom'), input.just_pressed()",
+        )
+        .unwrap();
+
+        let (mut world, mut ed) = start(&dir);
+        ed.open_assets();
+        ed.update(&mut world);
+        let types = dir.join("types/ofelia.d.luau");
+        let input_type = |types: &str| {
+            types.lines().any(|line| {
+            line == "export type InputAction = \"jump\" | \"move.left\" | \"move.right\" | string"
+        })
+        };
+        assert!(input_type(&ed.script_types));
+        assert_eq!(std::fs::read_to_string(&types).unwrap(), ed.script_types);
+
+        ed.open_script(&world, Path::new(script), None);
+        ed.update(&mut world);
+        let prefix = "return read('custom'), input.just_pressed(";
+        ed.scripts[0]
+            .doc
+            .place(Pos::new(4, prefix.len()), false, false);
+        chars(&mut ed, "'move.l");
+        ed.update(&mut world);
+        wait_for(&mut ed, &mut world, |ed| {
+            ed.scripts[0]
+                .completing
+                .as_ref()
+                .is_some_and(|list| list.answered)
+        });
+        let list = ed.scripts[0].completing.as_ref().unwrap();
+        assert_eq!(list.shown.len(), 1, "{:?}", list.items);
+        assert_eq!(list.picked().unwrap().label, "move.left");
+        chord(&mut ed, &mut world, &[ENTER]);
+        chars(&mut ed, "'");
+        ed.update(&mut world);
+        assert_eq!(ed.scripts[0].doc.line(4), format!("{prefix}'move.left')"));
+        let checked = |ed: &Editor| {
+            let s = &ed.scripts[0];
+            s.found_for.is_some_and(|f| f.version == s.doc.version())
+        };
+        wait_for(&mut ed, &mut world, checked);
+        assert!(checked(&ed));
+        assert!(ed.scripts[0].found.is_empty(), "{:?}", ed.scripts[0].found);
+
+        // The project watcher sees the replacement made by the settings editor.
+        write_actions(&["jump", "move.up"]);
+        let reloaded = "export type InputAction = \"jump\" | \"move.up\" | string";
+        wait_for(&mut ed, &mut world, |ed| ed.script_types.contains(reloaded));
+        assert!(std::fs::read_to_string(&types).unwrap().contains(reloaded));
+
+        std::fs::remove_file(settings_path).unwrap();
+        let no_actions = "export type InputAction = string\n";
+        wait_for(&mut ed, &mut world, |ed| {
+            ed.script_types.contains(no_actions)
+        });
+        assert!(
+            std::fs::read_to_string(&types)
+                .unwrap()
+                .contains(no_actions)
+        );
+        drop(ed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
