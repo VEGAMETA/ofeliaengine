@@ -6,6 +6,8 @@ use engine_ecs::{
     Changed, Entity, GlobalTransform, Or, QueryState, World, bytemuck, reflect_component,
 };
 use engine_reflect::Reflect;
+use engine_render::atmosphere::HeightFog;
+use engine_render::environment::Sky;
 use engine_render::forward::{DirectionalLight, LocalLight, Spot};
 
 /// A point light at its entity's position.
@@ -89,6 +91,86 @@ pub struct Sun {
 }
 
 reflect_component!(pod Sun);
+
+/// Gradient sky radiance in a source scene.
+#[derive(Debug, Clone, Copy, PartialEq, Reflect)]
+pub struct SceneSky {
+    /// Radiance directly above the scene.
+    pub zenith: Vec3,
+    /// Radiance at the horizon.
+    pub horizon: Vec3,
+    /// Radiance below the horizon.
+    pub ground: Vec3,
+}
+
+impl Default for SceneSky {
+    fn default() -> Self {
+        let sky = Sky::default();
+        Self {
+            zenith: sky.zenith,
+            horizon: sky.horizon,
+            ground: sky.ground,
+        }
+    }
+}
+
+impl From<SceneSky> for Sky {
+    fn from(sky: SceneSky) -> Self {
+        Self {
+            zenith: sky.zenith,
+            horizon: sky.horizon,
+            ground: sky.ground,
+        }
+    }
+}
+
+/// Exponential height fog authored in a scene.
+#[derive(Debug, Clone, Copy, PartialEq, Reflect)]
+pub struct SceneFog {
+    /// Extinction per metre at the base height.
+    pub density: f32,
+    /// Height at which the density is specified, in metres.
+    pub base_height: f32,
+    /// Rate at which the fog thins above its base.
+    pub falloff: f32,
+    /// Scattering color in linear RGB.
+    pub albedo: Vec3,
+}
+
+impl Default for SceneFog {
+    fn default() -> Self {
+        let fog = HeightFog::default();
+        Self {
+            density: fog.density,
+            base_height: fog.base_height,
+            falloff: fog.falloff,
+            albedo: fog.albedo,
+        }
+    }
+}
+
+impl From<SceneFog> for HeightFog {
+    fn from(fog: SceneFog) -> Self {
+        Self {
+            density: fog.density,
+            base_height: fog.base_height,
+            falloff: fog.falloff,
+            albedo: fog.albedo,
+            ..Self::default()
+        }
+    }
+}
+
+/// The first active environment entity supplies the scene's gradient sky and height fog.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Reflect)]
+pub struct SceneEnvironment {
+    /// A gradient that supplies the sky light.
+    pub sky: Option<SceneSky>,
+    /// Exponential height fog.
+    pub fog: Option<SceneFog>,
+}
+
+reflect_component!(SceneEnvironment);
 
 type Points = QueryState<
     (

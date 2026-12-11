@@ -32,6 +32,7 @@ mod import;
 pub mod input;
 pub mod inspector;
 mod keying;
+mod lighting;
 mod marked;
 mod material;
 mod mixer;

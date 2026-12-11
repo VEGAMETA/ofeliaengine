@@ -247,6 +247,34 @@ fn the_editor_draws_its_scene_in_the_viewport() {
         "the dock in scRGB: {value}, from SDR's {srgb_byte} ({} expected)",
         linear * 2.5
     );
+
+    let original_sky = player.environment_mut().sky();
+    let original_fog = player.environment_mut().fog();
+    std::fs::create_dir_all(dir.join("settings")).unwrap();
+    std::fs::write(
+        dir.join("settings/lighting.settings"),
+        "[lighting version=1]\nsky.zenith = (0.25, 0.1, 0.2)\nfog.density = 0.02\n",
+    )
+    .unwrap();
+    assert!(game.run_command(player.world_mut(), "file.new"));
+    editor_frame(&mut player, &mut game, &mut overlay);
+    assert!(game.unsaved());
+    assert_eq!(
+        player.environment_mut().sky().zenith,
+        Vec3::new(0.25, 0.1, 0.2)
+    );
+    assert_eq!(player.environment_mut().fog().unwrap().density, 0.02);
+    assert!(game.run_command(player.world_mut(), "file.save"));
+    let file = dir.join(game.scene_path().unwrap());
+    assert!(
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains("SceneEnvironment")
+    );
+    assert!(game.run_command(player.world_mut(), "file.close"));
+    editor_frame(&mut player, &mut game, &mut overlay);
+    assert_eq!(player.environment_mut().sky(), original_sky);
+    assert_eq!(player.environment_mut().fog(), original_fog);
     overlay.destroy(&mut player).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

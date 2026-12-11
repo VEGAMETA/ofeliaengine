@@ -12,7 +12,7 @@ use core::fmt;
 use engine_core::jobs::ThreadPool;
 use engine_core::math::{Affine3A, Mat4, Quat, Vec3};
 use engine_dlss::{DlssFrameGeneration, Streamline, StreamlineDesc};
-use engine_ecs::{Entity, GlobalTransform, QueryState, World};
+use engine_ecs::{Entity, GlobalTransform, QueryState, Without, World};
 use engine_frame::{
     Antialiasing, FrameContext, FrameGeneration, FrameRenderer, GeneratedTarget, Placement,
     PrepareContext, Quality, RenderDefaults, SceneDraws, SceneInput, UiCanvas, UiRenderer, View,
@@ -23,6 +23,7 @@ use engine_platform::display::{DisplayInfo, DisplayQuery};
 use engine_platform::window::{
     WindowDesc, WindowEventKind, WindowHandle, WindowMode, WindowSystem,
 };
+use engine_render::atmosphere::HeightFog;
 use engine_render::budget::GpuBudget;
 use engine_render::environment::{Environment, Sky};
 use engine_render::feedback::{FeedbackSettings, TextureFeedback};
@@ -51,7 +52,8 @@ use engine_rhi::{
     PresentMode, Surface, Swapchain, SwapchainDesc, VulkanHooks,
 };
 use engine_runtime::{
-    Camera, CameraView, GiExtract, MeshRenderer, ProbeExtract, ReflectionProbe, Runtime,
+    Camera, CameraView, GiExtract, Inactive, MeshRenderer, ProbeExtract, ReflectionProbe, Runtime,
+    SceneEnvironment,
 };
 use engine_scene::SceneId;
 use engine_streaming::{SceneStreamSettings, SceneStreamer};
@@ -60,6 +62,46 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod debugger;
+
+struct SceneLighting {
+    query: QueryState<&'static SceneEnvironment, Without<Inactive>>,
+    current: SceneEnvironment,
+    base_sky: Sky,
+    base_fog: Option<HeightFog>,
+}
+
+impl SceneLighting {
+    fn new(world: &mut World) -> Self {
+        Self {
+            query: QueryState::new(world),
+            current: SceneEnvironment::default(),
+            base_sky: Sky::default(),
+            base_fog: None,
+        }
+    }
+
+    fn sync(&mut self, world: &World, environment: &Environment) {
+        let next = self
+            .query
+            .iter_readonly(world)
+            .next()
+            .copied()
+            .unwrap_or_default();
+        if next.sky != self.current.sky {
+            if self.current.sky.is_none() {
+                self.base_sky = environment.sky();
+            }
+            environment.set_sky(next.sky.map_or(self.base_sky, Sky::from));
+        }
+        if next.fog != self.current.fog {
+            if self.current.fog.is_none() {
+                self.base_fog = environment.fog();
+            }
+            environment.set_fog(next.fog.map(HeightFog::from).or(self.base_fog));
+        }
+        self.current = next;
+    }
+}
 
 /// Peak luminance assumed for an HDR display that reports none: DisplayHDR 400, the
 /// lowest HDR certification.
@@ -469,6 +511,7 @@ pub struct Player {
     skinning: Skinning,
     feedback: Option<TextureFeedback>,
     environment: Environment,
+    scene_lighting: SceneLighting,
     /// Reflection probes, made with the first `ReflectionProbe` entity (ADR 0099 step 4).
     probes: Option<ReflectionProbes>,
     /// The volume of GI probes over the world's `GiVolume`, and the scene its rays trace.
@@ -1175,6 +1218,7 @@ impl Player {
             None => None,
         };
 
+        let scene_lighting = SceneLighting::new(&mut runtime.world);
         let mut player = Self {
             runtime,
             cameras,
@@ -1185,6 +1229,7 @@ impl Player {
             skinning,
             feedback,
             environment,
+            scene_lighting,
             probes: None,
             gi: None,
             gi_rays: None,
@@ -1453,6 +1498,8 @@ impl Player {
         }
         self.assets.add_paths(&report.assets);
         self.wait_for_assets = true;
+        self.scene_lighting
+            .sync(&self.runtime.world, &self.environment);
         Ok(report)
     }
 
@@ -3786,6 +3833,8 @@ impl Player {
         report.propagate = stages.propagate_us;
         report.extract = stages.extract_us;
         report.interpolate = stages.interpolate_us + stages.present_us;
+        self.scene_lighting
+            .sync(&self.runtime.world, &self.environment);
         // The brushes' grid texture, once a brush is drawn.
         self.blockout.make_grid(
             &self.device,

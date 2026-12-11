@@ -19045,7 +19045,7 @@ impl Editor {
         }
     }
 
-    /// "File: New Scene" (Ctrl+N): an empty untitled scene in a new tab; Ctrl+S names it.
+    /// "File: New Scene" (Ctrl+N): an untitled scene with the project's lighting defaults.
     fn new_scene(&mut self, world: &mut World) {
         self.active_script = None;
         self.active_graph = None;
@@ -19057,15 +19057,24 @@ impl Editor {
             return;
         }
         let id = AssetId::new();
+        let lighting = match crate::lighting::new_scene(&self.root, id) {
+            Ok(text) => text,
+            Err(error) => {
+                self.say(format!("Lighting defaults: {error}"));
+                None
+            }
+        };
+        let saved_head = if lighting.is_some() { u64::MAX } else { 0 };
         let autosave = self.session.as_ref().map_or_else(PathBuf::new, |s| {
             s.dir.join(session::autosave_name(None, id))
         });
         let doc = Doc {
             path: None,
             id,
-            text: format!("[scene version={} id={id}]\n", engine_scene::VERSION),
+            text: lighting
+                .unwrap_or_else(|| format!("[scene version={} id={id}]\n", engine_scene::VERSION)),
             key: self.new_doc_key(),
-            saved_head: 0,
+            saved_head,
             base: None,
             autosave,
             autosaved: None,
