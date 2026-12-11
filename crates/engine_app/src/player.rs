@@ -451,6 +451,8 @@ pub struct Player {
     assets: crate::Assets,
     /// Blockout brushes' meshes (ADR 0110).
     blockout: crate::Blockout,
+    /// The authored 2D colliders' Box2D world, created on demand.
+    physics2d: Option<Box<crate::ScenePhysics2d>>,
     /// The project's Luau scripts (ADR 0114): their components and hooks; none without a
     /// project's `scripts/` folder. Boxed: a stage stopped halfway (ADR 0119) holds the host
     /// where it is.
@@ -602,7 +604,6 @@ pub struct Player {
     /// The player's own physics world (`PlayerSettings::physics`, ADR 0114 E7-3), and its
     /// last error, said once.
     own_physics: Option<crate::ScenePhysics>,
-    physics2d: Option<Box<crate::ScenePhysics2d>>,
     physics_error: Option<String>,
     /// The 2D world (ADR 0125): the sprites' poses before and after the ticks that moved
     /// them, the canvas a 2D view's frame records, the project's sorting layers.
@@ -1267,11 +1268,11 @@ impl Player {
             debugger: None,
             scene_error: None,
             own_physics: None,
-            physics2d: None,
             physics_error: None,
             sprites,
             assets: assets(settings),
             blockout: crate::Blockout::new(),
+            physics2d: None,
             scripts: None,
             view_rect: None,
             cursor_locked: false,
@@ -1350,16 +1351,6 @@ impl Player {
     /// The player's own physics world, to add bodies of the game's own or query it.
     pub fn physics_mut(&mut self) -> Option<&mut crate::ScenePhysics> {
         self.own_physics.as_mut()
-    }
-
-    /// The scene's 2D physics world, created when its first collider reaches a tick.
-    pub fn physics2d(&self) -> Option<&crate::ScenePhysics2d> {
-        self.physics2d.as_deref()
-    }
-
-    /// The scene's 2D world, for game code to control bodies or run queries.
-    pub fn physics2d_mut(&mut self) -> Option<&mut crate::ScenePhysics2d> {
-        self.physics2d.as_deref_mut()
     }
 
     /// Loads a scene file (ADR 0108; a path relative to `PlayerSettings::project`) into the
@@ -1629,13 +1620,13 @@ impl Player {
         self.end_script_stop();
         self.videos.close_all();
         self.sound.stop_all();
-        self.physics2d = None;
         // The characters' graphs start again from their animators as the world is put back
         // (ADR 0124's E12-5e): their states are the player's, not the world's.
         self.assets.restart_graphs();
         if let Some(net) = self.net.as_mut() {
             net.end(&mut self.runtime.world);
         }
+        self.physics2d = None;
     }
 
     /// Reads asset file `file` again on its next use, and makes the models that use it
@@ -1773,6 +1764,16 @@ impl Player {
     /// The blockout brushes' meshes (ADR 0110).
     pub fn blockout(&self) -> &crate::Blockout {
         &self.blockout
+    }
+
+    /// The scene's 2D physics world, created when its first collider reaches a tick.
+    pub fn physics2d(&self) -> Option<&crate::ScenePhysics2d> {
+        self.physics2d.as_deref()
+    }
+
+    /// The scene's 2D world, for game code to control bodies or run queries.
+    pub fn physics2d_mut(&mut self) -> Option<&mut crate::ScenePhysics2d> {
+        self.physics2d.as_deref_mut()
     }
 
     /// Frame generation and latency control over the swapchain (again after it is made
