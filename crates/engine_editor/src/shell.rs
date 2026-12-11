@@ -2495,7 +2495,11 @@ fn project_input(
 ) {
     use crate::project_input::{Edit, Page};
     ui.row("input bar", bar(p, 30.0).background(p.dock), |ui| {
-        for (selected, label) in [(Page::Input, "Input"), (Page::Physics, "Physics")] {
+        for (selected, label) in [
+            (Page::Input, "Input"),
+            (Page::Physics, "Physics"),
+            (Page::Navigation, "Navigation"),
+        ] {
             if project_button(ui, label, label, page.page == selected, p) {
                 request.button = Some(Edit::Page(selected));
             }
@@ -2505,11 +2509,16 @@ fn project_input(
             request.button = Some(match page.page {
                 Page::Input => Edit::Reload,
                 Page::Physics => Edit::Physics(crate::project_physics::Edit::Reload),
+                Page::Navigation => Edit::Navigation(crate::navigation::Edit::Reload),
             });
         }
     });
     if page.page == Page::Physics {
         project_physics(ui, &page.physics, p, request);
+        return;
+    }
+    if page.page == Page::Navigation {
+        project_navigation(ui, &page.navigation, p, request);
         return;
     }
     ui.row(
@@ -2592,6 +2601,52 @@ fn project_input(
                     project_action(ui, page, p, request);
                 },
             );
+        },
+    );
+}
+
+fn project_navigation(
+    ui: &mut Ui,
+    page: &crate::navigation::ProjectNavigation,
+    p: &Palette,
+    request: &mut crate::project_input::Edits,
+) {
+    use crate::navigation::Edit;
+    use crate::project_input::Edit::Navigation;
+
+    ui.container(
+        "navigation page",
+        Style {
+            background: Some(p.dock),
+            direction: Direction::Column,
+            padding: [12.0; 4],
+            gap: 7.0,
+            scroll: true,
+            clip: true,
+            ..Style::fill()
+        },
+        |ui| {
+            if !page.error.is_empty() {
+                text(ui, "navigation error", &page.error, TEXT, p.warning);
+            }
+            if project_button(ui, "auto bake", "Auto Bake", page.agent.enabled, p) {
+                request.button = Some(Navigation(Edit::Enable));
+            }
+            for (index, (label, unit)) in [
+                ("Agent height", "m"),
+                ("Agent radius", "m"),
+                ("Step height", "m"),
+                ("Slope limit", "degrees"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.push_id(index as u64);
+                if project_field(ui, "agent", label, &page.fields[index], unit, p) {
+                    request.field = Some(Navigation(Edit::Field(index)));
+                }
+                ui.pop_id();
+            }
         },
     );
 }

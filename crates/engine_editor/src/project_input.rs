@@ -22,6 +22,7 @@ const DEFAULT: &str = "default";
 pub(crate) enum Page {
     Input,
     Physics,
+    Navigation,
 }
 
 /// What a control in the project settings tab asked for.
@@ -31,6 +32,7 @@ pub(crate) enum Edit {
     Close,
     Page(Page),
     Physics(crate::project_physics::Edit),
+    Navigation(crate::navigation::Edit),
     Context(String),
     Action(String),
     AddContext,
@@ -70,6 +72,7 @@ pub(crate) struct ProjectSettings {
     pub(crate) active: bool,
     pub(crate) page: Page,
     pub(crate) physics: ProjectPhysics,
+    pub(crate) navigation: crate::navigation::ProjectNavigation,
     pub(crate) settings: InputSettings,
     pub(crate) context: String,
     pub(crate) action: String,
@@ -97,6 +100,7 @@ impl ProjectSettings {
             active: true,
             page: Page::Input,
             physics: ProjectPhysics::open(root),
+            navigation: crate::navigation::ProjectNavigation::open(root),
             settings,
             context: DEFAULT.into(),
             action: String::new(),
@@ -138,6 +142,10 @@ impl ProjectSettings {
             }
             Edit::Physics(edit) => {
                 self.physics.edit(edit, value);
+                return;
+            }
+            Edit::Navigation(edit) => {
+                self.navigation.edit(edit, value);
                 return;
             }
             _ => {}
@@ -330,6 +338,10 @@ impl ProjectSettings {
     pub(crate) fn history(&mut self, undo: bool) {
         if self.page == Page::Physics {
             self.physics.history(undo);
+            return;
+        }
+        if self.page == Page::Navigation {
+            self.navigation.history(undo);
             return;
         }
         self.listening = None;

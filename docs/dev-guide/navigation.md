@@ -38,13 +38,15 @@ world.insert_resource(engine_nav::NavMesh::new(&data)?);
 
 ## Baking a scene in the editor
 
-Add `settings/navigation.settings` to enable background baking when a saved scene is
-opened or saved again. The fields below show the defaults. Heights, radius and climb
-are in metres, and slope is in degrees.
+Turn on **Auto Bake** in **Project Settings → Navigation** to bake when a saved scene
+is opened or saved again. The page writes `settings/navigation.settings`. The fields
+below show the defaults. Heights, radius and climb are in metres, and slope is in
+degrees.
 
 ```text
 [navigation version=1]
 
+enabled = true
 agent_height = 1.8
 agent_radius = 0.4
 agent_max_climb = 0.4

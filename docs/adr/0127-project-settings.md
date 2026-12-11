@@ -64,6 +64,18 @@ Unreal).
 4. Physics: gravity, tick, steps and named layers with a matrix now (а), or layers later (б)?
 5. Lighting: per scene with project defaults (а) or project-wide (б)?
 
+## As built (S5)
+
+- The Navigation page saves the agent's height, radius, step and slope limit in
+  `settings/navigation.settings`. The Auto Bake switch enables saving a bake when a
+  scene is opened or saved. View → Navigation previews edits in the background.
+- The bake uses colliding blockout surfaces and static model colliders. Each
+  `<scene>.navmesh` contains one version-8 navigation entry with the saved scene's
+  content hash. The reader uses a bake only when that hash matches the scene. The
+  build includes the sidecar with each reached source scene.
+- Play and project startup load the sidecar. Luau exposes `nav.closest(point)` and
+  `nav.path(from, to)` with complete, partial and missing path results.
+
 ## As built (S1, 2026-11-01): the input map in `settings/input.settings`
 
 - **Bindings as text** (`engine_input::text`): `Binding::to_text` and `Binding::parse`,

@@ -4082,7 +4082,7 @@ struct Editor {
     /// The entities [`Self::sprite_outline`] walks, kept between frames.
     sprite_stack: Vec<Entity>,
     cameras_q: Option<QueryState<(Entity, &'static Camera, &'static GlobalTransform)>>,
-    nav_settings: Option<engine_nav::BakeSettings>,
+    nav_settings: Option<crate::navigation::Agent>,
     nav_brushes: BlockoutKey,
     nav_key: Option<NavBakeKey>,
     nav_job: Option<std::sync::mpsc::Receiver<Result<NavBaked, String>>>,
@@ -15007,6 +15007,7 @@ impl Editor {
             if !page.opened {
                 page.edit(crate::project_input::Edit::Reload, "");
                 page.physics.edit(crate::project_physics::Edit::Reload, "");
+                page.navigation.edit(crate::navigation::Edit::Reload, "");
             }
             page.opened = true;
             page.active = true;
@@ -19797,7 +19798,7 @@ impl Editor {
             .session
             .as_ref()
             .filter(|s| {
-                self.nav_settings.is_some()
+                self.nav_settings.is_some_and(|settings| settings.enabled)
                     && self.scene_path.is_some()
                     && head == self.saved_head
                     && !s.conflict
@@ -19812,7 +19813,10 @@ impl Editor {
                 source,
                 brushes: core::mem::take(&mut self.nav_brushes),
                 colliders: player.assets().collider_epoch(),
-                settings: self.nav_settings.unwrap_or_default(),
+                settings: self.nav_settings.map_or_else(
+                    engine_nav::BakeSettings::default,
+                    crate::navigation::Agent::bake_settings,
+                ),
             }
         });
         let current = key.is_some() && key == self.nav_key;

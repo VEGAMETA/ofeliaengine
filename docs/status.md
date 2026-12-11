@@ -944,6 +944,9 @@ Last updated: 2026-12-11.
     `settings/input.settings` and take effect on the next Play.
   - **S4, Project Settings Physics page** (ADR 0127) sets gravity, fixed ticks,
     collision substeps and the matrix of named layers at launch and Play.
+  - **S5, Project Settings Navigation page** (ADR 0127) edits the agent used for
+    background baking. Saved scenes carry their own `<scene>.navmesh` to Play and
+    game builds. Luau scripts query the mesh with `nav.closest` and `nav.path`.
   - **S1, the input map in `settings/input.settings`** (#530, ADR 0127 accepted: team
     decision 2026-11-01, all а): bindings as text in `engine_input`, `InputSettings`
     with its map, the player reading the file when the game set no map in code.
