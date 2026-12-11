@@ -64,6 +64,19 @@ Unreal).
 4. Physics: gravity, tick, steps and named layers with a matrix now (а), or layers later (б)?
 5. Lighting: per scene with project defaults (а) or project-wide (б)?
 
+## Luau action-name completion (S1, 2026-12-11)
+
+The editor uses the authored action names from `settings/input.settings` in
+`types/ofelia.d.luau` and the built-in checker. The project watcher refreshes the names
+after a save or removal. Each `input` function completes those names in its argument.
+
+The generated `InputAction` type is a union of the names as string literals and
+`string`. That keeps plain strings valid for runtime-computed names and maps supplied
+in Rust. Both solvers in the pinned Luau 0.736 completed the literal names and accepted
+arbitrary strings with this union. A literal-only union rejected plain strings. An
+overloaded signature lost completion in the new solver.
+[Luau singleton types](https://luau.org/types/basic-types/)
+
 ## As built (S1, 2026-11-01): the input map in `settings/input.settings`
 
 - **Bindings as text** (`engine_input::text`): `Binding::to_text` and `Binding::parse`,
@@ -97,16 +110,3 @@ Unreal).
   - the Project Settings tab (S2);
   - the player's overrides and rebinding API (S3);
   - physics, navigation, lighting (S4–S6).
-
-## Luau action-name completion (S1, 2026-12-11)
-
-The editor uses the authored action names from `settings/input.settings` in
-`types/ofelia.d.luau` and the built-in checker. The project watcher refreshes the names
-after a save or removal. Each `input` function completes those names in its argument.
-
-The generated `InputAction` type is a union of the names as string literals and
-`string`. That keeps plain strings valid for runtime-computed names and maps supplied
-in Rust. Both solvers in the pinned Luau 0.736 completed the literal names and accepted
-arbitrary strings with this union. A literal-only union rejected plain strings. An
-overloaded signature lost completion in the new solver.
-[Luau singleton types](https://luau.org/types/basic-types/)
