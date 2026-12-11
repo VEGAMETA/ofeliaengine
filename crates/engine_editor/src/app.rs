@@ -3411,7 +3411,7 @@ struct Editor {
     /// in pixels, its bar's line, and a pan being dragged.
     sheets: Vec<crate::sheet::SheetDoc>,
     active_sheet: Option<usize>,
-    project_input: Option<Box<crate::project_input::ProjectInput>>,
+    project_settings: Option<Box<crate::project_input::ProjectSettings>>,
     sheet_rect: Option<[u32; 4]>,
     sheet_status: String,
     sheet_labels: Vec<String>,
@@ -4685,7 +4685,7 @@ impl Editor {
             graph_rect: None,
             sheets: Vec::new(),
             active_sheet: None,
-            project_input: None,
+            project_settings: None,
             sheet_rect: None,
             sheet_status: String::new(),
             sheet_labels: Vec::new(),
@@ -5197,7 +5197,7 @@ impl Editor {
                 _ => {}
             }
         }
-        if let Some(page) = self.project_input.as_mut().filter(|p| p.active)
+        if let Some(page) = self.project_settings.as_mut().filter(|p| p.active)
             && page.event(&event.kind)
         {
             return;
@@ -5382,7 +5382,7 @@ impl Editor {
     /// The frame's editing (see [`Self::update`]).
     #[allow(clippy::too_many_lines)]
     fn update_frame(&mut self, world: &mut World) {
-        if let Some(page) = self.project_input.as_mut().filter(|p| p.active) {
+        if let Some(page) = self.project_settings.as_mut().filter(|p| p.active) {
             page.poll();
         }
         // The frame's time, for flying: at most a tenth of a second, so a stall does not
@@ -7900,7 +7900,7 @@ impl Editor {
             &mut self.ui,
             &model,
             &self.palette,
-            self.project_input.as_deref(),
+            self.project_settings.as_deref(),
         );
         self.ui.end_frame(&mut self.text);
         // The lists' rooms, for the next frame (the sections first: they borrow the
@@ -7945,10 +7945,10 @@ impl Editor {
             .then(|| self.ui.rect_of(response.code))
             .flatten();
         if let Some(edit) = project_edit.field {
-            self.project_input_edit(edit);
+            self.project_settings_edit(edit);
         }
         if let Some(edit) = project_edit.button {
-            self.project_input_edit(edit);
+            self.project_settings_edit(edit);
         }
 
         if let Some(i) = response.tool {
@@ -8992,7 +8992,7 @@ impl Editor {
                         .contains(&id)))
                 && (!coding || self.editor_command(id))
                 && (self.active_graph.is_none() || self.graph_command(id))
-                && (!self.project_input_active()
+                && (!self.project_settings_active()
                     || self.editor_command(id)
                     || id == self.ids.undo
                     || id == self.ids.redo)
@@ -9000,7 +9000,7 @@ impl Editor {
                 self.run(world, id);
             }
         }
-        if self.project_input_active() {
+        if self.project_settings_active() {
             self.input.next_frame();
             return;
         }
@@ -13702,7 +13702,7 @@ impl Editor {
     /// place. A tab with nothing unsaved whose file changed on disk is read again. Not
     /// while playing.
     fn show_tab(&mut self, world: &mut World, index: usize) {
-        self.hide_project_input();
+        self.hide_project_settings();
         let active = self.active_tab();
         if index == active || index >= self.tabs.len() {
             return;
@@ -14982,31 +14982,30 @@ impl Editor {
         self.write_session(world);
     }
 
-    fn project_input_active(&self) -> bool {
-        self.project_input.as_ref().is_some_and(|page| page.active)
+    fn project_settings_active(&self) -> bool {
+        self.project_settings
+            .as_ref()
+            .is_some_and(|page| page.active)
     }
 
-    fn hide_project_input(&mut self) {
-        if let Some(page) = &mut self.project_input {
+    fn hide_project_settings(&mut self) {
+        if let Some(page) = &mut self.project_settings {
             page.hide();
         }
     }
 
-    fn show_project_input(&mut self) {
-        if let Some(page) = &mut self.project_input {
+    fn show_project_settings(&mut self) {
+        if let Some(page) = &mut self.project_settings {
             if !page.opened {
                 page.edit(crate::project_input::Edit::Reload, "");
+                page.physics.edit(crate::project_physics::Edit::Reload, "");
             }
             page.opened = true;
             page.active = true;
         } else {
-            match crate::project_input::ProjectInput::open(&self.root) {
-                Ok(page) => self.project_input = Some(Box::new(page)),
-                Err(error) => {
-                    self.say(error);
-                    return;
-                }
-            }
+            self.project_settings = Some(Box::new(crate::project_input::ProjectSettings::open(
+                &self.root,
+            )));
         }
         self.active_script = None;
         self.active_graph = None;
@@ -15015,11 +15014,11 @@ impl Editor {
         self.view_rect = None;
     }
 
-    fn project_input_edit(&mut self, edit: crate::project_input::Edit) {
+    fn project_settings_edit(&mut self, edit: crate::project_input::Edit) {
         use crate::project_input::Edit;
         if edit == Edit::Show {
-            self.show_project_input();
-        } else if let Some(page) = &mut self.project_input {
+            self.show_project_settings();
+        } else if let Some(page) = &mut self.project_settings {
             if edit == Edit::Close {
                 page.close();
             } else if page.active {
@@ -15033,7 +15032,7 @@ impl Editor {
         if k >= self.scripts.len() {
             return;
         }
-        self.hide_project_input();
+        self.hide_project_settings();
         self.active_script = Some(k);
         self.active_graph = None;
         self.active_sheet = None;
@@ -15061,7 +15060,7 @@ impl Editor {
         if k >= self.sheets.len() {
             return;
         }
-        self.hide_project_input();
+        self.hide_project_settings();
         self.active_script = None;
         self.active_graph = None;
         self.active_sheet = Some(k);
@@ -15696,7 +15695,7 @@ impl Editor {
         if g >= self.graphs.len() {
             return;
         }
-        self.hide_project_input();
+        self.hide_project_settings();
         self.active_script = None;
         self.active_sheet = None;
         self.active_graph = Some(g);
@@ -20067,10 +20066,10 @@ impl Editor {
         self.commands.ran(id);
         let ids = self.ids;
         if id == ids.project_settings {
-            self.show_project_input();
+            self.show_project_settings();
             return;
         }
-        if let Some(page) = self.project_input.as_mut().filter(|page| page.active) {
+        if let Some(page) = self.project_settings.as_mut().filter(|page| page.active) {
             if id == ids.undo || id == ids.redo {
                 page.history(id == ids.undo);
                 return;
@@ -20419,11 +20418,12 @@ impl Editor {
             let scenes = self.tabs.len();
             let scripts = self.scripts.len();
             let documents = scenes + scripts + self.graphs.len();
-            let n = documents + usize::from(self.project_input.as_ref().is_some_and(|p| p.opened));
+            let n =
+                documents + usize::from(self.project_settings.as_ref().is_some_and(|p| p.opened));
             let at = match (self.active_script, self.active_graph) {
                 (Some(k), _) => scenes + k,
                 (None, Some(g)) => scenes + scripts + g,
-                (None, None) if self.project_input_active() => documents,
+                (None, None) if self.project_settings_active() => documents,
                 (None, None) => self.active_tab(),
             };
             let to = if id == ids.next_tab {
@@ -20438,7 +20438,7 @@ impl Editor {
             } else if to < documents {
                 self.show_graph(world, to - scenes - scripts);
             } else {
-                self.show_project_input();
+                self.show_project_settings();
             }
         } else if id == ids.save || id == ids.save_over_disk {
             let conflict = self.session.as_ref().is_some_and(|s| s.conflict);
@@ -30222,10 +30222,13 @@ impl<G> EditorGame<G> {
         if let Err(error) = player.reload_project_input() {
             self.shared.borrow_mut().say(error);
         }
+        if let Err(error) = player.reload_project_physics() {
+            self.shared.borrow_mut().say(error.to_string());
+        }
         let asked = Instant::now();
         {
             let mut shared = self.shared.borrow_mut();
-            shared.hide_project_input();
+            shared.hide_project_settings();
             // The scene as it is goes to the session first, as before a restart.
             shared.save_session(player.world_mut());
             let playing = shared.prepare_play(player.world_mut(), from_here);
@@ -34669,7 +34672,7 @@ mod tests {
         .unwrap();
         ed.run(&mut world, ed.ids.project_settings);
         ed.update(&mut world);
-        assert!(ed.project_input_active());
+        assert!(ed.project_settings_active());
         assert_eq!(texts(&ed, "Project Settings").len(), 1);
         for label in ["+ Context", "+ Action", "Listen"] {
             // The clicks apply after layout. Draw the new list before locating its controls.
@@ -34693,7 +34696,13 @@ mod tests {
                 [r.pos[0] + r.size[0] * 0.5, r.pos[1] + r.size[1] * 0.5],
             );
         }
-        assert!(ed.project_input.as_ref().unwrap().listen_hint().is_some());
+        assert!(
+            ed.project_settings
+                .as_ref()
+                .unwrap()
+                .listen_hint()
+                .is_some()
+        );
         key(&mut ed, 0x11, 0x1D, true); // Left Ctrl.
         key(&mut ed, u16::from(b'K'), 0x25, true);
         key(&mut ed, u16::from(b'K'), 0x25, false);
@@ -34718,14 +34727,75 @@ mod tests {
         ed.run(&mut world, ed.ids.undo);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
         assert!(
-            ed.project_input
+            ed.project_settings
                 .as_ref()
                 .unwrap()
                 .error
                 .contains("changed on disk")
         );
         ed.run(&mut world, ed.ids.close_scene);
-        assert!(!ed.project_input_active());
+        assert!(!ed.project_settings_active());
+        drop(ed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_physics_tab_edits_a_rate_and_a_collision_pair() {
+        use engine_app::project_settings::{InputSettings, PhysicsSettingsFile};
+
+        let dir = folder("project-physics-page");
+        let input_path = dir.join(InputSettings::PATH);
+        std::fs::create_dir_all(input_path.parent().unwrap()).unwrap();
+        std::fs::write(&input_path, "[invalid version=1]\n").unwrap();
+        let mut world = World::new();
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            Some(PathBuf::from("main.scene")),
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.run(&mut world, ed.ids.project_settings);
+        let click_label = |ed: &mut Editor, world: &mut World, label: &str| {
+            ed.update(world);
+            let r = texts(ed, label)
+                .into_iter()
+                .max_by(|a, b| a.pos[0].total_cmp(&b.pos[0]))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            click(
+                ed,
+                world,
+                [r.pos[0] + r.size[0] * 0.5, r.pos[1] + r.size[1] * 0.5],
+            );
+        };
+        click_label(&mut ed, &mut world, "Physics");
+        assert_eq!(
+            ed.project_settings.as_ref().unwrap().page,
+            crate::project_input::Page::Physics,
+        );
+        click_label(&mut ed, &mut world, "64");
+        chord(&mut ed, &mut world, &[CTRL, (0x41, 0x1E)]);
+        chars(&mut ed, "120");
+        chord(&mut ed, &mut world, &[ENTER]);
+        let read = || PhysicsSettingsFile::load(&dir).unwrap().unwrap();
+        assert_eq!(read().tick_hz, 120.0);
+        click_label(&mut ed, &mut world, "+ Layer");
+        assert_eq!(read().layers.len(), 3);
+        // The right-hand button edits the selected layer's row of the matrix.
+        click_label(&mut ed, &mut world, "Static");
+        assert_eq!(
+            read().world_settings().unwrap().collides,
+            [0b110, 0b011, 0b001]
+        );
+        ed.run(&mut world, ed.ids.undo);
+        assert_eq!(read().world_settings().unwrap().collides[2], 0);
+        ed.run(&mut world, ed.ids.redo);
+        assert_eq!(read().world_settings().unwrap().collides[2], 1);
+        assert_eq!(
+            std::fs::read_to_string(input_path).unwrap(),
+            "[invalid version=1]\n"
+        );
         drop(ed);
         let _ = std::fs::remove_dir_all(&dir);
     }

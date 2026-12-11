@@ -1,4 +1,4 @@
-//! The Input page of Project Settings (ADR 0127, S2).
+//! The Project Settings tab and its Input page (ADR 0127).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,13 +14,23 @@ use engine_input::{EventKind, GamepadAxis, Stick};
 use engine_platform::window::{MouseButton as WindowButton, WindowEventKind};
 use engine_scene::AssetId;
 
+use crate::project_physics::ProjectPhysics;
+
 const DEFAULT: &str = "default";
 
-/// What a control in the input settings tab asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    Input,
+    Physics,
+}
+
+/// What a control in the project settings tab asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Edit {
     Show,
     Close,
+    Page(Page),
+    Physics(crate::project_physics::Edit),
     Context(String),
     Action(String),
     AddContext,
@@ -49,7 +59,7 @@ pub(crate) struct Edits {
 
 /// The project's authored map and the state of its tab. Edits are saved as complete
 /// files. Each successful edit, including a capture, is one undo step.
-pub(crate) struct ProjectInput {
+pub(crate) struct ProjectSettings {
     path: PathBuf,
     id: AssetId,
     disk: Option<String>,
@@ -58,6 +68,8 @@ pub(crate) struct ProjectInput {
     listening: Option<Listen>,
     pub(crate) opened: bool,
     pub(crate) active: bool,
+    pub(crate) page: Page,
+    pub(crate) physics: ProjectPhysics,
     pub(crate) settings: InputSettings,
     pub(crate) context: String,
     pub(crate) action: String,
@@ -67,10 +79,13 @@ pub(crate) struct ProjectInput {
     pub(crate) error: String,
 }
 
-impl ProjectInput {
-    pub(crate) fn open(root: &Path) -> Result<Self, String> {
+impl ProjectSettings {
+    pub(crate) fn open(root: &Path) -> Self {
         let path = root.join(InputSettings::PATH);
-        let (settings, id, disk) = load(&path)?;
+        let (settings, id, disk, error) = match load(&path) {
+            Ok((settings, id, disk)) => (settings, id, disk, String::new()),
+            Err(error) => (InputSettings::default(), AssetId::new(), None, error),
+        };
         let mut page = Self {
             path,
             id,
@@ -80,16 +95,18 @@ impl ProjectInput {
             listening: None,
             opened: true,
             active: true,
+            page: Page::Input,
+            physics: ProjectPhysics::open(root),
             settings,
             context: DEFAULT.into(),
             action: String::new(),
             priority: String::new(),
             deadzone: String::new(),
             issue: String::new(),
-            error: String::new(),
+            error,
         };
         page.changed();
-        Ok(page)
+        page
     }
 
     pub(crate) fn hide(&mut self) {
@@ -113,6 +130,18 @@ impl ProjectInput {
     }
 
     pub(crate) fn edit(&mut self, edit: Edit, value: &str) {
+        match edit {
+            Edit::Page(page) => {
+                self.page = page;
+                self.listening = None;
+                return;
+            }
+            Edit::Physics(edit) => {
+                self.physics.edit(edit, value);
+                return;
+            }
+            _ => {}
+        }
         self.error.clear();
         if let Err(e) = self.try_edit(edit, value) {
             self.error = e;
@@ -289,7 +318,7 @@ impl ProjectInput {
     }
 
     fn write(&mut self, settings: &InputSettings) -> Result<(), String> {
-        if read(&self.path)? != self.disk {
+        if read_settings(&self.path)? != self.disk {
             return Err("Input settings changed on disk. Reload before editing.".into());
         }
         let text = settings.to_text(self.id);
@@ -299,6 +328,10 @@ impl ProjectInput {
     }
 
     pub(crate) fn history(&mut self, undo: bool) {
+        if self.page == Page::Physics {
+            self.physics.history(undo);
+            return;
+        }
         self.listening = None;
         self.error.clear();
         let history = if undo { &self.before } else { &self.after };
@@ -460,7 +493,7 @@ fn valid_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn next_name(word: &str, has: impl Fn(&str) -> bool) -> String {
+pub(crate) fn next_name(word: &str, has: impl Fn(&str) -> bool) -> String {
     if !has(word) {
         return word.into();
     }
@@ -473,7 +506,7 @@ fn next_name(word: &str, has: impl Fn(&str) -> bool) -> String {
     unreachable!("a project's names fit in memory")
 }
 
-fn read(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_settings(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -482,7 +515,7 @@ fn read(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn load(path: &Path) -> Result<(InputSettings, AssetId, Option<String>), String> {
-    let text = read(path)?;
+    let text = read_settings(path)?;
     let (settings, id) = if let Some(text) = &text {
         let (settings, report) =
             InputSettings::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;

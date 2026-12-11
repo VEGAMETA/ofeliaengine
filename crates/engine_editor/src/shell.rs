@@ -1749,7 +1749,7 @@ pub(crate) fn build_with_project(
     ui: &mut Ui,
     model: &ShellModel<'_>,
     p: &Palette,
-    project: Option<&crate::project_input::ProjectInput>,
+    project: Option<&crate::project_input::ProjectSettings>,
 ) -> (ShellResponse, crate::project_input::Edits) {
     engine_profiler::zone!("editor::shell");
     let mut out = ShellResponse::default();
@@ -1879,7 +1879,7 @@ fn center(
     p: &Palette,
     out: &mut ShellResponse,
     popups: &mut Popups,
-    project: Option<&crate::project_input::ProjectInput>,
+    project: Option<&crate::project_input::ProjectSettings>,
     project_edit: &mut crate::project_input::Edits,
 ) {
     let column = Style {
@@ -2489,18 +2489,29 @@ fn icon_button_id(ui: &mut Ui, key: &str, glyph: &str, p: &Palette) -> u64 {
 
 fn project_input(
     ui: &mut Ui,
-    page: &crate::project_input::ProjectInput,
+    page: &crate::project_input::ProjectSettings,
     p: &Palette,
     request: &mut crate::project_input::Edits,
 ) {
-    use crate::project_input::Edit;
+    use crate::project_input::{Edit, Page};
     ui.row("input bar", bar(p, 30.0).background(p.dock), |ui| {
-        text(ui, "title", "Input", TEXT, p.text);
+        for (selected, label) in [(Page::Input, "Input"), (Page::Physics, "Physics")] {
+            if project_button(ui, label, label, page.page == selected, p) {
+                request.button = Some(Edit::Page(selected));
+            }
+        }
         ui.spacer("fill");
         if project_button(ui, "reload input", "Reload", false, p) {
-            request.button = Some(Edit::Reload);
+            request.button = Some(match page.page {
+                Page::Input => Edit::Reload,
+                Page::Physics => Edit::Physics(crate::project_physics::Edit::Reload),
+            });
         }
     });
+    if page.page == Page::Physics {
+        project_physics(ui, &page.physics, p, request);
+        return;
+    }
     ui.row(
         "input page",
         Style {
@@ -2585,9 +2596,124 @@ fn project_input(
     );
 }
 
+fn project_physics(
+    ui: &mut Ui,
+    page: &crate::project_physics::ProjectPhysics,
+    p: &Palette,
+    request: &mut crate::project_input::Edits,
+) {
+    use crate::project_input::Edit::Physics;
+    use crate::project_physics::Edit;
+
+    ui.row(
+        "physics page",
+        Style {
+            gap: 1.0,
+            ..Style::fill()
+        },
+        |ui| {
+            ui.container(
+                "collision layers",
+                Style {
+                    size: [Size::Fixed(154.0), Size::Grow(1.0)],
+                    background: Some(p.dock),
+                    direction: Direction::Column,
+                    padding: [8.0; 4],
+                    gap: 5.0,
+                    scroll: true,
+                    clip: true,
+                    ..Style::default()
+                },
+                |ui| {
+                    text(ui, "layer heading", "Collision Layers", TEXT, p.text);
+                    if page.settings.layers.len() < 32
+                        && project_button(ui, "add layer", "+ Layer", false, p)
+                    {
+                        request.button = Some(Physics(Edit::AddLayer));
+                    }
+                    for (index, layer) in page.settings.layers.iter().enumerate() {
+                        ui.push_id(index as u64);
+                        if project_button(
+                            ui,
+                            "select layer",
+                            &layer.name,
+                            index == page.selected,
+                            p,
+                        ) {
+                            request.button = Some(Physics(Edit::SelectLayer(index)));
+                        }
+                        ui.pop_id();
+                    }
+                },
+            );
+            ui.container(
+                "physics details",
+                Style {
+                    background: Some(p.dock),
+                    direction: Direction::Column,
+                    padding: [12.0; 4],
+                    gap: 7.0,
+                    scroll: true,
+                    clip: true,
+                    ..Style::fill()
+                },
+                |ui| {
+                    if !page.error.is_empty() {
+                        text(ui, "physics issue", &page.error, TEXT, p.warning);
+                    }
+                    for (axis, label) in ["Gravity X", "Gravity Y", "Gravity Z"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        ui.push_id(axis as u64);
+                        if project_field(ui, "gravity", label, &page.gravity[axis], "m/s²", p) {
+                            request.field = Some(Physics(Edit::Gravity(axis)));
+                        }
+                        ui.pop_id();
+                    }
+                    if project_field(ui, "tick rate", "Tick rate", &page.rate, "Hz", p) {
+                        request.field = Some(Physics(Edit::TickRate));
+                    }
+                    if project_field(ui, "substeps", "Substeps", &page.substeps, "Per tick", p) {
+                        request.field = Some(Physics(Edit::Substeps));
+                    }
+                    project_layer_matrix(ui, page, p, request);
+                },
+            );
+        },
+    );
+}
+
+fn project_layer_matrix(
+    ui: &mut Ui,
+    page: &crate::project_physics::ProjectPhysics,
+    p: &Palette,
+    request: &mut crate::project_input::Edits,
+) {
+    use crate::project_input::Edit::Physics;
+    use crate::project_physics::Edit;
+
+    let layer = &page.settings.layers[page.selected];
+    if project_field(ui, "layer name", "Layer name", &layer.name, "Name", p) {
+        request.field = Some(Physics(Edit::LayerName));
+    }
+    if page.selected >= 2 && project_button(ui, "remove layer", "Remove Layer", false, p) {
+        request.button = Some(Physics(Edit::RemoveLayer));
+    }
+    text(ui, "collision heading", "Collides with", TEXT, p.text);
+    for (index, other) in page.settings.layers.iter().enumerate() {
+        ui.push_id(index as u64);
+        let collides = page.collides_with(index);
+        if project_button(ui, "collision layer", &other.name, collides, p) {
+            request.button = Some(Physics(Edit::Collision(index)));
+        }
+        ui.pop_id();
+    }
+}
+
 fn project_context(
     ui: &mut Ui,
-    page: &crate::project_input::ProjectInput,
+    page: &crate::project_input::ProjectSettings,
     p: &Palette,
     request: &mut crate::project_input::Edits,
 ) {
@@ -2644,7 +2770,7 @@ fn project_context(
 
 fn project_action(
     ui: &mut Ui,
-    page: &crate::project_input::ProjectInput,
+    page: &crate::project_input::ProjectSettings,
     p: &Palette,
     request: &mut crate::project_input::Edits,
 ) {

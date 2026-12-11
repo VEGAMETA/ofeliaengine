@@ -20,6 +20,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use engine_core::math::Vec3;
+use engine_physics::PhysicsSettings;
 use engine_reflect::Reflect;
 use engine_scene::{AssetId, LoadError, ValueReport};
 
@@ -228,9 +230,192 @@ impl InputSettings {
     }
 }
 
+/// A named layer and the other layers it can collide with (ADR 0127, S4).
+#[derive(Debug, Clone, Default, PartialEq, Reflect)]
+pub struct PhysicsLayerSettings {
+    /// The name used by scene bodies and collision filters.
+    pub name: String,
+    /// Layers paired with this one. Listing a pair in either row enables it in both.
+    pub collides: Vec<String>,
+}
+
+/// The authored physics world and fixed simulation rate in `settings/physics.settings`.
+#[derive(Debug, Clone, PartialEq, Reflect)]
+pub struct PhysicsSettingsFile {
+    /// World gravity in metres per second squared.
+    pub gravity: Vec3,
+    /// Fixed simulation ticks per second.
+    pub tick_hz: f64,
+    /// Jolt collision substeps within a tick.
+    pub collision_steps: u32,
+    /// Collision layers in index order. Layers zero and one are the fallbacks for
+    /// static and moving bodies.
+    pub layers: Vec<PhysicsLayerSettings>,
+}
+
+impl Default for PhysicsSettingsFile {
+    fn default() -> Self {
+        let defaults = PhysicsSettings::default();
+        let layers = defaults
+            .layer_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| PhysicsLayerSettings {
+                name: name.clone(),
+                collides: (i..usize::from(defaults.layers))
+                    .filter(|&j| defaults.collides[i] & (1 << j) != 0)
+                    .map(|j| defaults.layer_names[j].clone())
+                    .collect(),
+            })
+            .collect();
+        Self {
+            gravity: defaults.gravity,
+            tick_hz: crate::settings::DEFAULT_TICK_HZ,
+            collision_steps: 1,
+            layers,
+        }
+    }
+}
+
+impl PhysicsSettingsFile {
+    /// The file's kind in the header.
+    pub const KIND: &'static str = "physics";
+    /// The format version.
+    pub const VERSION: u32 = 1;
+    /// The path under the project root.
+    pub const PATH: &'static str = "settings/physics.settings";
+
+    /// Serializes the file with its asset id.
+    pub fn to_text(&self, id: AssetId) -> String {
+        let mut text = String::new();
+        engine_scene::write_value(Self::KIND, Self::VERSION, Some(id), self, None, &mut text);
+        text
+    }
+
+    /// Reads the text representation and its header.
+    ///
+    /// # Errors
+    ///
+    /// The file has the wrong kind or version, or a line cannot be parsed.
+    pub fn parse(text: &str) -> Result<(Self, ValueReport), LoadError> {
+        let mut file = Self::default();
+        let report = engine_scene::read_value(Self::KIND, Self::VERSION, text, &mut file)?;
+        Ok((file, report))
+    }
+
+    /// Loads the project's physics settings when present.
+    ///
+    /// # Errors
+    ///
+    /// Gives the path and read or parse error.
+    pub fn load(root: &Path) -> Result<Option<Self>, String> {
+        let path = root.join(Self::PATH);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text)
+                .map(|(file, _)| Some(file))
+                .map_err(|error| format!("{}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
+    }
+
+    /// The settings for the physics backend, with a symmetric collision matrix.
+    ///
+    /// # Errors
+    ///
+    /// A simulation value is outside the backend's range, or the matrix names an
+    /// undefined layer.
+    pub fn world_settings(&self) -> Result<PhysicsSettings, String> {
+        if !self.gravity.is_finite() {
+            return Err("Gravity must have finite coordinates".into());
+        }
+        // FixedStep clamps rates below 0.001 Hz. A step at or below its one-nanosecond
+        // rounding tolerance would run even if no time elapsed.
+        if !(0.001..1e9).contains(&self.tick_hz) {
+            return Err("Tick rate must be at least 0.001 Hz and below 1 GHz".into());
+        }
+        if self.collision_steps == 0 || i32::try_from(self.collision_steps).is_err() {
+            return Err(
+                "Collision substeps must be positive and fit a signed 32-bit integer".into(),
+            );
+        }
+        if !(2..=32).contains(&self.layers.len()) {
+            return Err("Use 2 to 32 collision layers. The first two serve default bodies.".into());
+        }
+        let mut ids = BTreeMap::new();
+        for (index, layer) in self.layers.iter().enumerate() {
+            if layer.name.trim().is_empty() || layer.name.chars().any(char::is_control) {
+                return Err("Collision layers need names without control characters".into());
+            }
+            if ids.insert(layer.name.as_str(), index).is_some() {
+                return Err(format!("Duplicate collision layer {:?}", layer.name));
+            }
+        }
+        let mut collides = vec![0; self.layers.len()];
+        for (index, layer) in self.layers.iter().enumerate() {
+            for other in &layer.collides {
+                let &other = ids.get(other.as_str()).ok_or_else(|| {
+                    format!("Unknown collision layer {other:?} in {:?}", layer.name)
+                })?;
+                collides[index] |= 1 << other;
+                collides[other] |= 1 << index;
+            }
+        }
+        Ok(PhysicsSettings {
+            layers: self.layers.len() as u8,
+            collides,
+            layer_names: self.layers.iter().map(|layer| layer.name.clone()).collect(),
+            gravity: self.gravity,
+            ..PhysicsSettings::default()
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physics_settings_round_trip_a_named_matrix() {
+        let id = AssetId::new();
+        let mut file = PhysicsSettingsFile {
+            gravity: Vec3::new(1.0, -12.0, 0.0),
+            tick_hz: 120.0,
+            collision_steps: 3,
+            ..PhysicsSettingsFile::default()
+        };
+        file.layers.push(PhysicsLayerSettings {
+            name: "Pickups".into(),
+            collides: vec!["Moving".into()],
+        });
+        let text = file.to_text(id);
+        let (parsed, report) = PhysicsSettingsFile::parse(&text).unwrap();
+        assert_eq!(parsed, file, "{text}");
+        assert_eq!(report.id, Some(id));
+        let settings = parsed.world_settings().unwrap();
+        assert_eq!(settings.gravity, file.gravity);
+        assert_eq!(settings.layers, 3);
+        assert_eq!(settings.collides, [0b010, 0b111, 0b010]);
+        assert_eq!(settings.layer("Pickups"), Some(engine_physics::Layer(2)));
+    }
+
+    #[test]
+    fn invalid_physics_settings_report_the_field() {
+        let mut file = PhysicsSettingsFile {
+            collision_steps: 0,
+            ..PhysicsSettingsFile::default()
+        };
+        assert!(file.world_settings().unwrap_err().contains("substeps"));
+        file.collision_steps = 1;
+        file.tick_hz = f64::NAN;
+        assert!(file.world_settings().unwrap_err().contains("Tick rate"));
+        file.tick_hz = 60.0;
+        file.layers[0].collides.push("Missing".into());
+        assert!(file.world_settings().unwrap_err().contains("Missing"));
+        file.layers[0].collides.clear();
+        file.layers[1].name = file.layers[0].name.clone();
+        assert!(file.world_settings().unwrap_err().contains("Duplicate"));
+    }
 
     fn sample() -> InputSettings {
         let mut s = InputSettings::default();

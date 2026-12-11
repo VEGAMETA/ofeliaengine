@@ -99,6 +99,21 @@ Unreal).
   - the player's overrides and rebinding API (S3);
   - physics, navigation, lighting (S4–S6).
 
+## Physics settings as built (S4, 2026-12-11)
+
+- `settings/physics.settings` stores gravity, tick rate, collision substeps and
+  named layers. The first two layers serve the existing default body indices.
+  Each pair can be listed in either row. The player expands the names into the
+  symmetric bit matrix that Jolt already uses.
+- A Rust-supplied physics world takes precedence. A tick rate that differs from
+  the code's default also takes precedence. Project rates drive the simulation
+  clock and network driver together.
+- The **Physics** page persists edits with undo and redo. The collision matrix is
+  edited one selected layer at a time, keeping labels readable up to 32 layers.
+- Launch reads the file. Play from a project scene refreshes it. Gravity and
+  substeps can update the existing world. A changed matrix creates a new world
+  and releases the previous scene's body links once the replacement is ready.
+
 ## As built (S2, 2026-12-11)
 
 - **Project: Settings…** opens the **Input** page. It edits contexts, priorities and

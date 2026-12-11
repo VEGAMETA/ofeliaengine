@@ -718,6 +718,17 @@ impl Player {
     pub fn new(settings: &PlayerSettings) -> Result<Self, AppError> {
         let started = Instant::now();
         let mut startup = Startup::default();
+        let project_physics = settings
+            .project
+            .as_deref()
+            .filter(|_| settings.physics.is_none())
+            .and_then(|root| {
+                ProjectPhysics::load(root).unwrap_or_else(|error| {
+                    startup.notes.push(error);
+                    None
+                })
+            });
+        let tick_hz = project_tick_hz(settings, project_physics.as_ref());
         let process = settings.process_setup.then(ProcessSetup::new);
         if let Some(process) = &process {
             startup.notes.extend(process.notes.iter().cloned());
@@ -1041,7 +1052,7 @@ impl Player {
         // Networking (ADR 0106): the session the game asks for through `Network`.
         let net = settings.network.as_ref().map(|config| {
             world.insert_resource(config.network());
-            config.driver(settings.tick_hz)
+            config.driver(tick_hz)
         });
         if settings.audio.enabled {
             startup.notes.push(sound.note().to_owned());
@@ -1105,7 +1116,7 @@ impl Player {
         world.insert_resource(engine_runtime::AnimationEvents::new());
         // The animation graphs' parameters by name, for scripts (ADR 0124's E12-5c).
         world.insert_resource(engine_runtime::GraphParams::default());
-        let mut runtime = Runtime::<InstanceId>::new(world, settings.tick_hz);
+        let mut runtime = Runtime::<InstanceId>::new(world, tick_hz);
         runtime.set_jobs(jobs.clone());
         let ring = UploadRing::new(&device, &mut allocator, in_flight, 32 << 20)
             .map_err(AppError::at("the upload ring"))?;
@@ -1313,8 +1324,15 @@ impl Player {
         }
         // The player's own physics world, when the game asks for one (ADR 0114 E7-3): the
         // pack's bodies now, the scene's models and brushes before every frame's ticks.
-        if let Some(physics) = &settings.physics {
-            let mut own = crate::ScenePhysics::new(physics)?;
+        if let Some(physics) = settings
+            .physics
+            .as_ref()
+            .or_else(|| project_physics.as_ref().map(|physics| &physics.settings))
+        {
+            let collision_steps = project_physics
+                .as_ref()
+                .map_or(1, |physics| physics.collision_steps);
+            let mut own = crate::ScenePhysics::with_collision_steps(physics, collision_steps)?;
             if let Some(pack) = &settings.pack {
                 let jobs = Arc::clone(&player.jobs);
                 let instances = player.scene_info.instances.clone();
@@ -1330,7 +1348,7 @@ impl Player {
         Ok(player)
     }
 
-    /// The player's own physics world (`PlayerSettings::physics`), if it has one.
+    /// The player's own physics world, supplied in code or in the project settings.
     pub fn physics(&self) -> Option<&crate::ScenePhysics> {
         self.own_physics.as_ref()
     }
@@ -1338,6 +1356,65 @@ impl Player {
     /// The player's own physics world, to add bodies of the game's own or query it.
     pub fn physics_mut(&mut self) -> Option<&mut crate::ScenePhysics> {
         self.own_physics.as_mut()
+    }
+
+    /// Reloads the authored physics settings before playing a project scene again.
+    /// The editor's project scenes use a new physics world when its configuration changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the configuration or world creation error before replacing the current world.
+    pub fn reload_project_physics(&mut self) -> Result<(), AppError> {
+        // A world loaded from a pack has packed bodies attached at game startup.
+        let (None, None, Some(root)) = (
+            &self.settings.physics,
+            &self.settings.pack,
+            &self.settings.project,
+        ) else {
+            return Ok(());
+        };
+        let project = ProjectPhysics::load(root)
+            .map_err(|error| AppError::message("the project's physics settings", error))?;
+        if project.is_none() && self.own_physics.is_none() {
+            return Ok(());
+        }
+        let reused =
+            self.own_physics
+                .as_mut()
+                .zip(project.as_ref())
+                .is_some_and(|(current, next)| {
+                    current.update_project_settings(&next.settings, next.collision_steps)
+                });
+        if !reused {
+            let next = project
+                .as_ref()
+                .map(|settings| {
+                    crate::ScenePhysics::with_collision_steps(
+                        &settings.settings,
+                        settings.collision_steps,
+                    )
+                })
+                .transpose()?;
+            if let Some(old) = &mut self.own_physics {
+                old.detach_models(&mut self.runtime.world);
+            }
+            self.own_physics = next;
+        }
+        let tick_hz = project_tick_hz(&self.settings, project.as_ref());
+        let mut clock = engine_physics::ecs::FixedStep::new(tick_hz);
+        if clock.dt() != self.runtime.clock.dt() {
+            clock.max_steps = self.runtime.clock.max_steps;
+            self.runtime.clock = clock;
+            if let Some(net) = self.net.as_mut() {
+                net.end(&mut self.runtime.world);
+            }
+            self.net = self
+                .settings
+                .network
+                .as_ref()
+                .map(|settings| settings.driver(tick_hz));
+        }
+        Ok(())
     }
 
     /// Loads a scene file (ADR 0108; a path relative to `PlayerSettings::project`) into the
@@ -5222,6 +5299,41 @@ fn spawn_scene(
         textures,
         bounds: (min, max),
         instances,
+    }
+}
+
+struct ProjectPhysics {
+    settings: engine_physics::PhysicsSettings,
+    tick_hz: f64,
+    collision_steps: u32,
+}
+
+fn project_tick_hz(settings: &PlayerSettings, project: Option<&ProjectPhysics>) -> f64 {
+    if settings.tick_hz == crate::settings::DEFAULT_TICK_HZ {
+        project.map_or(settings.tick_hz, |physics| physics.tick_hz)
+    } else {
+        settings.tick_hz
+    }
+}
+
+impl ProjectPhysics {
+    fn load(root: &Path) -> Result<Option<Self>, String> {
+        use crate::project_settings::PhysicsSettingsFile;
+
+        let Some(file) = PhysicsSettingsFile::load(root)? else {
+            return Ok(None);
+        };
+        let settings = file.world_settings().map_err(|error| {
+            format!(
+                "{}: {error}",
+                root.join(PhysicsSettingsFile::PATH).display()
+            )
+        })?;
+        Ok(Some(Self {
+            settings,
+            tick_hz: file.tick_hz,
+            collision_steps: file.collision_steps,
+        }))
     }
 }
 

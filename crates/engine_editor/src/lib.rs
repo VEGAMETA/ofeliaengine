@@ -43,6 +43,7 @@ mod palette;
 mod prefabs;
 mod profile;
 mod project_input;
+mod project_physics;
 mod script;
 mod session;
 mod sheet;
