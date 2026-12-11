@@ -16,6 +16,7 @@
 //!
 //! On Windows, `platform` converts raw input events and polls XInput gamepads.
 
+mod capture;
 mod device;
 mod map;
 mod net;
@@ -30,7 +31,7 @@ pub use device::{
 };
 pub use map::{
     ActionId, ActionKind, Binding, ButtonSource, ContextId, DEFAULT_DEADZONE, InputMap, MapError,
-    Modifiers,
+    Modifiers, RebindError,
 };
 pub use net::DecodeError;
 pub use state::{ActionRef, ActionState, Actions, DeviceFilter, Input, VALUE_ONE};

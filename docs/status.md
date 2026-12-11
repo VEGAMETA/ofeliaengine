@@ -939,6 +939,8 @@ Last updated: 2026-12-11.
   - **E13-1b-1, the editor's 2D view** (#509, ADR 0125's as-built): View: 2D (orthographic
     onto XY, the 3D camera kept), drags pan, the wheel zooms about the pointer by whole
     numbers of the art's pixels, Ctrl+0 is 100 %, F frames in XY.
+  - **S3, player input overrides** (ADR 0127) saves changes to `input.user`, loads them
+    at launch and Play, and gives Rust and Luau settings menus capture and reset.
   - **S2, Project Settings Input page** (ADR 0127): contexts, actions and bindings, with
     keyboard, mouse and XInput capture, undo and redo. Edits save to
     `settings/input.settings` and take effect on the next Play.

@@ -29,6 +29,108 @@ fn axis(input: &mut Input, t: Instant, axis: GamepadAxis, value: f32) {
     });
 }
 
+#[test]
+fn binding_capture_ignores_held_buttons_and_keeps_chords() {
+    let (map, jump, _, _) = game();
+    let mut input = Input::new(map);
+    let now = Instant::now();
+    key(&mut input, now, Key::Space, true);
+    key(&mut input, now, Key::ControlLeft, true);
+    input.start_binding_capture(ActionKind::Button);
+    key(&mut input, now, Key::Space, true);
+    assert!(input.capturing_binding());
+    assert!(input.take_captured_binding().is_none());
+    assert!(input.sample_tick(now).pressed(jump));
+
+    key(&mut input, now, Key::KeyK, true);
+    assert!(!input.capturing_binding());
+    // The result is retained until read.
+    key(&mut input, now, Key::KeyF, true);
+    assert_eq!(
+        input.take_captured_binding(),
+        Some(Binding::chord(&[Key::ControlLeft], Key::KeyK))
+    );
+    assert!(input.take_captured_binding().is_none());
+}
+
+#[test]
+fn binding_capture_waits_for_axis_motion_and_can_be_canceled() {
+    let mut input = Input::new(InputMap::new());
+    let now = Instant::now();
+    axis(&mut input, now, GamepadAxis::LeftX, 0.75);
+    input.start_binding_capture(ActionKind::Axis2d);
+    axis(&mut input, now, GamepadAxis::LeftX, 0.9);
+    axis(&mut input, now, GamepadAxis::RightTrigger, 0.95);
+    assert!(input.capturing_binding());
+    axis(&mut input, now, GamepadAxis::RightY, 0.85);
+    assert_eq!(
+        input.take_captured_binding(),
+        Some(Binding::stick(Stick::Right))
+    );
+
+    input.start_binding_capture(ActionKind::Axis1d);
+    key(&mut input, now, Key::KeyA, true);
+    key(&mut input, now, Key::KeyA, false);
+    key(&mut input, now, Key::KeyA, true);
+    assert!(input.take_captured_binding().is_none());
+    key(&mut input, now, Key::KeyD, true);
+    assert_eq!(
+        input.take_captured_binding(),
+        Some(Binding::Buttons1d {
+            negative: Key::KeyA.into(),
+            positive: Key::KeyD.into()
+        })
+    );
+
+    input.start_binding_capture(ActionKind::Button);
+    key(&mut input, now, Key::Escape, true);
+    assert!(!input.capturing_binding());
+    assert!(input.take_captured_binding().is_none());
+
+    input.start_binding_capture(ActionKind::Button);
+    input.release_all();
+    assert!(!input.capturing_binding());
+    assert!(input.take_captured_binding().is_none());
+}
+
+#[test]
+fn several_bindings_can_swap_together_and_fail_as_one() {
+    let mut map = InputMap::new();
+    let jump = map.add_button("jump").unwrap();
+    let fire = map.add_button("fire").unwrap();
+    let space = Binding::button(Key::Space);
+    let enter = Binding::button(Key::Enter);
+    map.bind(jump, space).unwrap();
+    map.bind(fire, enter).unwrap();
+    assert!(matches!(
+        map.rebind(jump, 0, enter),
+        Err(MapError::Conflict { .. })
+    ));
+
+    map.rebind_many(&[(jump, 0, enter), (fire, 0, space)])
+        .unwrap();
+    let first = |map: &InputMap, action| *map.bindings(action).next().unwrap().1;
+    assert_eq!(first(&map, jump), enter);
+    assert_eq!(first(&map, fire), space);
+
+    assert!(matches!(
+        map.rebind_many(&[(jump, 0, space), (fire, 1, enter)]),
+        Err(RebindError {
+            replacement: 1,
+            reason: MapError::NoSuchBinding
+        })
+    ));
+    assert!(matches!(
+        map.rebind_many(&[(jump, 0, space), (fire, 0, space)]),
+        Err(RebindError {
+            replacement: 0,
+            reason: MapError::Conflict { .. }
+        })
+    ));
+    assert_eq!(first(&map, jump), enter);
+    assert_eq!(first(&map, fire), space);
+}
+
 fn game() -> (InputMap, ActionId, ActionId, ActionId) {
     let mut map = InputMap::new();
     let jump = map.add_button("jump").unwrap();
