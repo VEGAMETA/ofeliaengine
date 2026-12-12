@@ -2105,9 +2105,11 @@ impl Player {
             .ok_or_else(|| String::from("no scripts run in this game"))?;
         let budget = self.settings.script_settings().call_budget;
         let world: *mut World = &mut self.runtime.world;
-        // SAFETY: the player's world, borrowed for this call only; the stopped stage holds
-        // no borrow of it while it waits (ADR 0119 E9-1b-1).
-        unsafe { crate::scripts::with_world(world, || debugger.evaluate(frame, code, budget)) }
+        crate::script_physics2d::with_scene(self.physics2d.as_deref(), || {
+            // SAFETY: the player's world, borrowed for this call only; the stopped stage
+            // holds no borrow of it while it waits (ADR 0119 E9-1b-1).
+            unsafe { crate::scripts::with_world(world, || debugger.evaluate(frame, code, budget)) }
+        })
     }
 
     /// Luau expression `code`'s value given to `place` in frame `frame` of the script
@@ -2131,10 +2133,12 @@ impl Player {
             .ok_or_else(|| String::from("no scripts run in this game"))?;
         let budget = self.settings.script_settings().call_budget;
         let world: *mut World = &mut self.runtime.world;
-        // SAFETY: as `evaluate_script`'s.
-        unsafe {
-            crate::scripts::with_world(world, || debugger.set_value(frame, place, code, budget))
-        }
+        crate::script_physics2d::with_scene(self.physics2d.as_deref(), || {
+            // SAFETY: as `evaluate_script`'s.
+            unsafe {
+                crate::scripts::with_world(world, || debugger.set_value(frame, place, code, budget))
+            }
+        })
     }
 
     /// The stopped stage goes on at the next frame with every stop passed until it ends,
@@ -2210,8 +2214,10 @@ impl Player {
             .physics()
             .or(self.own_physics.as_ref())
             .map_or(core::ptr::null(), core::ptr::from_ref);
-        // SAFETY: this frame's world and physics world, alive while the stage runs here.
-        let ended = unsafe { debug.go_on(&mut self.runtime.world, physics) };
+        let ended = crate::script_physics2d::with_scene(self.physics2d.as_deref(), || {
+            // SAFETY: this frame's world and physics world, alive while the stage runs here.
+            unsafe { debug.go_on(&mut self.runtime.world, physics) }
+        });
         let Some(ended) = ended else {
             return;
         };
@@ -3431,7 +3437,7 @@ impl Player {
             // The player's own physics world, stepped after each tick's game hook and
             // interpolated in the presentation; scripts query the game's, else this one.
             let own_physics = RefCell::new(self.own_physics.as_mut());
-            let physics2d = &mut self.physics2d;
+            let physics2d = RefCell::new(&mut self.physics2d);
             // The debugger's stage (ADR 0119): the scripts' stages run on its fiber, but a
             // joined client's, whose ticks its prediction drives.
             let debug = RefCell::new(if joined {
@@ -3481,24 +3487,25 @@ impl Player {
                     let game = game_cell.borrow();
                     let own = own_physics.borrow();
                     let physics = game.physics().or(own.as_deref());
-                    match debug.borrow_mut().as_mut() {
-                        Some(debug) => {
-                            if scripts.has_frame_hooks() {
-                                let kind = crate::script_debug::StageKind::Frame {
-                                    dt: frame_dt,
-                                    alpha,
-                                };
-                                let physics =
-                                    physics.map_or(core::ptr::null(), core::ptr::from_ref);
-                                let host: *mut crate::scripts::Scripts = &mut ***scripts;
-                                // SAFETY: the host, this frame's world and physics world; while
-                                // the stage is held the player hands out no host and opens the
-                                // world and the physics world anew before it goes on.
-                                held.set(unsafe { debug.run(host, world, physics, kind) });
+                    let scene2d = physics2d.borrow();
+                    crate::script_physics2d::with_scene(scene2d.as_deref(), || {
+                        match debug.borrow_mut().as_mut() {
+                            Some(debug) => {
+                                if scripts.has_frame_hooks() {
+                                    let kind = crate::script_debug::StageKind::Frame {
+                                        dt: frame_dt,
+                                        alpha,
+                                    };
+                                    let physics =
+                                        physics.map_or(core::ptr::null(), core::ptr::from_ref);
+                                    let host: *mut crate::scripts::Scripts = &mut ***scripts;
+                                    // SAFETY: these stage borrows end or open anew on resume.
+                                    held.set(unsafe { debug.run(host, world, physics, kind) });
+                                }
                             }
+                            None => scripts.frame_with(world, frame_dt, alpha, physics),
                         }
-                        None => scripts.frame_with(world, frame_dt, alpha, physics),
-                    }
+                    });
                 }
                 // As while paused: a game in the editor draws the editor's frame here.
                 game_cell.borrow_mut().present(world, alpha);
@@ -3592,21 +3599,30 @@ impl Player {
                             let game = game_cell.borrow();
                             let own = own_physics.borrow();
                             let physics = game.physics().or(own.as_deref());
-                            match debug.borrow_mut().as_mut() {
-                                Some(debug) => {
-                                    let kind = crate::script_debug::StageKind::Tick { dt };
-                                    let physics =
-                                        physics.map_or(core::ptr::null(), core::ptr::from_ref);
-                                    let host: *mut crate::scripts::Scripts = &mut ***scripts;
-                                    // SAFETY: as the frame's stage above.
-                                    if unsafe { debug.run(host, world, physics, kind) } {
-                                        // Stopped halfway: the rest of this tick runs when
-                                        // it goes on, the frame's other ticks not at all.
-                                        held.set(true);
-                                        return;
+                            crate::physics2d::prepare(&mut physics2d.borrow_mut(), world, dt);
+                            let scene2d = physics2d.borrow();
+                            let stopped =
+                                crate::script_physics2d::with_scene(scene2d.as_deref(), || {
+                                    match debug.borrow_mut().as_mut() {
+                                        Some(debug) => {
+                                            let kind = crate::script_debug::StageKind::Tick { dt };
+                                            let physics = physics
+                                                .map_or(core::ptr::null(), core::ptr::from_ref);
+                                            let host: *mut crate::scripts::Scripts =
+                                                &mut ***scripts;
+                                            // SAFETY: as the frame's stage above.
+                                            unsafe { debug.run(host, world, physics, kind) }
+                                        }
+                                        None => {
+                                            scripts.tick_with(world, dt, physics);
+                                            false
+                                        }
                                     }
-                                }
-                                None => scripts.tick_with(world, dt, physics),
+                                });
+                            if stopped {
+                                // The rest of the tick runs after the stop resumes.
+                                held.set(true);
+                                return;
                             }
                             // The tick goes on to its end; the next ones wait.
                             if scripts.debug_pause_asked() {
@@ -3629,7 +3645,7 @@ impl Player {
                         {
                             say_once(physics_error, &e.to_string());
                         }
-                        crate::physics2d::step(physics2d, world, dt);
+                        crate::physics2d::step(&mut physics2d.borrow_mut(), world, dt);
                         // Hosting: the pawns given, the events, the snapshots out.
                         if let Some(host) = net.as_mut() {
                             host.host_tick_end(world, Instant::now());

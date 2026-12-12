@@ -358,6 +358,10 @@ local maths = require("@shared/maths") -- an alias of a .luaurc
 | `physics.raycast(origin, direction, max_distance, filter?)` | the first body along the ray: its entity (`nil` for a body without one), the point, the normal and the distance; `nil`s on a miss |
 | `physics.overlap_sphere(center, radius, filter?)` | the entities whose bodies overlap the sphere, for a `for` loop |
 | `physics.filter({ "Moving" })` | the collision layers a query sees, by name (`PhysicsSettings::layer_names`); make it once, at the module's top |
+| `physics2d.raycast(origin, direction, max_distance, filter?)` | the first 2D hit, with the same four results as `physics.raycast` |
+| `physics2d.cast(shape, origin, angle, direction, max_distance, filter?)` | the first 2D hit of the swept shape |
+| `physics2d.overlap(shape, center, angle, filter?)` | the scene entities overlapping the shape, for a `for` loop |
+| `physics2d.filter(layers?, ignore?)` | query layers from 0 to 63 and an optional entity to skip. Omit the list to select every layer |
 | `print(...)`, `warn(...)` | the engine's log, with the script's file and line |
 
 Luau's own libraries (`math`, `string`, `table`, `vector`, `buffer`) are there too, in
@@ -367,6 +371,13 @@ Luau's sandbox.
 `PlayerSettings::physics` and the player runs one for a game that has none. It holds the
 pack's bodies and the scene's models and brushes, and steps them after every tick
 ([physics.md](physics.md#the-players-own-physics-world)).
+
+`physics2d` queries the scene's `Collider2d` geometry. It uses XY and returns
+hit points and normals with Z set to zero. A query shape can be
+`{ shape = "Circle", radius = 0.25 }`, `{ shape = "Box", half_extents = vector.one }`,
+or `{ shape = "Capsule", radius = 0.25, half_length = 0.5 }`. The angle is in radians.
+Queries in the first tick see the authored colliders. Later queries see the last
+fixed step, including when a script is stopped in the debugger.
 
 ```luau
 local Eye = component("Eye", { range = 20 })

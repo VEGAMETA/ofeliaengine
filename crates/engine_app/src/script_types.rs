@@ -19,6 +19,7 @@
 //!   [`definitions_with`]), so the checker completes them inside the quotes and underlines
 //!   a misspelt one.
 
+use crate::script_physics2d;
 use engine_reflect::{Primitive, TypeInfo, TypeKind};
 use engine_scene::{AnimGraphFile, ParamKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -437,7 +438,7 @@ pub fn definitions_with(graphs: &GraphNames) -> String {
         }
     }
     components.retain(|name, info| {
-        is_name(name) && !RESERVED.contains(name) && matches!(info.kind, TypeKind::Struct(_))
+        is_name(name) && !is_reserved(name) && matches!(info.kind, TypeKind::Struct(_))
     });
     let mut out = String::with_capacity(16 * 1024);
     out.push_str(HEADER);
@@ -465,6 +466,7 @@ pub fn definitions_with(graphs: &GraphNames) -> String {
     }
     out.push_str("}\n");
     out.push_str(LIBRARIES);
+    out.push_str(script_physics2d::DEFINITIONS);
     out.push_str("\n-- The program's components, as `has`, `add` and `remove` take them.\n");
     program.sort_unstable();
     program.dedup();
@@ -474,6 +476,10 @@ pub fn definitions_with(graphs: &GraphNames) -> String {
         }
     }
     out
+}
+
+fn is_reserved(name: &str) -> bool {
+    RESERVED.contains(&name) || script_physics2d::TYPE_NAMES.contains(&name)
 }
 
 /// Declares struct `info` as an extern type (its struct fields' types first), once.
@@ -536,7 +542,7 @@ fn luau_type(
                 .collect::<Vec<_>>()
                 .join(" | "),
         ),
-        TypeKind::Struct(_) if is_name(ty.name) && !RESERVED.contains(&ty.name) => {
+        TypeKind::Struct(_) if is_name(ty.name) && !is_reserved(ty.name) => {
             declare_struct(ty, declared, out);
             Some(ty.name.to_owned())
         }

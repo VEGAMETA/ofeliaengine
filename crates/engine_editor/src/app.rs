@@ -41594,6 +41594,26 @@ return Eye
         );
         let found = luau.check("eye");
         assert!(found.is_empty(), "{found:?}");
+        luau.set_source(
+            "eye2d",
+            r#"--!strict
+local Eye = component("Eye2d", { seen = 0 })
+local area: PhysicsShape2d = { shape = "Circle", radius = 0.25 }
+local layers = physics2d.filter({ 63 })
+function Eye.on_tick(self)
+    local direction = vector.create(1, 0, 0)
+    local hit, _, _, distance = physics2d.raycast(vector.zero, direction, 10, layers)
+    local _, _, _, swept = physics2d.cast(area, vector.zero, 0, direction, 10)
+    if hit and distance and swept then self.seen = distance - swept end
+    for other in physics2d.overlap(area, vector.zero, 0, physics2d.filter(nil, self.entity)) do
+        print(other.name)
+    end
+end
+return Eye
+"#,
+        );
+        let found = luau.check("eye2d");
+        assert!(found.is_empty(), "{found:?}");
         // The guide's coin: contacts (E7-3b).
         luau.set_source("coin", COIN);
         let found = luau.check("coin");

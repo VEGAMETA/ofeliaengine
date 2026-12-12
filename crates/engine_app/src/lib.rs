@@ -82,6 +82,7 @@ pub mod random;
 mod report;
 mod saves;
 mod script_debug;
+mod script_physics2d;
 mod script_require;
 pub mod script_types;
 mod script_views;

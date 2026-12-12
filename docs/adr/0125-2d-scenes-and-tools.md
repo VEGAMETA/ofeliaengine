@@ -1303,3 +1303,14 @@ Luau scripts on either entity receive `on_touch(self, other, point, normal)` and
 `on_untouch(self, other)` at the start of the next tick. Both vectors are zero for
 a sensor overlap. If the other entity despawned, the surviving script receives
 `nil` for `other`.
+
+## Luau 2D queries in E13-5
+
+`physics2d.raycast`, `cast` and `overlap` use the scene's Box2D world. Casts return
+the scene entity, XY point and normal, and distance. Overlap yields each scene
+entity once. `physics2d.filter` takes layer indices and an optional entity to
+skip. Shape queries take a box, circle or capsule and a rotation in radians.
+
+The player prepares the authored colliders before the first script tick. Later
+queries see the last completed fixed step. The Box2D borrow is scoped to the
+Luau stage or debugger evaluation, and reopened each time a stage resumes.

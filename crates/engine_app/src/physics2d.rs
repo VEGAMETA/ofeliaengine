@@ -407,12 +407,40 @@ impl ScenePhysics2d {
         self.bodies.get(&entity)?.body
     }
 
+    /// The scene entity associated with a Box2D body.
+    pub fn entity_of(&self, body: BodyId) -> Option<Entity> {
+        self.entities.get(&body).copied()
+    }
+
     /// Synchronizes colliders, takes a fixed Box2D step and places the dynamic bodies.
     pub fn step(&mut self, world: &mut World, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         engine_profiler::zone!("app::ScenePhysics2d::step");
+        self.sync_colliders(world, dt);
+        self.backend.step(dt, 4);
+        for &input in &self.inputs {
+            if input.description.motion != Motion2d::Dynamic {
+                continue;
+            }
+            if let Some(body) = self.bodies.get_mut(&input.entity)
+                && let Some(id) = body.body
+                && let Ok(pose) = self.backend.transform(id)
+            {
+                let local = input.placed(pose);
+                if local != input.local
+                    && let Some(transform) = world.get_mut::<Transform>(input.entity)
+                {
+                    *transform = local;
+                }
+                body.local = local;
+            }
+        }
+        self.publish_sensors(world);
+    }
+
+    fn sync_colliders(&mut self, world: &World, dt: f32) {
         self.tick = self.tick.wrapping_add(1);
         self.inputs.clear();
         self.inputs.extend(
@@ -475,25 +503,6 @@ impl ScenePhysics2d {
             }
             false
         });
-        backend.step(dt, 4);
-        for &input in &self.inputs {
-            if input.description.motion != Motion2d::Dynamic {
-                continue;
-            }
-            if let Some(body) = self.bodies.get_mut(&input.entity)
-                && let Some(id) = body.body
-                && let Ok(pose) = backend.transform(id)
-            {
-                let local = input.placed(pose);
-                if local != input.local
-                    && let Some(transform) = world.get_mut::<Transform>(input.entity)
-                {
-                    *transform = local;
-                }
-                body.local = local;
-            }
-        }
-        self.publish_sensors(world);
     }
 
     fn publish_sensors(&mut self, world: &mut World) {
@@ -567,9 +576,24 @@ impl ScenePhysics2d {
     }
 }
 
+fn from_scene(world: &mut World) -> Option<Box<ScenePhysics2d>> {
+    world.component_id::<Collider2d>()?;
+    Some(Box::new(ScenePhysics2d::new(world, Vec2::new(0.0, -9.81))))
+}
+
+/// Makes the authored geometry available to the first script tick.
+pub(crate) fn prepare(physics: &mut Option<Box<ScenePhysics2d>>, world: &mut World, dt: f32) {
+    if physics.is_none()
+        && let Some(mut initial) = from_scene(world)
+    {
+        initial.sync_colliders(world, dt);
+        *physics = Some(initial);
+    }
+}
+
 pub(crate) fn step(physics: &mut Option<Box<ScenePhysics2d>>, world: &mut World, dt: f32) {
-    if physics.is_none() && world.component_id::<Collider2d>().is_some() {
-        *physics = Some(Box::new(ScenePhysics2d::new(world, Vec2::new(0.0, -9.81))));
+    if physics.is_none() {
+        *physics = from_scene(world);
     }
     if let Some(physics) = physics {
         physics.step(world, dt);

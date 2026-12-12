@@ -716,6 +716,7 @@ impl Scripts {
         let modules = Rc::new(RefCell::new(script_require::Modules::default()));
         let vm = ScriptVm::new_with(settings, |lua| {
             install(lua)?;
+            crate::script_physics2d::install(lua)?;
             let require = script_require::require_function(lua, modules.clone())?;
             lua.globals().set("require", require)
         })?;
