@@ -18,7 +18,11 @@
 //!   `Animator:trigger` take: their parameters' names as string choices ([`GraphNames`],
 //!   [`definitions_with`]), so the checker completes them inside the quotes and underlines
 //!   a misspelt one.
+//! - **Input action names** (ADR 0127's S1) come from the project's input settings
+//!   ([`definitions_for_project`]). The functions accept any string because a game's Rust
+//!   code can supply its own map.
 
+use crate::script_physics2d;
 use engine_reflect::{Primitive, TypeInfo, TypeKind};
 use engine_scene::{AnimGraphFile, ParamKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +30,7 @@ use std::fmt::Write as _;
 
 /// Names the definitions give their own types; a component of one of these names is left
 /// out (it would shadow them).
-const RESERVED: [&str; 12] = [
+const RESERVED: [&str; 13] = [
     "Entity",
     "Quat",
     "ScriptSelf",
@@ -39,6 +43,7 @@ const RESERVED: [&str; 12] = [
     "Asset",
     "AnimatorParam",
     "AnimatorTrigger",
+    "InputAction",
 ];
 
 /// The parameters' names of the project's animation graphs (`.agraph` files, ADR 0124's
@@ -219,19 +224,28 @@ fn declare_graph_names(names: &GraphNames, out: &mut String) {
         ("AnimatorParam", &names.params),
         ("AnimatorTrigger", &names.triggers),
     ] {
-        let choices: Vec<String> = names.iter().filter_map(|n| luau_string(n)).collect();
-        let one_line = choices.iter().map(|c| c.len() + 3).sum::<usize>() <= 80;
-        if choices.is_empty() {
-            let _ = writeln!(out, "export type {alias} = string");
-        } else if one_line {
-            let _ = writeln!(out, "export type {alias} = {}", choices.join(" | "));
-        } else {
-            let _ = writeln!(
-                out,
-                "export type {alias} =\n    {}",
-                choices.join("\n    | ")
-            );
-        }
+        declare_string_choices(alias, names, false, out);
+    }
+}
+
+fn declare_string_choices(
+    alias: &str,
+    names: &BTreeSet<String>,
+    other_strings: bool,
+    out: &mut String,
+) {
+    let mut choices: Vec<String> = names.iter().filter_map(|n| luau_string(n)).collect();
+    if choices.is_empty() || other_strings {
+        choices.push(String::from("string"));
+    }
+    if choices.iter().map(|c| c.len() + 3).sum::<usize>() <= 80 {
+        let _ = writeln!(out, "export type {alias} = {}", choices.join(" | "));
+    } else {
+        let _ = writeln!(
+            out,
+            "export type {alias} =\n    {}",
+            choices.join("\n    | ")
+        );
     }
 }
 
@@ -336,21 +350,36 @@ declare physics: {
     filter: (layers: { string }) -> PhysicsFilter,
 }
 
+-- Queries the scene's baked navigation mesh.
+declare nav: {
+    closest: (point: vector) -> vector?,
+    path: (from: vector, to: vector) -> ({ vector }?, "complete" | "partial" | "none"),
+}
+
 -- The game's input, by its actions' names (the game's input map): in tick hooks the
 -- tick's view (a tap shorter than a tick still counts), in frame hooks the frame's.
 declare input: {
+    -- Starts capturing a binding for the action.
+    listen: (action: string) -> (boolean, string?),
+    -- Returns the captured binding once, and whether capture is still pending.
+    take_binding: () -> (string?, boolean),
+    cancel_listen: () -> (),
+    -- Saves a replacement for the authored binding. Indices start at 1.
+    rebind: (action: string, binding: string, index: number?) -> (boolean, string?),
+    -- Restores the authored bindings.
+    reset: () -> (boolean, string?),
     -- Whether the action is held.
-    pressed: (action: string) -> boolean,
+    pressed: (action: InputAction) -> boolean,
     -- Whether it went down in this view.
-    just_pressed: (action: string) -> boolean,
+    just_pressed: (action: InputAction) -> boolean,
     -- Whether it went up in this view.
-    just_released: (action: string) -> boolean,
+    just_released: (action: InputAction) -> boolean,
     -- How far it is held, 0 to 1.
-    strength: (action: string) -> number,
+    strength: (action: InputAction) -> number,
     -- A 1D axis, -1 to 1.
-    axis: (action: string) -> number,
+    axis: (action: InputAction) -> number,
     -- A 2D axis as a vector (x, y, 0), at most 1 long.
-    vector: (action: string) -> vector,
+    vector: (action: InputAction) -> vector,
 }
 
 -- The world's random numbers: seeded, the same on every machine, kept by saves and
@@ -419,6 +448,19 @@ pub fn definitions() -> String {
 /// [`definitions`], with the project's animation graphs' parameters' names as what
 /// `Animator:set` and `Animator:trigger` take (ADR 0124's E12-5c).
 pub fn definitions_with(graphs: &GraphNames) -> String {
+    definitions_for_project(graphs, &BTreeSet::new())
+}
+
+/// The script definitions for a project, including its animation parameters and the
+/// action names from [`crate::project_settings::InputSettings`] for input completion.
+///
+/// ```
+/// use engine_app::script_types::{GraphNames, definitions_for_project};
+/// let actions = [String::from("jump"), String::from("move")].into_iter().collect();
+/// let types = definitions_for_project(&GraphNames::default(), &actions);
+/// assert!(types.contains("export type InputAction = \"jump\" | \"move\" | string"));
+/// ```
+pub fn definitions_for_project(graphs: &GraphNames, input_actions: &BTreeSet<String>) -> String {
     let mut components: BTreeMap<&'static str, &'static TypeInfo> = BTreeMap::new();
     // The program's components are globals too (`Transform`), scripts' are not.
     let mut program: Vec<&'static str> = Vec::new();
@@ -437,11 +479,13 @@ pub fn definitions_with(graphs: &GraphNames) -> String {
         }
     }
     components.retain(|name, info| {
-        is_name(name) && !RESERVED.contains(name) && matches!(info.kind, TypeKind::Struct(_))
+        is_name(name) && !is_reserved(name) && matches!(info.kind, TypeKind::Struct(_))
     });
     let mut out = String::with_capacity(16 * 1024);
     out.push_str(HEADER);
     declare_graph_names(graphs, &mut out);
+    out.push_str("\n-- Input action suggestions from settings/input.settings.\n");
+    declare_string_choices("InputAction", input_actions, true, &mut out);
     let mut declared: Vec<&'static str> = Vec::new();
     for info in components.values() {
         declare_struct(info, &mut declared, &mut out);
@@ -465,6 +509,7 @@ pub fn definitions_with(graphs: &GraphNames) -> String {
     }
     out.push_str("}\n");
     out.push_str(LIBRARIES);
+    out.push_str(script_physics2d::DEFINITIONS);
     out.push_str("\n-- The program's components, as `has`, `add` and `remove` take them.\n");
     program.sort_unstable();
     program.dedup();
@@ -474,6 +519,10 @@ pub fn definitions_with(graphs: &GraphNames) -> String {
         }
     }
     out
+}
+
+fn is_reserved(name: &str) -> bool {
+    RESERVED.contains(&name) || script_physics2d::TYPE_NAMES.contains(&name)
 }
 
 /// Declares struct `info` as an extern type (its struct fields' types first), once.
@@ -536,7 +585,7 @@ fn luau_type(
                 .collect::<Vec<_>>()
                 .join(" | "),
         ),
-        TypeKind::Struct(_) if is_name(ty.name) && !RESERVED.contains(&ty.name) => {
+        TypeKind::Struct(_) if is_name(ty.name) && !is_reserved(ty.name) => {
             declare_struct(ty, declared, out);
             Some(ty.name.to_owned())
         }

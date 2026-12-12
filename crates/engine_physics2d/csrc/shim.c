@@ -75,37 +75,53 @@ int e2d_body_valid(uint64_t body) { return b2Body_IsValid(body_from_u64(body)) ?
 
 // `layer` 0..63 is the shape's category bit (queries and movers filter by layer masks);
 // the shape collides with every layer.
-static b2ShapeDef shape_def(float density, float friction, float restitution, int layer)
+static b2ShapeDef shape_def(float density, float friction, float restitution, int layer, int sensor)
 {
 	b2ShapeDef def = b2DefaultShapeDef();
 	def.density = density;
 	def.material.friction = friction;
 	def.material.restitution = restitution;
 	def.enableContactEvents = true;
+	def.enableSensorEvents = true;
+	def.isSensor = sensor != 0;
 	def.filter.categoryBits = (uint64_t)1 << (layer & 63);
 	return def;
 }
 
-void e2d_body_add_box(uint64_t body, float hx, float hy, float density, float friction, float restitution, int layer)
+uint64_t e2d_body_add_box(uint64_t body, float x, float y, float hx, float hy, float density, float friction, float restitution, int layer, int sensor)
 {
-	b2ShapeDef def = shape_def(density, friction, restitution, layer);
-	b2Polygon box = b2MakeBox(hx, hy);
-	b2CreatePolygonShape(body_from_u64(body), &def, &box);
+	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
+	b2Polygon box = b2MakeOffsetBox(hx, hy, (b2Vec2){x, y}, (b2Rot){1.0f, 0.0f});
+	return b2StoreShapeId(b2CreatePolygonShape(body_from_u64(body), &def, &box));
 }
 
-void e2d_body_add_circle(uint64_t body, float radius, float density, float friction, float restitution, int layer)
+uint64_t e2d_body_add_circle(uint64_t body, float x, float y, float radius, float density, float friction, float restitution, int layer, int sensor)
 {
-	b2ShapeDef def = shape_def(density, friction, restitution, layer);
-	b2Circle circle = {{0.0f, 0.0f}, radius};
-	b2CreateCircleShape(body_from_u64(body), &def, &circle);
+	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
+	b2Circle circle = {{x, y}, radius};
+	return b2StoreShapeId(b2CreateCircleShape(body_from_u64(body), &def, &circle));
 }
 
-// A capsule along the body's y axis: the segment from (0, -half_length) to (0, half_length).
-void e2d_body_add_capsule(uint64_t body, float half_length, float radius, float density, float friction, float restitution, int layer)
+// A capsule centred at (x, y) along the body's y axis.
+uint64_t e2d_body_add_capsule(uint64_t body, float x, float y, float half_length, float radius, float density, float friction, float restitution, int layer, int sensor)
 {
-	b2ShapeDef def = shape_def(density, friction, restitution, layer);
-	b2Capsule capsule = {{0.0f, -half_length}, {0.0f, half_length}, radius};
-	b2CreateCapsuleShape(body_from_u64(body), &def, &capsule);
+	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
+	b2Capsule capsule = {{x, y - half_length}, {x, y + half_length}, radius};
+	return b2StoreShapeId(b2CreateCapsuleShape(body_from_u64(body), &def, &capsule));
+}
+
+uint64_t e2d_body_add_polygon(uint64_t body, const float* xy, int count, float density, float friction, float restitution, int layer, int sensor)
+{
+	_Static_assert(B2_MAX_POLYGON_VERTICES == 8, "Rust uses the same polygon point limit");
+	b2Vec2 points[B2_MAX_POLYGON_VERTICES];
+	for (int i = 0; i < count; ++i)
+		points[i] = (b2Vec2){xy[2 * i], xy[2 * i + 1]};
+	b2Hull hull = b2ComputeHull(points, count);
+	if (hull.count < 3)
+		return 0;
+	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
+	b2Polygon polygon = b2MakePolygon(&hull, 0.0f);
+	return b2StoreShapeId(b2CreatePolygonShape(body_from_u64(body), &def, &polygon));
 }
 
 // out: x, y, angle.
@@ -153,11 +169,41 @@ int e2d_world_begin_contacts(uint32_t world, uint64_t* out, int capacity)
 	return events.beginCount;
 }
 
+// Five words per event: the shape and body ids, and whether the overlap began.
+static void write_sensor_event(uint64_t* out, b2ShapeId sensor, b2ShapeId visitor, bool began)
+{
+	out[0] = b2StoreShapeId(sensor);
+	out[1] = b2StoreShapeId(visitor);
+	out[2] = b2Shape_IsValid(sensor) ? body_to_u64(b2Shape_GetBody(sensor)) : 0;
+	out[3] = b2Shape_IsValid(visitor) ? body_to_u64(b2Shape_GetBody(visitor)) : 0;
+	out[4] = began ? 1 : 0;
+}
+
+int e2d_world_sensor_events(uint32_t world, uint64_t* out, int capacity)
+{
+	b2SensorEvents events = b2World_GetSensorEvents(world_from_u32(world));
+	int count = events.beginCount + events.endCount;
+	if (count <= capacity)
+	{
+		for (int i = 0; i < events.beginCount; ++i)
+		{
+			b2SensorBeginTouchEvent event = events.beginEvents[i];
+			write_sensor_event(out + 5 * i, event.sensorShapeId, event.visitorShapeId, true);
+		}
+		for (int i = 0; i < events.endCount; ++i)
+		{
+			b2SensorEndTouchEvent event = events.endEvents[i];
+			write_sensor_event(out + 5 * (events.beginCount + i), event.sensorShapeId, event.visitorShapeId, false);
+		}
+	}
+	return count;
+}
+
 // Moves a kinematic body to reach the target at the end of the next step of `dt`.
 void e2d_body_set_target(uint64_t body, float x, float y, float angle, float dt)
 {
-	b2Transform target = {{x, y}, b2MakeRot(angle)};
-	b2Body_SetTargetTransform(body_from_u64(body), target, dt);
+	b2WorldTransform target = {{x, y}, b2MakeRot(angle)};
+	b2Body_SetTargetTransform(body_from_u64(body), target, dt, true);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -167,19 +213,18 @@ void e2d_body_set_target(uint64_t body, float x, float y, float angle, float dt)
 
 // kind 0: circle (a = radius); 1: box (a, b = half extents); 2: capsule along y
 // (a = half length of the segment, b = radius).
-static b2ShapeProxy make_proxy(int kind, float a, float b, float x, float y, float angle)
+static b2ShapeProxy make_proxy(int kind, float a, float b, float angle)
 {
-	b2Vec2 position = {x, y};
 	b2Rot rotation = b2MakeRot(angle);
 	if (kind == 0)
-		return b2MakeProxy(&position, 1, a);
+		return b2MakeProxy(&b2Vec2_zero, 1, a);
 	if (kind == 1)
 	{
 		b2Vec2 corners[4] = {{-a, -b}, {a, -b}, {a, b}, {-a, b}};
-		return b2MakeOffsetProxy(corners, 4, 0.0f, position, rotation);
+		return b2MakeOffsetProxy(corners, 4, 0.0f, b2Vec2_zero, rotation);
 	}
 	b2Vec2 ends[2] = {{0.0f, -a}, {0.0f, a}};
-	return b2MakeOffsetProxy(ends, 2, b, position, rotation);
+	return b2MakeOffsetProxy(ends, 2, b, b2Vec2_zero, rotation);
 }
 
 static b2QueryFilter query_filter(uint64_t layers)
@@ -234,8 +279,8 @@ int e2d_cast_ray(uint32_t world, float ox, float oy, float tx, float ty, uint64_
 int e2d_cast_shape(uint32_t world, int kind, float a, float b, float x, float y, float angle, float tx, float ty, uint64_t layers, uint64_t ignore, int closest, float* hits, uint64_t* bodies, int capacity)
 {
 	CastContext c = {ignore, closest, hits, bodies, capacity, 0};
-	b2ShapeProxy proxy = make_proxy(kind, a, b, x, y, angle);
-	b2World_CastShape(world_from_u32(world), &proxy, (b2Vec2){tx, ty}, query_filter(layers), cast_callback, &c);
+	b2ShapeProxy proxy = make_proxy(kind, a, b, angle);
+	b2World_CastShape(world_from_u32(world), (b2Pos){x, y}, &proxy, (b2Vec2){tx, ty}, query_filter(layers), cast_callback, &c);
 	return c.count;
 }
 
@@ -262,8 +307,8 @@ static bool overlap_callback(b2ShapeId shape, void* context)
 int e2d_overlap_shape(uint32_t world, int kind, float a, float b, float x, float y, float angle, uint64_t layers, uint64_t ignore, uint64_t* bodies, int capacity)
 {
 	OverlapContext c = {ignore, bodies, capacity, 0};
-	b2ShapeProxy proxy = make_proxy(kind, a, b, x, y, angle);
-	b2World_OverlapShape(world_from_u32(world), &proxy, query_filter(layers), overlap_callback, &c);
+	b2ShapeProxy proxy = make_proxy(kind, a, b, angle);
+	b2World_OverlapShape(world_from_u32(world), (b2Pos){x, y}, &proxy, query_filter(layers), overlap_callback, &c);
 	return c.count;
 }
 
@@ -291,7 +336,7 @@ typedef struct MoverContext
 static bool plane_callback(b2ShapeId shape, const b2PlaneResult* result, void* context)
 {
 	MoverContext* m = (MoverContext*)context;
-	if (b2Shape_IsSensor(shape))
+	if (!result->hit || b2Shape_IsSensor(shape))
 		return true;
 	b2Plane plane = result->plane;
 	b2Vec2 n = plane.normal;
@@ -301,7 +346,8 @@ static bool plane_callback(b2ShapeId shape, const b2PlaneResult* result, void* c
 		{
 			m->ground_ny = n.y;
 			m->ground_normal = n;
-			// Box2D 3.1.1 reports the point in the shape's body space.
+			// Box2D 3.2.0's b2CollideMover rotates the normal and returns its
+			// contact point in body space. Convert it before sampling velocity.
 			b2BodyId body = b2Shape_GetBody(shape);
 			m->ground_point = b2Body_GetWorldPoint(body, result->point);
 			m->ground_body = body_to_u64(body);
@@ -322,18 +368,12 @@ static bool plane_callback(b2ShapeId shape, const b2PlaneResult* result, void* c
 	return true;
 }
 
-static void collide(uint32_t world, const b2Capsule* mover, b2QueryFilter filter, MoverContext* m)
+static void collide(uint32_t world, b2Vec2 origin, const b2Capsule* mover, b2QueryFilter filter, MoverContext* m)
 {
 	m->count = 0;
 	m->ground_ny = -1.0f;
 	m->ground_body = 0;
-	b2World_CollideMover(world_from_u32(world), mover, filter, plane_callback, m);
-}
-
-static b2Capsule capsule_at(b2Vec2 p, float bottom, float top, float radius)
-{
-	b2Capsule c = {{p.x, p.y + bottom}, {p.x, p.y + top}, radius};
-	return c;
+	b2World_CollideMover(world_from_u32(world), origin, mover, filter, plane_callback, m);
 }
 
 // in: position x, y; velocity x, y; dt; radius; height; cos(max slope); snap distance;
@@ -352,6 +392,7 @@ void e2d_mover_move(uint32_t world, const float* in, uint64_t layers, float* out
 	// The capsule stands on `position`.
 	float bottom = radius;
 	float top = height - radius > radius ? height - radius : radius + 0.001f;
+	b2Capsule mover = {{0.0f, bottom}, {0.0f, top}, radius};
 	b2QueryFilter filter = query_filter(layers);
 	MoverContext m;
 	m.cos_max_slope = in[7];
@@ -360,11 +401,10 @@ void e2d_mover_move(uint32_t world, const float* in, uint64_t layers, float* out
 	const float tolerance = 0.001f;
 	for (int iteration = 0; iteration < 5; ++iteration)
 	{
-		b2Capsule mover = capsule_at(position, bottom, top, radius);
-		collide(world, &mover, filter, &m);
+		collide(world, position, &mover, filter, &m);
 		b2PlaneSolverResult result = b2SolvePlanes(b2Sub(target, position), m.planes, m.count);
-		float fraction = b2World_CastMover(world_from_u32(world), &mover, result.translation, filter);
-		b2Vec2 delta = b2MulSV(fraction, result.translation);
+		float fraction = b2World_CastMover(world_from_u32(world), position, &mover, result.delta, filter);
+		b2Vec2 delta = b2MulSV(fraction, result.delta);
 		position = b2Add(position, delta);
 		if (b2LengthSquared(delta) < tolerance * tolerance)
 			break;
@@ -372,19 +412,17 @@ void e2d_mover_move(uint32_t world, const float* in, uint64_t layers, float* out
 	velocity = b2ClipVector(velocity, m.planes, m.count);
 
 	// Where it stands now.
-	b2Capsule mover = capsule_at(position, bottom, top, radius);
-	collide(world, &mover, filter, &m);
+	collide(world, position, &mover, filter, &m);
 	if (m.ground_ny < 0.0f && was_grounded && snap > 0.0f && velocity.y <= 0.0f)
 	{
 		// Walked off a step or over the crest of a slope: pull down to the ground if it
 		// is within reach.
 		b2Vec2 down = {0.0f, -snap};
-		float fraction = b2World_CastMover(world_from_u32(world), &mover, down, filter);
+		float fraction = b2World_CastMover(world_from_u32(world), position, &mover, down, filter);
 		if (fraction < 1.0f)
 		{
 			position = b2MulAdd(position, fraction, down);
-			mover = capsule_at(position, bottom, top, radius);
-			collide(world, &mover, filter, &m);
+			collide(world, position, &mover, filter, &m);
 		}
 	}
 	int grounded = m.ground_ny >= 0.0f;

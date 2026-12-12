@@ -100,9 +100,11 @@ From Rust, `player.add_script(door, "Door")` gives one with its defaults.
 - **They run in the entities' order** (the order they were made in), the same on every
   machine.
 - **Define only the hooks you need:** each one costs a call per instance.
-- **Contacts need a physics world** (the game's, or the player's own: see the libraries
-  below). A `Trigger` component makes an entity a sensor: a box, a sphere or a capsule
-  around it, that pushes nothing and hears what comes in.
+- **3D contacts** come from the game's physics world or the player's own. A `Trigger`
+  adds a box, sphere or capsule sensor that reports overlaps without pushing bodies.
+- **2D sensor overlaps** use the same hooks on both entities. Set `Collider2d.sensor`
+  to `true` on the sensor. `point` and `normal` are zero vectors. If the other entity
+  has despawned, `on_untouch` receives `nil` for `other`.
 
 ```luau
 -- A coin: on an entity with a `Trigger`, picked up by the player.
@@ -348,14 +350,21 @@ local maths = require("@shared/maths") -- an alias of a .luaurc
 | `world.find(name)` | the entity with that `Name` (the first made, of several), or `nil` |
 | `input.pressed(a)`, `input.just_pressed(a)`, `input.just_released(a)` | your game's action `a` (its input map): held, gone down, gone up |
 | `input.strength(a)`, `input.axis(a)`, `input.vector(a)` | how far it is held (0 to 1), a 1D axis (−1 to 1), a 2D axis as a vector (x, y, 0) |
+| `input.listen(a)`, `input.take_binding()`, `input.cancel_listen()` | choose a control for a settings menu, poll for its result, and cancel it |
+| `input.rebind(a, binding, index?)`, `input.reset()` | save a replacement for an authored binding, or restore the defaults. See the [input guide](input.md#4-rebinding). |
 | `random.number()`, `random.integer(a, b)`, `random.vector_in_sphere()` | the world's random numbers: in [0, 1), a whole number from `a` to `b` (both included), a point inside the sphere of radius 1. Seeded the same on every machine, kept by saves and network rollback; `math.random` is not |
 | `audio.play(sound, bus?)`, `audio.play_at(sound, position, bus?)` | a sound played once, as it is (bus `ui`) or at a place in the world (bus `effects`): an entity that despawns at the sound's end |
 | `audio.blend(name, weight, fade?)` | the mixer's snapshot `name` moved to `weight` (0 not heard, 1 all of it) over `fade` seconds (its own fade when none); whether the mixer has it ([audio.md](audio.md)) |
 | `time.now()`, `time.tick()`, `time.dt()` | the game's time in seconds, the tick's number, its length |
 | `quat.identity()`, `quat.axis_angle(axis, angle)`, `quat.euler(x, y, z)` | rotations, in radians; `q * v` rotates a vector, `a * b` composes |
+| `nav.closest(point)`, `nav.path(from, to)` | snap to the scene's baked navigation mesh and get its path corners. See the [navigation guide](navigation.md#finding-paths). |
 | `physics.raycast(origin, direction, max_distance, filter?)` | the first body along the ray: its entity (`nil` for a body without one), the point, the normal and the distance; `nil`s on a miss |
 | `physics.overlap_sphere(center, radius, filter?)` | the entities whose bodies overlap the sphere, for a `for` loop |
 | `physics.filter({ "Moving" })` | the collision layers a query sees, by name (`PhysicsSettings::layer_names`); make it once, at the module's top |
+| `physics2d.raycast(origin, direction, max_distance, filter?)` | the first 2D hit, with the same four results as `physics.raycast` |
+| `physics2d.cast(shape, origin, angle, direction, max_distance, filter?)` | the first 2D hit of the swept shape |
+| `physics2d.overlap(shape, center, angle, filter?)` | the scene entities overlapping the shape, for a `for` loop |
+| `physics2d.filter(layers?, ignore?)` | query layers from 0 to 63 and an optional entity to skip. Omit the list to select every layer |
 | `print(...)`, `warn(...)` | the engine's log, with the script's file and line |
 
 Luau's own libraries (`math`, `string`, `table`, `vector`, `buffer`) are there too, in
@@ -365,6 +374,13 @@ Luau's sandbox.
 `PlayerSettings::physics` and the player runs one for a game that has none. It holds the
 pack's bodies and the scene's models and brushes, and steps them after every tick
 ([physics.md](physics.md#the-players-own-physics-world)).
+
+`physics2d` queries the scene's solid `Collider2d` shapes. It uses XY and returns
+hit points and normals with Z set to zero. A query shape can be
+`{ shape = "Circle", radius = 0.25 }`, `{ shape = "Box", half_extents = vector.one }`,
+or `{ shape = "Capsule", radius = 0.25, half_length = 0.5 }`. The angle is in radians.
+Queries in the first tick see the authored colliders. Later queries see the last
+fixed step, including when a script is stopped in the debugger.
 
 ```luau
 local Eye = component("Eye", { range = 20 })
@@ -644,6 +660,10 @@ at it, so VS Code checks and completes your scripts the same way. The file is in
   offered as you type; in a `--!strict` script a misspelt one is underlined (a script
   without that line is nonstrict, where Luau does not check them). A name kept in a
   variable says what it is: `local name: AnimatorParam = "speed"`.
+- The `input` functions suggest action names from `settings/input.settings` inside the
+  quotes, for example `input.just_pressed("jump")`. When the file changes, the editor
+  updates its completions and the generated types. The functions also accept string
+  variables, including names supplied by a map in Rust.
 
 `input` reads the tick's view in a tick's hooks (`on_tick`, `on_start`, contacts, systems'
 `on_tick`), where a tap shorter than a tick still counts, and the frame's in `on_frame`.

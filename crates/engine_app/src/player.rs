@@ -12,7 +12,7 @@ use core::fmt;
 use engine_core::jobs::ThreadPool;
 use engine_core::math::{Affine3A, Mat4, Quat, Vec3};
 use engine_dlss::{DlssFrameGeneration, Streamline, StreamlineDesc};
-use engine_ecs::{Entity, GlobalTransform, QueryState, World};
+use engine_ecs::{Entity, GlobalTransform, QueryState, Without, World};
 use engine_frame::{
     Antialiasing, FrameContext, FrameGeneration, FrameRenderer, GeneratedTarget, Placement,
     PrepareContext, Quality, RenderDefaults, SceneDraws, SceneInput, UiCanvas, UiRenderer, View,
@@ -23,6 +23,7 @@ use engine_platform::display::{DisplayInfo, DisplayQuery};
 use engine_platform::window::{
     WindowDesc, WindowEventKind, WindowHandle, WindowMode, WindowSystem,
 };
+use engine_render::atmosphere::HeightFog;
 use engine_render::budget::GpuBudget;
 use engine_render::environment::{Environment, Sky};
 use engine_render::feedback::{FeedbackSettings, TextureFeedback};
@@ -51,7 +52,8 @@ use engine_rhi::{
     PresentMode, Surface, Swapchain, SwapchainDesc, VulkanHooks,
 };
 use engine_runtime::{
-    Camera, CameraView, GiExtract, MeshRenderer, ProbeExtract, ReflectionProbe, Runtime,
+    Camera, CameraView, GiExtract, Inactive, MeshRenderer, ProbeExtract, ReflectionProbe, Runtime,
+    SceneEnvironment,
 };
 use engine_scene::SceneId;
 use engine_streaming::{SceneStreamSettings, SceneStreamer};
@@ -60,6 +62,46 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod debugger;
+
+struct SceneLighting {
+    query: QueryState<&'static SceneEnvironment, Without<Inactive>>,
+    current: SceneEnvironment,
+    base_sky: Sky,
+    base_fog: Option<HeightFog>,
+}
+
+impl SceneLighting {
+    fn new(world: &mut World) -> Self {
+        Self {
+            query: QueryState::new(world),
+            current: SceneEnvironment::default(),
+            base_sky: Sky::default(),
+            base_fog: None,
+        }
+    }
+
+    fn sync(&mut self, world: &World, environment: &Environment) {
+        let next = self
+            .query
+            .iter_readonly(world)
+            .next()
+            .copied()
+            .unwrap_or_default();
+        if next.sky != self.current.sky {
+            if self.current.sky.is_none() {
+                self.base_sky = environment.sky();
+            }
+            environment.set_sky(next.sky.map_or(self.base_sky, Sky::from));
+        }
+        if next.fog != self.current.fog {
+            if self.current.fog.is_none() {
+                self.base_fog = environment.fog();
+            }
+            environment.set_fog(next.fog.map(HeightFog::from).or(self.base_fog));
+        }
+        self.current = next;
+    }
+}
 
 /// Peak luminance assumed for an HDR display that reports none: DisplayHDR 400, the
 /// lowest HDR certification.
@@ -451,6 +493,8 @@ pub struct Player {
     assets: crate::Assets,
     /// Blockout brushes' meshes (ADR 0110).
     blockout: crate::Blockout,
+    /// The authored 2D colliders' Box2D world, created on demand.
+    physics2d: Option<Box<crate::ScenePhysics2d>>,
     /// The project's Luau scripts (ADR 0114): their components and hooks; none without a
     /// project's `scripts/` folder. Boxed: a stage stopped halfway (ADR 0119) holds the host
     /// where it is.
@@ -469,6 +513,7 @@ pub struct Player {
     skinning: Skinning,
     feedback: Option<TextureFeedback>,
     environment: Environment,
+    scene_lighting: SceneLighting,
     /// Reflection probes, made with the first `ReflectionProbe` entity (ADR 0099 step 4).
     probes: Option<ReflectionProbes>,
     /// The volume of GI probes over the world's `GiVolume`, and the scene its rays trace.
@@ -602,6 +647,9 @@ pub struct Player {
     /// The player's own physics world (`PlayerSettings::physics`, ADR 0114 E7-3), and its
     /// last error, said once.
     own_physics: Option<crate::ScenePhysics>,
+    /// The scene for which the player installed a baked navigation resource.
+    navigation_scene: Option<PathBuf>,
+    scene_navigation: bool,
     physics_error: Option<String>,
     /// The 2D world (ADR 0125): the sprites' poses before and after the ticks that moved
     /// them, the canvas a 2D view's frame records, the project's sorting layers.
@@ -718,6 +766,17 @@ impl Player {
     pub fn new(settings: &PlayerSettings) -> Result<Self, AppError> {
         let started = Instant::now();
         let mut startup = Startup::default();
+        let project_physics = settings
+            .project
+            .as_deref()
+            .filter(|_| settings.physics.is_none())
+            .and_then(|root| {
+                ProjectPhysics::load(root).unwrap_or_else(|error| {
+                    startup.notes.push(error);
+                    None
+                })
+            });
+        let tick_hz = project_tick_hz(settings, project_physics.as_ref());
         let process = settings.process_setup.then(ProcessSetup::new);
         if let Some(process) = &process {
             startup.notes.extend(process.notes.iter().cloned());
@@ -1041,7 +1100,7 @@ impl Player {
         // Networking (ADR 0106): the session the game asks for through `Network`.
         let net = settings.network.as_ref().map(|config| {
             world.insert_resource(config.network());
-            config.driver(settings.tick_hz)
+            config.driver(tick_hz)
         });
         if settings.audio.enabled {
             startup.notes.push(sound.note().to_owned());
@@ -1049,24 +1108,14 @@ impl Player {
         // The game's input: its actions a resource of the world. A game that sets no map
         // in code takes its project's `settings/input.settings` (ADR 0127's S1).
         let from_file = match (&settings.input, &settings.project) {
-            (None, Some(root)) => match crate::project_settings::InputSettings::load(root) {
-                Ok(Some(file)) => {
-                    let (map, problems) = file.to_map();
-                    for p in problems {
-                        log::warn!(target: "engine_app", "settings/input.settings: {p}");
-                    }
-                    Some(map)
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    log::warn!(target: "engine_app", "{e}");
-                    None
-                }
-            },
+            (None, Some(root)) => project_input(root).unwrap_or_else(|e| {
+                log::warn!(target: "engine_app", "{e}");
+                None
+            }),
             _ => None,
         };
         let input = settings.input.as_ref().or(from_file.as_ref()).map(|map| {
-            world.insert_resource(engine_input::Input::new(map.clone()));
+            crate::input_user::PlayerBindings::install(&mut world, &save_folder, map.clone());
             PlayerInput::start(offscreen.is_none(), &mut startup.notes)
         });
         let mut scene_info = SceneInfo::default();
@@ -1115,7 +1164,7 @@ impl Player {
         world.insert_resource(engine_runtime::AnimationEvents::new());
         // The animation graphs' parameters by name, for scripts (ADR 0124's E12-5c).
         world.insert_resource(engine_runtime::GraphParams::default());
-        let mut runtime = Runtime::<InstanceId>::new(world, settings.tick_hz);
+        let mut runtime = Runtime::<InstanceId>::new(world, tick_hz);
         runtime.set_jobs(jobs.clone());
         let ring = UploadRing::new(&device, &mut allocator, in_flight, 32 << 20)
             .map_err(AppError::at("the upload ring"))?;
@@ -1171,6 +1220,7 @@ impl Player {
             None => None,
         };
 
+        let scene_lighting = SceneLighting::new(&mut runtime.world);
         let mut player = Self {
             runtime,
             cameras,
@@ -1181,6 +1231,7 @@ impl Player {
             skinning,
             feedback,
             environment,
+            scene_lighting,
             probes: None,
             gi: None,
             gi_rays: None,
@@ -1266,10 +1317,13 @@ impl Player {
             debugger: None,
             scene_error: None,
             own_physics: None,
+            navigation_scene: None,
+            scene_navigation: false,
             physics_error: None,
             sprites,
             assets: assets(settings),
             blockout: crate::Blockout::new(),
+            physics2d: None,
             scripts: None,
             view_rect: None,
             cursor_locked: false,
@@ -1320,11 +1374,21 @@ impl Player {
         }
         if let Some(scene) = &settings.scene {
             player.load_scene(scene)?;
+            if let Err(error) = player.load_scene_navigation(scene) {
+                log::warn!(target: "engine_app::scene", "{error}");
+            }
         }
         // The player's own physics world, when the game asks for one (ADR 0114 E7-3): the
         // pack's bodies now, the scene's models and brushes before every frame's ticks.
-        if let Some(physics) = &settings.physics {
-            let mut own = crate::ScenePhysics::new(physics)?;
+        if let Some(physics) = settings
+            .physics
+            .as_ref()
+            .or_else(|| project_physics.as_ref().map(|physics| &physics.settings))
+        {
+            let collision_steps = project_physics
+                .as_ref()
+                .map_or(1, |physics| physics.collision_steps);
+            let mut own = crate::ScenePhysics::with_collision_steps(physics, collision_steps)?;
             if let Some(pack) = &settings.pack {
                 let jobs = Arc::clone(&player.jobs);
                 let instances = player.scene_info.instances.clone();
@@ -1340,7 +1404,7 @@ impl Player {
         Ok(player)
     }
 
-    /// The player's own physics world (`PlayerSettings::physics`), if it has one.
+    /// The player's own physics world, supplied in code or in the project settings.
     pub fn physics(&self) -> Option<&crate::ScenePhysics> {
         self.own_physics.as_ref()
     }
@@ -1348,6 +1412,65 @@ impl Player {
     /// The player's own physics world, to add bodies of the game's own or query it.
     pub fn physics_mut(&mut self) -> Option<&mut crate::ScenePhysics> {
         self.own_physics.as_mut()
+    }
+
+    /// Reloads the authored physics settings before playing a project scene again.
+    /// The editor's project scenes use a new physics world when its configuration changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the configuration or world creation error before replacing the current world.
+    pub fn reload_project_physics(&mut self) -> Result<(), AppError> {
+        // A world loaded from a pack has packed bodies attached at game startup.
+        let (None, None, Some(root)) = (
+            &self.settings.physics,
+            &self.settings.pack,
+            &self.settings.project,
+        ) else {
+            return Ok(());
+        };
+        let project = ProjectPhysics::load(root)
+            .map_err(|error| AppError::message("the project's physics settings", error))?;
+        if project.is_none() && self.own_physics.is_none() {
+            return Ok(());
+        }
+        let reused =
+            self.own_physics
+                .as_mut()
+                .zip(project.as_ref())
+                .is_some_and(|(current, next)| {
+                    current.update_project_settings(&next.settings, next.collision_steps)
+                });
+        if !reused {
+            let next = project
+                .as_ref()
+                .map(|settings| {
+                    crate::ScenePhysics::with_collision_steps(
+                        &settings.settings,
+                        settings.collision_steps,
+                    )
+                })
+                .transpose()?;
+            if let Some(old) = &mut self.own_physics {
+                old.detach_models(&mut self.runtime.world);
+            }
+            self.own_physics = next;
+        }
+        let tick_hz = project_tick_hz(&self.settings, project.as_ref());
+        let mut clock = engine_physics::ecs::FixedStep::new(tick_hz);
+        if clock.dt() != self.runtime.clock.dt() {
+            clock.max_steps = self.runtime.clock.max_steps;
+            self.runtime.clock = clock;
+            if let Some(net) = self.net.as_mut() {
+                net.end(&mut self.runtime.world);
+            }
+            self.net = self
+                .settings
+                .network
+                .as_ref()
+                .map(|settings| settings.driver(tick_hz));
+        }
+        Ok(())
     }
 
     /// Loads a scene file (ADR 0108; a path relative to `PlayerSettings::project`) into the
@@ -1378,6 +1501,8 @@ impl Player {
         }
         self.assets.add_paths(&report.assets);
         self.wait_for_assets = true;
+        self.scene_lighting
+            .sync(&self.runtime.world, &self.environment);
         Ok(report)
     }
 
@@ -1617,11 +1742,19 @@ impl Player {
         self.end_script_stop();
         self.videos.close_all();
         self.sound.stop_all();
+        if let Some(input) = self.runtime.world.resource_mut::<engine_input::Input>() {
+            input.cancel_binding_capture();
+        }
         // The characters' graphs start again from their animators as the world is put back
         // (ADR 0124's E12-5e): their states are the player's, not the world's.
         self.assets.restart_graphs();
         if let Some(net) = self.net.as_mut() {
             net.end(&mut self.runtime.world);
+        }
+        if self.physics2d.take().is_some() {
+            self.runtime
+                .world
+                .remove_resource::<crate::SensorEvents2d>();
         }
     }
 
@@ -1760,6 +1893,16 @@ impl Player {
     /// The blockout brushes' meshes (ADR 0110).
     pub fn blockout(&self) -> &crate::Blockout {
         &self.blockout
+    }
+
+    /// The scene's 2D physics world, created when its first collider reaches a tick.
+    pub fn physics2d(&self) -> Option<&crate::ScenePhysics2d> {
+        self.physics2d.as_deref()
+    }
+
+    /// The scene's 2D world, for game code to control bodies or run queries.
+    pub fn physics2d_mut(&mut self) -> Option<&mut crate::ScenePhysics2d> {
+        self.physics2d.as_deref_mut()
     }
 
     /// Frame generation and latency control over the swapchain (again after it is made
@@ -2087,9 +2230,11 @@ impl Player {
             .ok_or_else(|| String::from("no scripts run in this game"))?;
         let budget = self.settings.script_settings().call_budget;
         let world: *mut World = &mut self.runtime.world;
-        // SAFETY: the player's world, borrowed for this call only; the stopped stage holds
-        // no borrow of it while it waits (ADR 0119 E9-1b-1).
-        unsafe { crate::scripts::with_world(world, || debugger.evaluate(frame, code, budget)) }
+        crate::script_physics2d::with_scene(self.physics2d.as_deref(), || {
+            // SAFETY: the player's world, borrowed for this call only; the stopped stage
+            // holds no borrow of it while it waits (ADR 0119 E9-1b-1).
+            unsafe { crate::scripts::with_world(world, || debugger.evaluate(frame, code, budget)) }
+        })
     }
 
     /// Luau expression `code`'s value given to `place` in frame `frame` of the script
@@ -2113,10 +2258,12 @@ impl Player {
             .ok_or_else(|| String::from("no scripts run in this game"))?;
         let budget = self.settings.script_settings().call_budget;
         let world: *mut World = &mut self.runtime.world;
-        // SAFETY: as `evaluate_script`'s.
-        unsafe {
-            crate::scripts::with_world(world, || debugger.set_value(frame, place, code, budget))
-        }
+        crate::script_physics2d::with_scene(self.physics2d.as_deref(), || {
+            // SAFETY: as `evaluate_script`'s.
+            unsafe {
+                crate::scripts::with_world(world, || debugger.set_value(frame, place, code, budget))
+            }
+        })
     }
 
     /// The stopped stage goes on at the next frame with every stop passed until it ends,
@@ -2192,8 +2339,10 @@ impl Player {
             .physics()
             .or(self.own_physics.as_ref())
             .map_or(core::ptr::null(), core::ptr::from_ref);
-        // SAFETY: this frame's world and physics world, alive while the stage runs here.
-        let ended = unsafe { debug.go_on(&mut self.runtime.world, physics) };
+        let ended = crate::script_physics2d::with_scene(self.physics2d.as_deref(), || {
+            // SAFETY: this frame's world and physics world, alive while the stage runs here.
+            unsafe { debug.go_on(&mut self.runtime.world, physics) }
+        });
         let Some(ended) = ended else {
             return;
         };
@@ -2209,6 +2358,7 @@ impl Player {
             {
                 say_once(&mut self.physics_error, &e.to_string());
             }
+            crate::physics2d::step(&mut self.physics2d, world, dt);
             if let Some(host) = self.net.as_deref_mut()
                 && !host.is_client()
             {
@@ -2355,22 +2505,63 @@ impl Player {
         physics.load_pack(&path, &jobs, self.world_mut(), &instances)
     }
 
-    /// The pack's navigation mesh (ADR 0103) as the world's [`engine_nav::NavMesh`]
-    /// resource, for the game's paths: whether the pack has one (none without a pack, or
-    /// cooked without). A game that does not navigate never calls it, and the mesh is not
-    /// read.
+    /// Loads navigation for the startup scene, using its adjacent baked file when
+    /// present or the navigation entry in the pack. Returns whether a mesh was loaded.
     pub fn load_navigation(&mut self) -> Result<bool, AppError> {
+        if let Some(scene) = self.navigation_scene.clone()
+            && self.load_scene_navigation(scene)?
+        {
+            return Ok(true);
+        }
         let Some(path) = &self.settings.pack else {
             return Ok(false);
         };
         let pack = engine_assets::pack::Pack::open(path).map_err(AppError::at("the pack"))?;
         let data = engine_assets::navigation::load_navigation(&pack, &self.jobs)
             .map_err(AppError::at("the pack's navigation mesh"))?;
+        self.install_navigation(data, false)
+    }
+
+    /// Loads a project scene's adjacent baked mesh as the world's [`engine_nav::NavMesh`].
+    /// Returns false when the scene has no baked file.
+    ///
+    /// # Errors
+    ///
+    /// The file could not be read, or its mesh is invalid.
+    pub fn load_scene_navigation(&mut self, scene: impl AsRef<Path>) -> Result<bool, AppError> {
+        let scene = self.assets.root().join(scene);
+        self.clear_scene_navigation();
+        let data =
+            engine_assets::navigation::load_scene_navigation(&scene, &self.jobs).map_err(|error| {
+                let path = engine_assets::navigation::scene_navigation_path(&scene);
+                AppError::message(
+                    "the scene's navigation mesh",
+                    format!("{}: {error}", path.display()),
+                )
+            });
+        self.navigation_scene = Some(scene);
+        self.install_navigation(data?, true)
+    }
+
+    /// Removes the navigation mesh the player loaded for a source scene.
+    pub fn clear_scene_navigation(&mut self) {
+        self.navigation_scene = None;
+        if std::mem::take(&mut self.scene_navigation) {
+            self.runtime.world.remove_resource::<engine_nav::NavMesh>();
+        }
+    }
+
+    fn install_navigation(
+        &mut self,
+        data: Option<engine_nav::NavMeshData>,
+        from_scene: bool,
+    ) -> Result<bool, AppError> {
         let Some(data) = data else {
             return Ok(false);
         };
         let mesh = engine_nav::NavMesh::new(&data).map_err(AppError::at("the navigation mesh"))?;
         self.runtime.world.insert_resource(mesh);
+        self.scene_navigation = from_scene;
         Ok(true)
     }
 
@@ -2382,6 +2573,43 @@ impl Player {
     /// The game's world, to read.
     pub fn world(&self) -> &World {
         &self.runtime.world
+    }
+
+    /// Reads the project's authored input map and saved overrides for a new Play session
+    /// (ADR 0127).
+    /// A map supplied through [`PlayerSettings::input`] takes precedence.
+    ///
+    /// # Errors
+    ///
+    /// Returns the file's read or parse error. The current map is kept on error.
+    pub fn reload_project_input(&mut self) -> Result<(), String> {
+        let (None, Some(root)) = (&self.settings.input, &self.settings.project) else {
+            return Ok(());
+        };
+        if let Some(map) = project_input(root)? {
+            crate::input_user::PlayerBindings::install(
+                &mut self.runtime.world,
+                &self.saves.folder,
+                map,
+            );
+            if let Some(input) = &mut self.input {
+                if input.pads.is_some() {
+                    input.pads = Some(engine_input::platform::XInput::new());
+                }
+            } else {
+                let mut notes = Vec::new();
+                self.input = Some(PlayerInput::start(self.window.is_some(), &mut notes));
+                for note in notes {
+                    log::warn!(target: "engine_app", "{note}");
+                }
+            }
+        } else if self.input.take().is_some() {
+            self.runtime.world.remove_resource::<engine_input::Input>();
+            self.runtime
+                .world
+                .remove_resource::<crate::input_user::PlayerBindings>();
+        }
+        Ok(())
     }
 
     /// The game's text (the world's resource), if [`PlayerSettings::text`] gave one.
@@ -3412,6 +3640,7 @@ impl Player {
             // The player's own physics world, stepped after each tick's game hook and
             // interpolated in the presentation; scripts query the game's, else this one.
             let own_physics = RefCell::new(self.own_physics.as_mut());
+            let physics2d = RefCell::new(&mut self.physics2d);
             // The debugger's stage (ADR 0119): the scripts' stages run on its fiber, but a
             // joined client's, whose ticks its prediction drives.
             let debug = RefCell::new(if joined {
@@ -3461,24 +3690,25 @@ impl Player {
                     let game = game_cell.borrow();
                     let own = own_physics.borrow();
                     let physics = game.physics().or(own.as_deref());
-                    match debug.borrow_mut().as_mut() {
-                        Some(debug) => {
-                            if scripts.has_frame_hooks() {
-                                let kind = crate::script_debug::StageKind::Frame {
-                                    dt: frame_dt,
-                                    alpha,
-                                };
-                                let physics =
-                                    physics.map_or(core::ptr::null(), core::ptr::from_ref);
-                                let host: *mut crate::scripts::Scripts = &mut ***scripts;
-                                // SAFETY: the host, this frame's world and physics world; while
-                                // the stage is held the player hands out no host and opens the
-                                // world and the physics world anew before it goes on.
-                                held.set(unsafe { debug.run(host, world, physics, kind) });
+                    let scene2d = physics2d.borrow();
+                    crate::script_physics2d::with_scene(scene2d.as_deref(), || {
+                        match debug.borrow_mut().as_mut() {
+                            Some(debug) => {
+                                if scripts.has_frame_hooks() {
+                                    let kind = crate::script_debug::StageKind::Frame {
+                                        dt: frame_dt,
+                                        alpha,
+                                    };
+                                    let physics =
+                                        physics.map_or(core::ptr::null(), core::ptr::from_ref);
+                                    let host: *mut crate::scripts::Scripts = &mut ***scripts;
+                                    // SAFETY: these stage borrows end or open anew on resume.
+                                    held.set(unsafe { debug.run(host, world, physics, kind) });
+                                }
                             }
+                            None => scripts.frame_with(world, frame_dt, alpha, physics),
                         }
-                        None => scripts.frame_with(world, frame_dt, alpha, physics),
-                    }
+                    });
                 }
                 // As while paused: a game in the editor draws the editor's frame here.
                 game_cell.borrow_mut().present(world, alpha);
@@ -3572,21 +3802,30 @@ impl Player {
                             let game = game_cell.borrow();
                             let own = own_physics.borrow();
                             let physics = game.physics().or(own.as_deref());
-                            match debug.borrow_mut().as_mut() {
-                                Some(debug) => {
-                                    let kind = crate::script_debug::StageKind::Tick { dt };
-                                    let physics =
-                                        physics.map_or(core::ptr::null(), core::ptr::from_ref);
-                                    let host: *mut crate::scripts::Scripts = &mut ***scripts;
-                                    // SAFETY: as the frame's stage above.
-                                    if unsafe { debug.run(host, world, physics, kind) } {
-                                        // Stopped halfway: the rest of this tick runs when
-                                        // it goes on, the frame's other ticks not at all.
-                                        held.set(true);
-                                        return;
+                            crate::physics2d::prepare(&mut physics2d.borrow_mut(), world, dt);
+                            let scene2d = physics2d.borrow();
+                            let stopped =
+                                crate::script_physics2d::with_scene(scene2d.as_deref(), || {
+                                    match debug.borrow_mut().as_mut() {
+                                        Some(debug) => {
+                                            let kind = crate::script_debug::StageKind::Tick { dt };
+                                            let physics = physics
+                                                .map_or(core::ptr::null(), core::ptr::from_ref);
+                                            let host: *mut crate::scripts::Scripts =
+                                                &mut ***scripts;
+                                            // SAFETY: as the frame's stage above.
+                                            unsafe { debug.run(host, world, physics, kind) }
+                                        }
+                                        None => {
+                                            scripts.tick_with(world, dt, physics);
+                                            false
+                                        }
                                     }
-                                }
-                                None => scripts.tick_with(world, dt, physics),
+                                });
+                            if stopped {
+                                // The rest of the tick runs after the stop resumes.
+                                held.set(true);
+                                return;
                             }
                             // The tick goes on to its end; the next ones wait.
                             if scripts.debug_pause_asked() {
@@ -3609,6 +3848,7 @@ impl Player {
                         {
                             say_once(physics_error, &e.to_string());
                         }
+                        crate::physics2d::step(&mut physics2d.borrow_mut(), world, dt);
                         // Hosting: the pawns given, the events, the snapshots out.
                         if let Some(host) = net.as_mut() {
                             host.host_tick_end(world, Instant::now());
@@ -3639,6 +3879,8 @@ impl Player {
         report.propagate = stages.propagate_us;
         report.extract = stages.extract_us;
         report.interpolate = stages.interpolate_us + stages.present_us;
+        self.scene_lighting
+            .sync(&self.runtime.world, &self.environment);
         // The brushes' grid texture, once a brush is drawn.
         self.blockout.make_grid(
             &self.device,
@@ -5204,6 +5446,41 @@ fn spawn_scene(
     }
 }
 
+struct ProjectPhysics {
+    settings: engine_physics::PhysicsSettings,
+    tick_hz: f64,
+    collision_steps: u32,
+}
+
+fn project_tick_hz(settings: &PlayerSettings, project: Option<&ProjectPhysics>) -> f64 {
+    if settings.tick_hz == crate::settings::DEFAULT_TICK_HZ {
+        project.map_or(settings.tick_hz, |physics| physics.tick_hz)
+    } else {
+        settings.tick_hz
+    }
+}
+
+impl ProjectPhysics {
+    fn load(root: &Path) -> Result<Option<Self>, String> {
+        use crate::project_settings::PhysicsSettingsFile;
+
+        let Some(file) = PhysicsSettingsFile::load(root)? else {
+            return Ok(None);
+        };
+        let settings = file.world_settings().map_err(|error| {
+            format!(
+                "{}: {error}",
+                root.join(PhysicsSettingsFile::PATH).display()
+            )
+        })?;
+        Ok(Some(Self {
+            settings,
+            tick_hz: file.tick_hz,
+            collision_steps: file.collision_steps,
+        }))
+    }
+}
+
 /// The devices behind the game's input actions (`PlayerSettings::input`): raw keyboard and
 /// mouse input on its own thread with timestamps (CLAUDE.md §7), and XInput gamepads.
 struct PlayerInput {
@@ -5249,6 +5526,18 @@ impl PlayerInput {
             pads.poll(Instant::now(), |event| input.handle(&event));
         }
     }
+}
+
+fn project_input(root: &Path) -> Result<Option<engine_input::InputMap>, String> {
+    Ok(
+        crate::project_settings::InputSettings::load(root)?.map(|file| {
+            let (map, problems) = file.to_map();
+            for problem in problems {
+                log::warn!(target: "engine_app", "settings/input.settings: {problem}");
+            }
+            map
+        }),
+    )
 }
 
 /// The assets of `settings`' project, with its derived data cache when it gives one (a

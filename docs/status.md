@@ -4,7 +4,7 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-10-28.
+Last updated: 2026-12-11.
 
 ## 0. Now (2026-10-22)
 
@@ -883,6 +883,20 @@ Last updated: 2026-10-28.
     contexts, the seekable decoder, legacy frames, zstd-sys) fixed by zstd 0.14.3,
     zstd-safe 8.2 and zstd-sys 2.1.2 in `engine_assets`, `engine_render` and `engine_save`;
     no code changed; cargo-deny green again.
+  - **E13-5a, Box2D 3.2.0** (ADR 0125): updated the vendored backend and the C shim
+    for query origins and kinematic targets. Resting contact, casts, deterministic
+    stepping, platforms and steady-state allocations passed their release tests.
+  - **E13-5 2D scene bodies** (ADR 0125): `Collider2d` and `Body2d` are saved as
+    scene components and synchronized with Box2D during the player's fixed tick.
+    Dynamic bodies update their XY pose, and Stop clears their physics world.
+  - **E13-5 2D sensors** (ADR 0125): `Collider2d.sensor` persists in scenes. Luau
+    receives `on_touch` and `on_untouch` on both entities. Rust reads the fixed
+    step's entity pairs through the `SensorEvents2d` resource.
+  - **E13-5 Luau 2D queries** (ADR 0125): rays, shape casts and overlaps use
+    `physics2d` with typed arguments, layer filters and optional entity exclusion.
+  - **E13-5 collider offsets** (ADR 0125): the saved `Collider2d.offset` moves the
+    shape in local XY, including under rotated or scaled parents.
+  - **Remaining tile map tools and auto-tiling deferred** (the owner, 2026-12-11).
   - **E13-3c-1, painting tile maps** (#529): Image: New Tile Set…, a dropped `.tileset`
     makes a map, Tab paints (left), erases (right), Ctrl+click picks; a stroke one undo
     step; Tiles: Pick Brush….
@@ -939,9 +953,23 @@ Last updated: 2026-10-28.
   - **E13-1b-1, the editor's 2D view** (#509, ADR 0125's as-built): View: 2D (orthographic
     onto XY, the 3D camera kept), drags pan, the wheel zooms about the pointer by whole
     numbers of the art's pixels, Ctrl+0 is 100 %, F frames in XY.
+  - **S3, player input overrides** (ADR 0127) saves changes to `input.user`, loads them
+    at launch and Play, and gives Rust and Luau settings menus capture and reset.
+  - **S2, Project Settings Input page** (ADR 0127): contexts, actions and bindings, with
+    keyboard, mouse and XInput capture, undo and redo. Edits save to
+    `settings/input.settings` and take effect on the next Play.
+  - **S4, Project Settings Physics page** (ADR 0127) sets gravity, fixed ticks,
+    collision substeps and the matrix of named layers at launch and Play.
+  - **S5, Project Settings Navigation page** (ADR 0127) edits the agent used for
+    background baking. Saved scenes carry their own `<scene>.navmesh` to Play and
+    game builds. Luau scripts query the mesh with `nav.closest` and `nav.path`.
+  - **S6, Project Settings Lighting page** (ADR 0127) supplies optional sun, sky, fog,
+    camera exposure and GI volume defaults for New Scene. The settings become regular
+    entities saved in the scene.
   - **S1, the input map in `settings/input.settings`** (#530, ADR 0127 accepted: team
     decision 2026-11-01, all а): bindings as text in `engine_input`, `InputSettings`
     with its map, the player reading the file when the game set no map in code.
+    Luau completion suggests the file's action names in the editor and its generated types.
   - **E14's project settings: research and ADR 0127** (#508, accepted 2026-11-01):
     `docs/research/ux/project-settings.md` (Godot, Unity, Unreal); files per area in
     `settings/`, rebinding as player overrides, editor-baked `<scene>.navmesh` with a paths
@@ -1452,8 +1480,9 @@ Last updated: 2026-10-28.
     (the owner, 2026-10-30).
     **The order after E12 (team decision 2026-10-31, а; "no hurry"):** what a game needs to
     ship first: from E14 the one-button build, the input map and the navigation, physics and
-    lighting settings; then 5a, the layer for Claude Code; then E13's rest (the editor's 2D
-    view onwards) and E14's other parts. On the Pro plan from 2026-10-31: small features
+    lighting settings, then E13's rest (the editor's 2D view onwards) and E14's other
+    parts. The owner deferred external AI-agent integration (5a) on 2026-12-11.
+    On the Pro plan from 2026-10-31: small features
     batched, full gates for big changes only.
   - **Settled (2026-10-30, ADR 0125 accepted, team decisions 1а 2а 3а 4а 5в 6а 7а 8а 9а
     10а):** 2D entities in the one world (the XY plane); metres, 16 pixels a metre by
@@ -1879,8 +1908,8 @@ water and impostors stay in §6):
    - **E10:** materials; **E11:** sound; **E12:** animation; **E13:** 2D; **E14:** the rest
      the engine has (navigation, physics, lighting, video, localization, saves,
      networking, input, profiler, the one-button build).
-5a. **A layer for Claude Code** (the owner, 2026-10-16: "a convenient layer so that Claude
-    Code can be connected as simply as possible and make games by itself, without
+5a. **A layer for Claude Code (deferred 2026-12-11)** (the owner, 2026-10-16: "a convenient
+    layer so that Claude Code can be connected as simply as possible and make games by itself, without
     difficulties or crutches"). Design it with 9; the likely parts:
     - every step headless from the CLI, with machine-readable (JSON) output: cook, build,
       run offscreen, capture frames, compare golden images, read logs and the profiler's

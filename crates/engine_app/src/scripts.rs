@@ -630,6 +630,7 @@ pub struct Scripts {
     /// The physics world whose contacts were heard last (its address), and its step then:
     /// a step's contacts are heard once.
     heard: (usize, u64),
+    sensor_events_heard: Option<(engine_physics2d::ShapeId, u64)>,
     /// A step's contacts, copied out of the physics world before any is heard (scratch):
     /// no hook runs while the stage holds the physics world.
     contacts: Vec<Contact>,
@@ -715,6 +716,7 @@ impl Scripts {
         let modules = Rc::new(RefCell::new(script_require::Modules::default()));
         let vm = ScriptVm::new_with(settings, |lua| {
             install(lua)?;
+            crate::script_physics2d::install(lua)?;
             let require = script_require::require_function(lua, modules.clone())?;
             lua.globals().set("require", require)
         })?;
@@ -771,6 +773,7 @@ impl Scripts {
             modules,
             needs: BTreeMap::new(),
             heard: (0, 0),
+            sensor_events_heard: None,
             contacts: Vec::new(),
             events_heard: 0,
             events: Vec::new(),
@@ -1923,19 +1926,25 @@ impl Scripts {
     /// The last physics step's contacts heard by the instances of the entities in them
     /// (ADR 0114 E7-3), once each step: `on_touch(self, other, point, normal)` when a body
     /// began touching one of the entity's bodies or its trigger, `on_untouch(self, other)`
-    /// when it stopped; the normal points from the instance's entity toward the other.
+    /// when it stopped. A 3D contact's normal points toward the other entity. A 2D
+    /// sensor overlap supplies zero for both vectors.
     fn touches(&mut self) {
-        let physics = OPEN_PHYSICS.get();
-        if physics.is_null() {
+        // SAFETY: the stage's worlds, borrowed until their contacts are copied out.
+        let (physics, world) = unsafe { (OPEN_PHYSICS.get().as_ref(), OPEN_WORLD.get().as_ref()) };
+        let physics = physics.filter(|physics| {
+            let at = (core::ptr::from_ref(*physics) as usize, physics.steps());
+            core::mem::replace(&mut self.heard, at) != at
+        });
+        let sensors = world
+            .and_then(World::resource::<crate::SensorEvents2d>)
+            .filter(|events| {
+                events
+                    .stamp()
+                    .is_some_and(|at| self.sensor_events_heard.replace(at) != Some(at))
+            });
+        if physics.is_none() && sensors.is_none() {
             return;
         }
-        // SAFETY: the stage's physics world, borrowed until its contacts are copied out.
-        let physics = unsafe { &*physics };
-        let at = (core::ptr::from_ref(physics) as usize, physics.steps());
-        if at == self.heard {
-            return;
-        }
-        self.heard = at;
         let mut listened = core::mem::take(&mut self.listening);
         listened.clear();
         listened.extend((0..self.components.len()).filter(|&k| {
@@ -1948,17 +1957,28 @@ impl Scripts {
         }
         let mut contacts = core::mem::take(&mut self.contacts);
         contacts.clear();
-        contacts.extend(
-            engine_physics::PhysicsBackend::contact_events(physics.backend())
-                .iter()
-                .map(|event| Contact {
-                    a: physics.entity_of(event.a),
-                    b: physics.entity_of(event.b),
-                    begin: event.kind == engine_physics::ContactKind::Begin,
-                    point: event.point,
-                    normal: event.normal,
-                }),
-        );
+        if let Some(physics) = physics {
+            contacts.extend(
+                engine_physics::PhysicsBackend::contact_events(physics.backend())
+                    .iter()
+                    .map(|event| Contact {
+                        a: physics.entity_of(event.a),
+                        b: physics.entity_of(event.b),
+                        begin: event.kind == engine_physics::ContactKind::Begin,
+                        point: event.point,
+                        normal: event.normal,
+                    }),
+            );
+        }
+        if let (Some(world), Some(sensors)) = (world, sensors) {
+            contacts.extend(sensors.events().iter().map(|event| Contact {
+                a: world.contains(event.sensor).then_some(event.sensor),
+                b: world.contains(event.visitor).then_some(event.visitor),
+                begin: event.began,
+                point: Vec3::ZERO,
+                normal: Vec3::ZERO,
+            }));
+        }
         for c in &contacts {
             for (me, other, normal) in [(c.a, c.b, c.normal), (c.b, c.a, -c.normal)] {
                 let Some(me) = me else {
@@ -2936,6 +2956,17 @@ fn install(lua: &Lua) -> mlua::Result<()> {
         // SAFETY: C functions of the fast path's, which check their arguments.
         input.set(name, unsafe { lua.create_c_function(f)? })?;
     }
+    input.set("listen", lua.create_function(input_listen)?)?;
+    // SAFETY: the C function checks that a stage is open before reading its world.
+    input.set("take_binding", unsafe {
+        lua.create_c_function(script_views::input_take_binding)?
+    })?;
+    input.set("cancel_listen", lua.create_function(input_cancel_listen)?)?;
+    input.set("rebind", lua.create_function(input_rebind)?)?;
+    input.set(
+        "reset",
+        lua.create_function(|lua, ()| change_input(lua, crate::input_user::reset))?,
+    )?;
     globals.set("input", input)?;
     // The world's generator (ADR 0114 §4), C functions too.
     let random = lua.create_table()?;
@@ -2983,6 +3014,10 @@ fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     globals.set("physics", physics)?;
+    let nav = lua.create_table()?;
+    nav.set("closest", lua.create_function(nav_closest)?)?;
+    nav.set("path", lua.create_function(nav_path)?)?;
+    globals.set("nav", nav)?;
     let time = lua.create_table()?;
     time.set(
         "now",
@@ -3107,6 +3142,68 @@ fn declare_component(
     };
     loading.declared.push((name, table.clone(), list));
     Ok(table)
+}
+
+/// A menu changes local input settings once, even when the network replays a tick.
+fn change_input(
+    lua: &Lua,
+    change: impl FnOnce(&mut World) -> Result<(), String>,
+) -> mlua::Result<(bool, Option<String>)> {
+    // SAFETY: the host's world for this stage (`world_ptr`), used within this callback only.
+    let world = unsafe { &mut *world_ptr(lua)? };
+    if engine_net::Resimulating::now(world) {
+        return Ok((
+            false,
+            Some("Input settings are local to the current frame".into()),
+        ));
+    }
+    Ok(match change(world) {
+        Ok(()) => (true, None),
+        Err(error) => (false, Some(error)),
+    })
+}
+
+fn input_listen(lua: &Lua, action: mlua::LuaString) -> mlua::Result<(bool, Option<String>)> {
+    let action = action.to_str()?;
+    change_input(lua, |world| {
+        let input = world
+            .resource_mut::<engine_input::Input>()
+            .ok_or("The player has no input map")?;
+        let id = input
+            .map()
+            .action(&action)
+            .ok_or_else(|| format!("No input action {action:?}"))?;
+        let kind = input.map().action_kind(id);
+        input.start_binding_capture(kind);
+        Ok(())
+    })
+}
+
+fn input_cancel_listen(lua: &Lua, (): ()) -> mlua::Result<()> {
+    // SAFETY: the host's world for this stage (`world_ptr`), used within this callback only.
+    let world = unsafe { &mut *world_ptr(lua)? };
+    if !engine_net::Resimulating::now(world)
+        && let Some(input) = world.resource_mut::<engine_input::Input>()
+    {
+        input.cancel_binding_capture();
+    }
+    Ok(())
+}
+
+fn input_rebind(
+    lua: &Lua,
+    (action, text, index): (mlua::LuaString, mlua::LuaString, Option<usize>),
+) -> mlua::Result<(bool, Option<String>)> {
+    let action = action.to_str()?;
+    let text = text.to_str()?;
+    change_input(lua, |world| {
+        let index = index
+            .unwrap_or(1)
+            .checked_sub(1)
+            .ok_or("Binding indices start at 1")?;
+        let binding = engine_input::Binding::parse(&text)?;
+        crate::input_user::rebind(world, &action, index, binding)
+    })
 }
 
 /// `audio.play(sound, bus?)` (ADR 0114 §4): an entity playing `sound` once as it is (no
@@ -3572,6 +3669,52 @@ fn raycast(
         vector(hit.normal),
         Value::Number(f64::from(hit.fraction * max)),
     ))
+}
+
+const NAV_EXTENT: Vec3 = Vec3::new(1.0, 2.0, 1.0);
+
+fn nav_closest(lua: &Lua, point: Vector) -> mlua::Result<Option<Vector>> {
+    // SAFETY: the host's world for this stage, read only within this callback.
+    let world = unsafe { &*world_ptr(lua)? };
+    let point = Vec3::new(point.x(), point.y(), point.z());
+    if !point.is_finite() {
+        return Ok(None);
+    }
+    Ok(world
+        .resource::<engine_nav::NavMesh>()
+        .and_then(|mesh| mesh.nearest(point, NAV_EXTENT))
+        .map(|point| Vector::new(point.x, point.y, point.z)))
+}
+
+fn nav_path(
+    lua: &Lua,
+    (from, to): (Vector, Vector),
+) -> mlua::Result<(Option<Table>, &'static str)> {
+    use engine_nav::PathStatus;
+
+    let from = Vec3::new(from.x(), from.y(), from.z());
+    let to = Vec3::new(to.x(), to.y(), to.z());
+    if !from.is_finite() || !to.is_finite() {
+        return Ok((None, "none"));
+    }
+    let mut corners = Vec::new();
+    let status = {
+        // SAFETY: the host's world for this stage, with the borrow ending before any Lua
+        // values are made.
+        let world = unsafe { &mut *world_ptr(lua)? };
+        let Some(mesh) = world.resource_mut::<engine_nav::NavMesh>() else {
+            return Ok((None, "none"));
+        };
+        mesh.path(from, to, NAV_EXTENT, &mut corners)
+    };
+    let status = match status {
+        PathStatus::Complete => "complete",
+        PathStatus::Partial => "partial",
+        PathStatus::None => return Ok((None, "none")),
+    };
+    let corners =
+        lua.create_sequence_from(corners.into_iter().map(|p| Vector::new(p.x, p.y, p.z)))?;
+    Ok((Some(corners), status))
 }
 
 /// `physics.overlap_sphere(center, radius, filter?)`: the entities whose bodies overlap the
@@ -5690,6 +5833,85 @@ return Spawner
     }
 
     #[test]
+    fn a_script_menu_captures_saves_and_resets_a_binding() {
+        use engine_input::{Binding, EventKind, Input, InputEvent, InputMap, Key};
+
+        let dir = project(
+            "rebind-menu",
+            &[(
+                "rebind.luau",
+                r#"local Menu = component("RebindMenu", { phase = 0 })
+function Menu.on_frame(self)
+    if self.phase == 0 then
+        assert(input.listen("jump"))
+        local binding, pending = input.take_binding()
+        assert(binding == nil and pending)
+    elseif self.phase == 1 then
+        local binding, pending = input.take_binding()
+        assert(binding == "KeyF" and not pending)
+        assert(input.take_binding() == nil)
+        assert(input.rebind("jump", binding))
+        local ok, reason = input.rebind("jump", "KeyC", 1)
+        assert(not ok and reason:find("already drives"))
+    elseif self.phase == 2 then
+        assert(input.listen("jump"))
+        input.cancel_listen()
+        local binding, pending = input.take_binding()
+        assert(binding == nil and not pending)
+        assert(input.reset())
+    end
+    self.phase += 1
+end
+return Menu
+"#,
+            )],
+        );
+        let folder = dir.join("saves");
+        let mut world = World::new();
+        let mut scripts = load(&dir, &mut world);
+        let mut map = InputMap::new();
+        let jump = map.add_button("jump").unwrap();
+        let crouch = map.add_button("crouch").unwrap();
+        map.bind(jump, Binding::button(Key::Space)).unwrap();
+        map.bind(crouch, Binding::button(Key::KeyC)).unwrap();
+        crate::input_user::PlayerBindings::install(&mut world, &folder, map.clone());
+        let menu = world.spawn((Transform::IDENTITY,));
+        scripts.add(&mut world, menu, "RebindMenu");
+
+        scripts.frame(&mut world, 0.016, 0.5);
+        assert!(world.resource::<Input>().unwrap().capturing_binding());
+        world.resource_mut::<Input>().unwrap().handle(&InputEvent {
+            time: std::time::Instant::now(),
+            kind: EventKind::Key {
+                key: Key::KeyF,
+                pressed: true,
+            },
+        });
+        scripts.frame(&mut world, 0.016, 0.5);
+        let saved = std::fs::read_to_string(folder.join("input.user")).unwrap();
+        assert!(saved.contains("KeyF"), "{saved}");
+        let binding = |world: &World| {
+            *world
+                .resource::<Input>()
+                .unwrap()
+                .map()
+                .bindings(jump)
+                .next()
+                .unwrap()
+                .1
+        };
+        assert_eq!(binding(&world), Binding::button(Key::KeyF));
+
+        scripts.frame(&mut world, 0.016, 0.5);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        assert_eq!(read_f32(&world, &scripts, menu, "RebindMenu", "phase"), 3.0);
+        assert_eq!(binding(&world), Binding::button(Key::Space));
+        crate::input_user::PlayerBindings::install(&mut world, &folder, map);
+        assert_eq!(binding(&world), Binding::button(Key::Space));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn scripts_read_the_ticks_view_of_input_in_ticks_and_the_frames_in_frames() {
         use engine_input::{Binding, EventKind, Input, InputEvent, InputMap, Key};
         let dir = project(
@@ -6671,6 +6893,58 @@ return Pawn
         assert_eq!(read_f32(&world, &scripts, mine, "Pawn", "ticks"), 3.0);
         assert_eq!(read_f32(&world, &scripts, theirs, "Pawn", "ticks"), 1.0);
         assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripts_query_the_scenes_navigation_mesh() {
+        let dir = project(
+            "scene-navigation",
+            &[(
+                "path.luau",
+                r#"local Probe = component("NavigationProbe", { done = 0 })
+function Probe.on_tick(self)
+    if self.done == 0 then
+        assert(nav.closest(vector.create(0, 0.5, 0)) == nil)
+        local empty, missing = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
+        assert(empty == nil and missing == "none")
+    else
+        local floor = nav.closest(vector.create(0, 0.5, 0))
+        assert(floor and math.abs(floor.y) < 0.3)
+        local points, status = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
+        assert(points and status == "complete" and #points >= 2)
+    end
+    self.done += 1
+end
+return Probe
+"#,
+            )],
+        );
+        let mut world = World::new();
+        let mut scripts = load(&dir, &mut world);
+        let probe = world.spawn((Transform::IDENTITY,));
+        scripts.add(&mut world, probe, "NavigationProbe");
+        scripts.tick(&mut world, 0.1);
+        let points = [
+            Vec3::new(-10.0, 0.0, -10.0),
+            Vec3::new(-10.0, 0.0, 10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(10.0, 0.0, -10.0),
+        ];
+        let data = engine_nav::bake(
+            &points,
+            &[[0, 1, 2], [0, 2, 3]],
+            &engine_nav::BakeSettings::default(),
+            None,
+        )
+        .unwrap();
+        world.insert_resource(engine_nav::NavMesh::new(&data).unwrap());
+        scripts.tick(&mut world, 0.1);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        assert_eq!(
+            read_f32(&world, &scripts, probe, "NavigationProbe", "done"),
+            2.0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

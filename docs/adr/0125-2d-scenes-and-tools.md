@@ -1229,3 +1229,94 @@ the 2D gizmo, images dropped as sprites) is E13-1b.
   - random and scatter;
   - the hovered cell drawn in the view;
   - PageUp and PageDown between layers with the others dimmed.
+
+## As built (E13-5a, 2026-12-11)
+
+`engine_physics2d` vendors Box2D 3.2.0 and keeps one worker per world. The C shim
+passes explicit origins to shape queries and the character mover. It converts the
+mover's contact point from body space before sampling the platform's velocity. The
+MSVC build compiles the AVX2 solver separately and uses upstream runtime dispatch.
+
+Release tests covered rigid bodies, determinism, casts, overlap, slope limits, snapping
+and moving platforms. The allocation test measured zero Rust allocations for repeated
+queries and mover steps.
+
+One run of `cargo bench -p engine_physics2d --bench queries2d` on ref-1 used 1,000
+bodies with the same initial placement. Box2D settles that pile separately in each
+version. Times are in microseconds.
+
+| Operation | 3.1.1 | 3.2.0 |
+|---|---:|---:|
+| Nearest ray hit | 0.328 | 0.297 |
+| All ray hits | 1.106 | 0.978 |
+| Nearest circle cast | 0.770 | 0.799 |
+| Nearest capsule cast | 0.880 | 0.908 |
+| Nearest box cast | 0.879 | 0.931 |
+| Circle overlap | 0.933 | 0.962 |
+| Mover median | 1.80 | 0.20 |
+| Mover p99 | 7.80 | 1.80 |
+
+## Convex colliders in E13-5
+
+`World2d::add_polygon` and `add_polygon_on_layer` attach a convex hull from three
+to eight finite body-space points. Box2D computes the hull and rejects degenerate
+point sets before adding a shape. The same ray and overlap queries see these colliders
+on their assigned layers.
+
+## Scene bodies in E13-5
+
+A `Collider2d` holds a box, circle, capsule or polygon, its material and its query
+layer. A collider alone is static. Add `Body2d` to choose dynamic or kinematic
+motion. Both components use the scene grammar.
+
+```text
+Body2d.motion = Dynamic
+Collider2d.shape = Box
+Collider2d.half_extents = (0.5, 0.5)
+Collider2d.offset = (0.0, -0.25)
+```
+
+The offset translates just the collider in the entity's local XY plane.
+It follows the entity's rotation and scale, including its parents' transforms.
+The default is zero for older scenes. A change to the offset updates the Box2D
+shape at the next fixed step.
+
+The player creates a `ScenePhysics2d` when a collider first reaches the fixed tick.
+It steps the Box2D world after the game hook. Dynamic motion updates XY and the
+rotation about Z. The entity's Z still controls its position out of the plane.
+Disabled or removed colliders leave the world, and stopping Play drops that world's
+body handles. Rust games can query the world through `Player::physics2d`.
+
+The scene round-trip test covers a polygon floor, a dynamic body under a parent and
+disabling the floor. The offscreen test exercises the player's tick and restart.
+
+## Box2D sensor events in E13-5
+
+`World2d::add_sensor` and `add_polygon_sensor` attach massless overlap shapes.
+`sensor_events` gives the last step's entries followed by its exits, in each native
+array's order. An exit keeps both shape IDs so callers can match the earlier entry
+after a body is removed. Body IDs are optional because a shape can be gone by the
+time the exit arrives. The capsule mover ignores sensor shapes when it casts for
+obstacles.
+
+Set `Collider2d.sensor` to `true` for a scene sensor. Older colliders default to
+solid. `ScenePhysics2d` publishes entity pairs in the `SensorEvents2d` world resource
+after the fixed step. Shape replacement can end one overlap and start another on
+the same tick, so scene events publish the exits first. The resource is cleared
+when Play stops.
+
+Luau scripts on either entity receive `on_touch(self, other, point, normal)` and
+`on_untouch(self, other)` at the start of the next tick. Both vectors are zero for
+a sensor overlap. If the other entity despawned, the surviving script receives
+`nil` for `other`.
+
+## Luau 2D queries in E13-5
+
+`physics2d.raycast`, `cast` and `overlap` query the scene's solid Box2D shapes. Casts return
+the scene entity, XY point and normal, and distance. Overlap yields each scene
+entity once. `physics2d.filter` takes layer indices and an optional entity to
+skip. Shape queries take a box, circle or capsule and a rotation in radians.
+
+The player prepares the authored colliders before the first script tick. Later
+queries see the last completed fixed step. The Box2D borrow is scoped to the
+Luau stage or debugger evaluation, and reopened each time a stage resumes.

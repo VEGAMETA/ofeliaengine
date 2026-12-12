@@ -10,6 +10,25 @@ use engine_physics2d::{
 
 const DT: f32 = 1.0 / 60.0;
 
+#[test]
+fn body_handles_are_scoped_to_the_world_that_made_them() {
+    let mut first = World2d::new(Vec2::ZERO);
+    let body = first.create_body(BodyKind::Static, Vec2::X, 0.0);
+    let mut other = World2d::new(Vec2::ZERO);
+    assert_eq!(other.transform(body), Err(Physics2dError::InvalidBody));
+    assert_eq!(other.destroy_body(body), Err(Physics2dError::InvalidBody));
+    assert_eq!(first.transform(body).unwrap().position, Vec2::X);
+    drop(first);
+    let mut replacement = World2d::new(Vec2::ZERO);
+    let current = replacement.create_body(BodyKind::Static, Vec2::Y, 0.0);
+    assert_ne!(body, current);
+    assert_eq!(
+        replacement.transform(body),
+        Err(Physics2dError::InvalidBody)
+    );
+    assert_eq!(replacement.transform(current).unwrap().position, Vec2::Y);
+}
+
 fn ground(w: &mut World2d) -> BodyId {
     let g = w.create_body(BodyKind::Static, Vec2::new(0.0, -1.0), 0.0);
     w.add_shape(

@@ -1,12 +1,12 @@
 //! 2D physics on Box2D v3 (ADR 0028).
 //!
-//! A deliberately small layer: rigid bodies (static, kinematic, dynamic) with box, circle
-//! and capsule shapes on up to 64 query layers, stepping, transforms, velocities,
+//! A deliberately small layer: rigid bodies (static, kinematic, dynamic) with box, circle,
+//! capsule and convex polygon colliders on up to 64 query layers, stepping, transforms, velocities,
 //! kinematic targets, begin-contact events, ray and shape casts, overlaps and a capsule
-//! character mover ([`Mover2d`], ADR 0066). Joints, polygons, chains, sensors,
+//! character mover ([`Mover2d`], ADR 0066), plus sensor overlap events. Joints, chains,
 //! save/restore and multithreading come when a game needs them.
 //!
-//! Box2D is vendored as C source (`third_party/box2d`, v3.1.1, MIT) and reached through
+//! Box2D is vendored as C source (`third_party/box2d`, v3.2.0, MIT) and reached through
 //! `csrc/shim.c`, a flat C API with integer ids and plain arguments, so the Rust side does
 //! not mirror Box2D's structs.
 //!
@@ -37,35 +37,55 @@ mod ffi {
         pub(crate) fn e2d_world_step(world: u32, dt: f32, substeps: i32);
         pub(crate) fn e2d_world_awake_bodies(world: u32) -> i32;
         pub(crate) fn e2d_world_begin_contacts(world: u32, out: *mut u64, capacity: i32) -> i32;
+        pub(crate) fn e2d_world_sensor_events(world: u32, out: *mut u64, capacity: i32) -> i32;
         pub(crate) fn e2d_body_create(world: u32, kind: i32, x: f32, y: f32, angle: f32) -> u64;
         pub(crate) fn e2d_body_destroy(body: u64);
         pub(crate) fn e2d_body_valid(body: u64) -> i32;
         pub(crate) fn e2d_body_add_box(
             body: u64,
+            x: f32,
+            y: f32,
             hx: f32,
             hy: f32,
             density: f32,
             friction: f32,
             restitution: f32,
             layer: i32,
-        );
+            sensor: i32,
+        ) -> u64;
         pub(crate) fn e2d_body_add_circle(
             body: u64,
+            x: f32,
+            y: f32,
             radius: f32,
             density: f32,
             friction: f32,
             restitution: f32,
             layer: i32,
-        );
+            sensor: i32,
+        ) -> u64;
         pub(crate) fn e2d_body_add_capsule(
             body: u64,
+            x: f32,
+            y: f32,
             half_length: f32,
             radius: f32,
             density: f32,
             friction: f32,
             restitution: f32,
             layer: i32,
-        );
+            sensor: i32,
+        ) -> u64;
+        pub(crate) fn e2d_body_add_polygon(
+            body: u64,
+            xy: *const f32,
+            count: i32,
+            density: f32,
+            friction: f32,
+            restitution: f32,
+            layer: i32,
+            sensor: i32,
+        ) -> u64;
         pub(crate) fn e2d_body_set_target(body: u64, x: f32, y: f32, angle: f32, dt: f32);
         pub(crate) fn e2d_cast_ray(
             world: u32,
@@ -132,7 +152,8 @@ use std::sync::Mutex;
 /// `b2DestroyWorld` change without locking; creating or destroying worlds on several
 /// threads at once (parallel tests, editor previews) takes turns here. Stepping
 /// different worlds concurrently is safe: each step touches only its own world.
-static WORLDS: Mutex<()> = Mutex::new(());
+/// The counter gives each Rust world a new identity even when Box2D reuses a slot.
+static WORLDS: Mutex<u64> = Mutex::new(0);
 
 /// How a body moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +168,20 @@ pub enum BodyKind {
 
 /// A body handle. Stale handles (destroyed bodies) are detected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BodyId(u64);
+pub struct BodyId {
+    raw: u64,
+    world: u64,
+}
+
+/// Identity of a shape in one world, retained in a sensor event after removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShapeId {
+    raw: u64,
+    world: u64,
+}
+
+/// The maximum number of points in a convex polygon collider.
+pub const MAX_POLYGON_POINTS: usize = 8;
 
 /// A collision shape, centred on the body's origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -324,12 +358,29 @@ pub struct ContactBegin {
     pub b: BodyId,
 }
 
+/// A visitor started or stopped overlapping a sensor during the last step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SensorEvent {
+    /// The sensor's shape.
+    pub sensor: ShapeId,
+    /// The visitor's shape.
+    pub visitor: ShapeId,
+    /// The sensor's body, when its shape still exists.
+    pub sensor_body: Option<BodyId>,
+    /// The visitor's body, when its shape still exists.
+    pub visitor_body: Option<BodyId>,
+    /// True for entry and false for exit.
+    pub began: bool,
+}
+
+const SENSOR_WORDS: usize = 5;
+
 /// Errors from the 2D world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Physics2dError {
     /// The body was destroyed (or never existed in this world).
     InvalidBody,
-    /// Shape dimensions must be positive and finite.
+    /// The primitive dimensions or polygon geometry are invalid.
     InvalidShape,
     /// Layers are `0..64`.
     InvalidLayer,
@@ -339,7 +390,7 @@ impl core::fmt::Display for Physics2dError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidBody => write!(f, "the body does not exist"),
-            Self::InvalidShape => write!(f, "shape dimensions must be positive and finite"),
+            Self::InvalidShape => write!(f, "invalid shape geometry"),
             Self::InvalidLayer => write!(f, "layers are 0..64"),
         }
     }
@@ -350,10 +401,14 @@ impl std::error::Error for Physics2dError {}
 /// A Box2D world.
 pub struct World2d {
     id: u32,
+    owner: u64,
     /// Begin-contact pairs of the last step.
     contacts: Vec<ContactBegin>,
     /// Raw pairs from the shim (reused).
     raw: Vec<u64>,
+    /// Sensor events for the last step and the shim's reusable buffer.
+    sensors: Vec<SensorEvent>,
+    sensor_raw: Vec<u64>,
     /// Reused query buffers: 5 floats and a body per hit.
     query_hits: RefCell<(Vec<f32>, Vec<u64>)>,
     /// Reused result of closest-hit queries.
@@ -369,15 +424,19 @@ impl World2d {
     /// An empty world with the given gravity (metres per second squared; Box2D's
     /// default is (0, -10)).
     pub fn new(gravity: Vec2) -> Self {
-        let _guard = WORLDS
+        let mut worlds = WORLDS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *worlds = worlds.wrapping_add(1);
         // SAFETY: plain creation; destroyed in `drop`.
         let id = unsafe { ffi::e2d_world_create(gravity.x, gravity.y) };
         Self {
             id,
+            owner: *worlds,
             contacts: Vec::new(),
             raw: Vec::new(),
+            sensors: Vec::new(),
+            sensor_raw: Vec::new(),
             query_hits: RefCell::new((Vec::new(), Vec::new())),
             closest: RefCell::new(Vec::with_capacity(1)),
         }
@@ -392,13 +451,31 @@ impl World2d {
             BodyKind::Dynamic => 2,
         };
         // SAFETY: the world is alive.
-        BodyId(unsafe { ffi::e2d_body_create(self.id, kind, position.x, position.y, angle) })
+        let raw = unsafe { ffi::e2d_body_create(self.id, kind, position.x, position.y, angle) };
+        self.body_id(raw)
+    }
+
+    fn body_id(&self, raw: u64) -> BodyId {
+        BodyId {
+            raw,
+            world: self.owner,
+        }
+    }
+
+    fn ignored_body(&self, filter: QueryFilter2d) -> u64 {
+        filter
+            .ignore
+            .filter(|body| body.world == self.owner)
+            .map_or(0, |body| body.raw)
     }
 
     fn check(&self, body: BodyId) -> Result<u64, Physics2dError> {
-        // SAFETY: validity check on any id value (Box2D checks the world and generation).
-        if unsafe { ffi::e2d_body_valid(body.0) } != 0 {
-            Ok(body.0)
+        if body.world != self.owner {
+            return Err(Physics2dError::InvalidBody);
+        }
+        // SAFETY: the handle belongs to this world. Box2D checks the body generation.
+        if unsafe { ffi::e2d_body_valid(body.raw) } != 0 {
+            Ok(body.raw)
         } else {
             Err(Physics2dError::InvalidBody)
         }
@@ -431,6 +508,68 @@ impl World2d {
         material: Material,
         layer: u8,
     ) -> Result<(), Physics2dError> {
+        self.add_shape_at(body, shape, Vec2::ZERO, material, layer)
+    }
+
+    /// Attaches a shape centred at `center` in body space on the query layer.
+    ///
+    /// # Errors
+    ///
+    /// The body, layer, shape or centre is invalid.
+    pub fn add_shape_at(
+        &mut self,
+        body: BodyId,
+        shape: Shape,
+        center: Vec2,
+        material: Material,
+        layer: u8,
+    ) -> Result<(), Physics2dError> {
+        self.add_primitive(body, shape, center, material, layer, false)
+            .map(|_| ())
+    }
+
+    /// Adds a massless sensor on the layer. The sensor reports overlaps.
+    ///
+    /// # Errors
+    ///
+    /// The body, layer or shape is invalid.
+    pub fn add_sensor(
+        &mut self,
+        body: BodyId,
+        shape: Shape,
+        layer: u8,
+    ) -> Result<ShapeId, Physics2dError> {
+        self.add_sensor_at(body, shape, Vec2::ZERO, layer)
+    }
+
+    /// Adds a massless sensor centred at `center` in body space on the query layer.
+    ///
+    /// # Errors
+    ///
+    /// The body, layer, shape or centre is invalid.
+    pub fn add_sensor_at(
+        &mut self,
+        body: BodyId,
+        shape: Shape,
+        center: Vec2,
+        layer: u8,
+    ) -> Result<ShapeId, Physics2dError> {
+        let material = Material {
+            density: 0.0,
+            ..Material::default()
+        };
+        self.add_primitive(body, shape, center, material, layer, true)
+    }
+
+    fn add_primitive(
+        &mut self,
+        body: BodyId,
+        shape: Shape,
+        center: Vec2,
+        material: Material,
+        layer: u8,
+        sensor: bool,
+    ) -> Result<ShapeId, Physics2dError> {
         let raw = self.check(body)?;
         if layer >= 64 {
             return Err(Physics2dError::InvalidLayer);
@@ -441,16 +580,150 @@ impl World2d {
             restitution,
         } = material;
         let (kind, a, b) = shape.raw().ok_or(Physics2dError::InvalidShape)?;
-        let layer = i32::from(layer);
-        // SAFETY: the body is valid; the dimensions are positive (checked by `raw`).
-        unsafe {
-            match kind {
-                0 => ffi::e2d_body_add_circle(raw, a, density, friction, restitution, layer),
-                1 => ffi::e2d_body_add_box(raw, a, b, density, friction, restitution, layer),
-                _ => ffi::e2d_body_add_capsule(raw, a, b, density, friction, restitution, layer),
-            }
+        if !center.is_finite() {
+            return Err(Physics2dError::InvalidShape);
         }
-        Ok(())
+        let [x, y] = center.to_array();
+        let layer = i32::from(layer);
+        let sensor = i32::from(sensor);
+        // SAFETY: the body, local centre and dimensions were checked above.
+        let shape = unsafe {
+            match kind {
+                0 => ffi::e2d_body_add_circle(
+                    raw,
+                    x,
+                    y,
+                    a,
+                    density,
+                    friction,
+                    restitution,
+                    layer,
+                    sensor,
+                ),
+                1 => ffi::e2d_body_add_box(
+                    raw,
+                    x,
+                    y,
+                    a,
+                    b,
+                    density,
+                    friction,
+                    restitution,
+                    layer,
+                    sensor,
+                ),
+                _ => ffi::e2d_body_add_capsule(
+                    raw,
+                    x,
+                    y,
+                    a,
+                    b,
+                    density,
+                    friction,
+                    restitution,
+                    layer,
+                    sensor,
+                ),
+            }
+        };
+        self.created_shape(shape)
+    }
+
+    /// Attaches a convex polygon in body space on query layer zero.
+    ///
+    /// # Errors
+    ///
+    /// The body is invalid, or the points do not form a polygon. See
+    /// [`Self::add_polygon_on_layer`].
+    pub fn add_polygon(
+        &mut self,
+        body: BodyId,
+        points: &[Vec2],
+        material: Material,
+    ) -> Result<(), Physics2dError> {
+        self.add_polygon_on_layer(body, points, material, 0)
+    }
+
+    /// Attaches the convex hull of three to [`MAX_POLYGON_POINTS`] body-space points.
+    /// The points can be unordered. The polygon uses the given query layer.
+    ///
+    /// # Errors
+    ///
+    /// The body or layer is invalid, or the points are nonfinite or fail to form a hull.
+    pub fn add_polygon_on_layer(
+        &mut self,
+        body: BodyId,
+        points: &[Vec2],
+        material: Material,
+        layer: u8,
+    ) -> Result<(), Physics2dError> {
+        self.add_polygon_shape(body, points, material, layer, false)
+            .map(|_| ())
+    }
+
+    /// Adds a massless polygon sensor using a convex hull of the local points.
+    ///
+    /// # Errors
+    ///
+    /// The body or layer is invalid, or the points fail to form a hull.
+    pub fn add_polygon_sensor(
+        &mut self,
+        body: BodyId,
+        points: &[Vec2],
+        layer: u8,
+    ) -> Result<ShapeId, Physics2dError> {
+        let material = Material {
+            density: 0.0,
+            ..Material::default()
+        };
+        self.add_polygon_shape(body, points, material, layer, true)
+    }
+
+    fn add_polygon_shape(
+        &mut self,
+        body: BodyId,
+        points: &[Vec2],
+        material: Material,
+        layer: u8,
+        sensor: bool,
+    ) -> Result<ShapeId, Physics2dError> {
+        let raw = self.check(body)?;
+        if layer >= 64 {
+            return Err(Physics2dError::InvalidLayer);
+        }
+        if !(3..=MAX_POLYGON_POINTS).contains(&points.len())
+            || points.iter().any(|point| !point.is_finite())
+        {
+            return Err(Physics2dError::InvalidShape);
+        }
+        let mut xy = [0.0; 2 * MAX_POLYGON_POINTS];
+        for (pair, point) in xy.chunks_exact_mut(2).zip(points) {
+            pair.copy_from_slice(&point.to_array());
+        }
+        // SAFETY: the body belongs to this world and the array has two floats per point.
+        let made = unsafe {
+            ffi::e2d_body_add_polygon(
+                raw,
+                xy.as_ptr(),
+                points.len() as i32,
+                material.density,
+                material.friction,
+                material.restitution,
+                i32::from(layer),
+                i32::from(sensor),
+            )
+        };
+        self.created_shape(made)
+    }
+
+    fn created_shape(&self, raw: u64) -> Result<ShapeId, Physics2dError> {
+        if raw == 0 {
+            return Err(Physics2dError::InvalidShape);
+        }
+        Ok(ShapeId {
+            raw,
+            world: self.owner,
+        })
     }
 
     /// Moves a kinematic body so it reaches `target` at the end of the next step of `dt`
@@ -500,7 +773,7 @@ impl World2d {
                 out.extend((0..count).map(|i| {
                     let h = &hits[i * 5..i * 5 + 5];
                     Hit2d {
-                        body: BodyId(bodies[i]),
+                        body: self.body_id(bodies[i]),
                         fraction: h[0],
                         point: Vec2::new(h[1], h[2]),
                         normal: Vec2::new(h[3], h[4]),
@@ -519,8 +792,8 @@ impl World2d {
         let tail = &mut hits[start..];
         tail.sort_unstable_by(|a, b| {
             a.body
-                .0
-                .cmp(&b.body.0)
+                .raw
+                .cmp(&b.body.raw)
                 .then(a.fraction.total_cmp(&b.fraction))
         });
         let mut end = start;
@@ -534,7 +807,7 @@ impl World2d {
         hits[start..].sort_unstable_by(|a, b| {
             a.fraction
                 .total_cmp(&b.fraction)
-                .then(a.body.0.cmp(&b.body.0))
+                .then(a.body.raw.cmp(&b.body.raw))
         });
     }
 
@@ -568,7 +841,7 @@ impl World2d {
         closest: bool,
         out: &mut Vec<Hit2d>,
     ) {
-        let ignore = filter.ignore.map_or(0, |b| b.0);
+        let ignore = self.ignored_body(filter);
         self.cast(closest, out, |hits, bodies, capacity, closest| {
             // SAFETY: the world is alive; the buffers hold `capacity` hits.
             unsafe {
@@ -635,7 +908,7 @@ impl World2d {
         let Some((kind, a, b)) = shape.raw() else {
             return;
         };
-        let ignore = filter.ignore.map_or(0, |b| b.0);
+        let ignore = self.ignored_body(filter);
         self.cast(closest, out, |hits, bodies, capacity, closest| {
             // SAFETY: the world is alive; the buffers hold `capacity` hits.
             unsafe {
@@ -673,7 +946,7 @@ impl World2d {
         let Some((kind, a, b)) = shape.raw() else {
             return;
         };
-        let ignore = filter.ignore.map_or(0, |b| b.0);
+        let ignore = self.ignored_body(filter);
         let start = out.len();
         let mut buffers = self.query_hits.borrow_mut();
         let bodies = &mut buffers.1;
@@ -697,12 +970,12 @@ impl World2d {
             }
             .max(0) as usize;
             if count <= capacity {
-                out.extend(bodies[..count].iter().map(|&b| BodyId(b)));
+                out.extend(bodies[..count].iter().map(|&body| self.body_id(body)));
                 break;
             }
             bodies.resize(count.next_power_of_two().max(16), 0);
         }
-        out[start..].sort_unstable_by_key(|b| b.0);
+        out[start..].sort_unstable_by_key(|body| body.raw);
         let mut end = start;
         for i in start..out.len() {
             if end == start || out[end - 1] != out[i] {
@@ -747,7 +1020,7 @@ impl World2d {
         mover.position = Vec2::new(out[0], out[1]);
         mover.velocity = Vec2::new(out[2], out[3]);
         mover.ground = (out[10] != 0.0).then(|| Ground2d {
-            body: BodyId(ground_body),
+            body: self.body_id(ground_body),
             normal: Vec2::new(out[4], out[5]),
             point: Vec2::new(out[6], out[7]),
             velocity: Vec2::new(out[8], out[9]),
@@ -771,13 +1044,57 @@ impl World2d {
                 self.contacts.clear();
                 self.contacts
                     .extend(self.raw[..count * 2].chunks_exact(2).map(|p| ContactBegin {
-                        a: BodyId(p[0]),
-                        b: BodyId(p[1]),
+                        a: BodyId {
+                            raw: p[0],
+                            world: self.owner,
+                        },
+                        b: BodyId {
+                            raw: p[1],
+                            world: self.owner,
+                        },
                     }));
                 break;
             }
             self.raw.resize(count.next_power_of_two() * 2, 0);
         }
+        self.collect_sensors();
+    }
+
+    fn collect_sensors(&mut self) {
+        self.sensors.clear();
+        loop {
+            let capacity = self.sensor_raw.len() / SENSOR_WORDS;
+            // SAFETY: the world is alive and the buffer has SENSOR_WORDS u64s for each
+            // of the capacity events.
+            let count = unsafe {
+                ffi::e2d_world_sensor_events(self.id, self.sensor_raw.as_mut_ptr(), capacity as i32)
+            } as usize;
+            if count > capacity {
+                self.sensor_raw
+                    .resize(count.next_power_of_two() * SENSOR_WORDS, 0);
+                continue;
+            }
+            let owner = self.owner;
+            let shape = |raw| ShapeId { raw, world: owner };
+            let body = |raw| (raw != 0).then_some(BodyId { raw, world: owner });
+            self.sensors.extend(
+                self.sensor_raw[..count * SENSOR_WORDS]
+                    .chunks_exact(SENSOR_WORDS)
+                    .map(|event| SensorEvent {
+                        sensor: shape(event[0]),
+                        visitor: shape(event[1]),
+                        sensor_body: body(event[2]),
+                        visitor_body: body(event[3]),
+                        began: event[4] != 0,
+                    }),
+            );
+            return;
+        }
+    }
+
+    /// Sensor entries and exits from the last step. Exits can refer to removed shapes.
+    pub fn sensor_events(&self) -> &[SensorEvent] {
+        &self.sensors
     }
 
     /// Bodies that started touching during the last step, in Box2D's order (which is

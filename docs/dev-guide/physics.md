@@ -4,6 +4,22 @@ The engine simulates rigid bodies through one interface, `engine_physics::Physic
 Today the backend is Jolt Physics; the engine's own solver will plug into the same
 interface. Your game code does not change when the backend does.
 
+## Project physics
+
+Open **Project: Settings…** and choose **Physics**. Set gravity, ticks per second
+and collision substeps per tick. Select a collision layer to edit its row of the
+matrix under **Collides with**. Each pair applies in both directions.
+
+The editor saves accepted edits in `settings/physics.settings`. Undo and redo
+also save their result. **Reload** reads changes made outside the editor.
+The player reads the file at launch and at the start of Play for a project scene.
+`PlayerSettings::physics` supplies the world's settings from Rust, and a
+non-default `PlayerSettings::tick_hz` takes precedence over the file's rate.
+
+The first two layers are the defaults for unnamed static and moving bodies.
+Bodies, colliders and filters that specify a layer use its name. Update those
+references when you rename or remove that layer.
+
 ## 1. A world
 
 ```rust
@@ -556,7 +572,13 @@ kept as you left it; when its mesh changes, the editor tells you.
 
 ## 12. 2D physics
 
-2D games use `engine_physics2d`, a small layer over Box2D v3:
+In a scene, add `Collider2d` for a box, circle, capsule or convex polygon in XY.
+Use `Body2d` to give it dynamic or kinematic motion. `Collider2d.offset` moves the
+shape relative to the entity's pivot and follows the entity's rotation and scale.
+It works for sensors too. Luau scripts can read or change the offset and query the
+world through `physics2d`. See [Scripting](scripting.md#the-libraries).
+
+Rust games can use `engine_physics2d`, a small layer over Box2D v3.
 
 ```rust
 use engine_core::math::Vec2;
