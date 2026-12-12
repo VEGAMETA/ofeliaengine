@@ -15,6 +15,8 @@ pub(crate) const ROWS: usize = 10;
 pub(crate) struct Completing {
     /// Where the word being completed starts.
     pub(crate) start: Pos,
+    /// The delimiter when completing a quoted Luau string.
+    quote: Option<char>,
     /// What the analysis offered (nothing until it answered), and which of it matches
     /// what is typed, best first.
     pub(crate) items: Vec<Completion>,
@@ -42,9 +44,10 @@ pub(crate) enum ListKey {
 
 impl Completing {
     /// A list for the word starting at `start` (the analysis's answer is matched to it).
-    pub(crate) fn new(start: Pos) -> Self {
+    pub(crate) fn new(start: Pos, quote: Option<char>) -> Self {
         Self {
             start,
+            quote,
             items: Vec::new(),
             shown: Vec::new(),
             selected: 0,
@@ -137,24 +140,48 @@ impl Completing {
         self.shown.get(self.selected).map(|&i| &self.items[i])
     }
 
+    /// What is typed up to the caret, while it is still in the word or string.
+    pub(crate) fn typed<'a>(&self, doc: &'a Document) -> Option<&'a str> {
+        let head = doc.primary().head;
+        if head.line != self.start.line || head.col < self.start.col {
+            return None;
+        }
+        let line = doc.line(head.line);
+        let typed = &line[self.start.col..head.col];
+        let same = if let Some(quote) = self.quote {
+            quoted_at(line, head.col).is_some_and(|s| s.start == self.start.col && s.quote == quote)
+        } else {
+            typed.chars().all(|c| c.is_alphanumeric() || c == '_')
+        };
+        same.then_some(typed)
+    }
+
     /// Writes the picked completion in place of what is typed of the word (up to the
     /// caret), with its parentheses when it is a function and none follow: one undo step.
     pub(crate) fn accept(&self, doc: &mut Document) -> bool {
         let Some(c) = self.picked() else {
             return false;
         };
-        let head = doc.primary().head;
-        if head.line != self.start.line || head.col < self.start.col {
+        if self.typed(doc).is_none() {
             return false;
         }
-        let rest = &doc.line(head.line)[head.col..];
+        let head = doc.primary().head;
+        let line = doc.line(head.line);
+        let rest = &line[head.col..];
+        let end = if self.quote.is_some() && c.kind == CompletionKind::String {
+            quoted_at(line, head.col)
+                .and_then(|s| s.end)
+                .unwrap_or(head.col)
+        } else {
+            head.col
+        };
         let parens = c.call && !rest.trim_start().starts_with('(');
         let text = if parens {
             format!("{}()", c.label)
         } else {
             c.label.clone()
         };
-        doc.select(self.start, head, false);
+        doc.select(self.start, Pos::new(head.line, end), false);
         doc.insert(&text);
         // Between the parentheses when it takes arguments.
         if parens && !c.no_arguments {
@@ -177,16 +204,22 @@ pub(crate) fn word_start(doc: &Document, at: Pos) -> Pos {
     Pos::new(at.line, col)
 }
 
-/// The quote that closes the Luau string the caret at byte `col` of `line` is in, when the
-/// line leaves that string open (as it is while typed: the editor closes no quotes). The
-/// completion's question closes it at the caret, so Luau answers as inside a string (its
-/// string choices: an animator's parameters, ADR 0124's E12-5c), not as at an expression
-/// (every global). None outside a string, in a closed one, and after what this does not
-/// read: a comment, a long string, an interpolated string.
-pub(crate) fn open_quote(line: &str, col: usize) -> Option<char> {
+/// The byte offsets of a short Luau string's content, excluding its quotes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Quoted {
+    pub(crate) start: usize,
+    pub(crate) quote: char,
+    pub(crate) end: Option<usize>,
+    /// The caret immediately follows an unpaired backslash.
+    pub(crate) escaped: bool,
+}
+
+/// Finds the quoted string around the caret and its content's byte range.
+/// A comment or a long or interpolated string can contain text that looks like a quote.
+pub(crate) fn quoted_at(line: &str, col: usize) -> Option<Quoted> {
     let bytes = line.as_bytes();
     let col = col.min(bytes.len());
-    let mut open: Option<u8> = None;
+    let mut open: Option<(u8, usize)> = None;
     let mut i = 0;
     // Up to the caret: the string it is in, if any.
     while i < col {
@@ -194,10 +227,10 @@ pub(crate) fn open_quote(line: &str, col: usize) -> Option<char> {
         match open {
             // The escaped byte is skipped.
             Some(_) if b == b'\\' => i += 1,
-            Some(q) if b == q => open = None,
+            Some((q, _)) if b == q => open = None,
             Some(_) => {}
             None => match b {
-                b'"' | b'\'' => open = Some(b),
+                b'"' | b'\'' => open = Some((b, i + 1)),
                 b'-' if bytes.get(i + 1) == Some(&b'-') => return None,
                 b'`' => return None,
                 b'[' if matches!(bytes.get(i + 1), Some(b'[' | b'=')) => return None,
@@ -206,18 +239,26 @@ pub(crate) fn open_quote(line: &str, col: usize) -> Option<char> {
         }
         i += 1;
     }
-    let quote = open?;
-    // After it: open unless it closes there.
+    let (quote, start) = open?;
+    let mut end = None;
     let mut j = i;
     while j < bytes.len() {
         match bytes[j] {
             b'\\' => j += 1,
-            b if b == quote => return None,
+            b if b == quote => {
+                end = Some(j);
+                break;
+            }
             _ => {}
         }
         j += 1;
     }
-    Some(char::from(quote))
+    Some(Quoted {
+        start,
+        quote: char::from(quote),
+        end,
+        escaped: i > col,
+    })
 }
 
 /// A completion's icon, VS Code's codicon for its kind.
@@ -257,7 +298,7 @@ mod tests {
         doc.place(Pos::new(0, 17), false, false);
         let start = word_start(&doc, doc.primary().head);
         assert_eq!(start, Pos::new(0, 15));
-        let mut list = Completing::new(start);
+        let mut list = Completing::new(start, None);
         list.answer(vec![
             item("speed", CompletionKind::Property, false),
             item("open", CompletionKind::Property, true),
@@ -299,8 +340,27 @@ mod tests {
     /// E12-5c: a string the caret is in that its line leaves open is closed by its own
     /// quote; a closed one, code, comments and strings this does not read are left.
     #[test]
+    fn a_string_choice_replaces_the_name_inside_the_quotes() {
+        let mut doc = Document::new("input.pressed('move.le stale')");
+        let prefix = "input.pressed('move.le";
+        doc.place(Pos::new(0, prefix.len()), false, false);
+        let quoted = quoted_at(doc.line(0), prefix.len()).unwrap();
+        let mut list = Completing::new(Pos::new(0, quoted.start), Some(quoted.quote));
+        list.answer(vec![item("move.left", CompletionKind::String, false)]);
+        let typed = list.typed(&doc).unwrap();
+        assert_eq!(typed, "move.le");
+        list.narrow(typed);
+        assert!(list.accept(&mut doc));
+        assert_eq!(doc.line(0), "input.pressed('move.left')");
+    }
+
+    #[test]
     fn a_string_left_open_at_the_caret_is_closed_for_the_question() {
-        let at = |line: &str| open_quote(&line.replace('|', ""), line.find('|').unwrap());
+        let at = |line: &str| {
+            quoted_at(&line.replace('|', ""), line.find('|').unwrap())
+                .filter(|s| s.end.is_none())
+                .map(|s| s.quote)
+        };
         assert_eq!(at("    a:set(\"sp|"), Some('"'));
         assert_eq!(at("    a:set(\"sp|, 1)"), Some('"'), "no quote after it");
         assert_eq!(at("    a:set('|"), Some('\''));
