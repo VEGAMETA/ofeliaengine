@@ -2448,6 +2448,34 @@ pub(crate) unsafe extern "C-unwind" fn input_vector(state: *mut ffi::lua_State) 
     }
 }
 
+/// `input.take_binding()`: the result once ready, plus whether capture is still pending.
+/// The pending result can be polled by a menu without allocating.
+pub(crate) unsafe extern "C-unwind" fn input_take_binding(state: *mut ffi::lua_State) -> c_int {
+    // SAFETY: a C function of the VM. The world's borrow ends before returning Lua values.
+    unsafe {
+        let (world, _) = match opened() {
+            Ok(open) => open,
+            Err(error) => raise(state, error.to_owned()),
+        };
+        let world = &mut *world;
+        let (binding, pending) = if !engine_net::Resimulating::now(world)
+            && let Some(input) = world.resource_mut::<engine_input::Input>()
+        {
+            (input.take_captured_binding(), input.capturing_binding())
+        } else {
+            (None, false)
+        };
+        if let Some(binding) = binding {
+            let text = binding.to_text();
+            ffi::lua_pushlstring_(state, text.as_ptr().cast(), text.len());
+        } else {
+            ffi::lua_pushnil(state);
+        }
+        ffi::lua_pushboolean(state, c_int::from(pending));
+        2
+    }
+}
+
 /// An asset in a script: what it names.
 #[repr(C)]
 struct AssetData(AssetRef);

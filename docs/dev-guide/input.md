@@ -147,6 +147,44 @@ input.edit_map(|map| map.rebind(jump, 0, Binding::button(Key::KeyF)))?;
 `rebind` refuses a conflict and tells you which action already uses the input, so your
 settings menu can ask the player what to do.
 
+Call `input.start_binding_capture(ActionKind::Button)` when the player starts choosing a
+control. In later frames, `take_captured_binding()` returns the binding once. Escape
+or losing focus cancels the capture. A 1D axis can take an analog axis or two buttons
+in negative/positive order. A 2D axis can take a stick or four buttons in up, down, left,
+right order.
+
+Use `InputMap::rebind_many` to exchange controls between actions. It validates the
+resulting map before applying any of the replacements.
+
+For the game player's settings menu, call
+`engine_app::input_user::rebind(world, "jump", 0, binding)` after accepting a binding.
+It persists the change in `input.user` in the game's save folder and applies it to
+the current map. Index 0 is the first authored binding of that action. The next
+launch layers the saved changes over the defaults. The file identifies a binding by
+its action, context and original control, so reordering defaults preserves the change.
+`engine_app::input_user::reset(world)` restores the authored bindings.
+
+In a Luau settings menu, start the capture with `input.listen("jump")` when the
+player selects the binding field. Poll `input.take_binding()` from `on_frame` while
+the field is open.
+
+```luau
+local binding, pending = input.take_binding()
+if binding then
+    local ok, reason = input.rebind("jump", binding)
+    if not ok then
+        warn(reason or "Could not save the binding")
+    end
+elseif not pending then
+    -- Close the binding field after cancellation.
+end
+```
+
+`input.rebind(action, binding, index?)` takes the same binding text as the project
+file. Its index starts at 1 and defaults to the first authored binding.
+`input.reset()` restores the defaults. Both calls return success and an optional
+error message. Use `input.cancel_listen()` to cancel when closing the menu.
+
 ## 5. Local multiplayer
 
 Give each player their own `Input` and the devices they use:

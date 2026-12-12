@@ -152,6 +152,8 @@ function Walker.on_tick(self: Self, dt: number)
 end
 
 function Walker.on_frame(self: Self, dt: number)
+    local binding, pending = input.take_binding()
+    assert(binding == nil and pending)
     local look = input.vector("look") -- the frame's view: the camera follows the hand at once
     local camera = self:find_child("Camera")
     if camera then
@@ -381,7 +383,9 @@ fn the_engines_api_for_scripts_allocates_nothing_in_steady_state() {
     let look = map.add_axis2d("look").unwrap();
     map.bind(look, engine_input::Binding::mouse_motion(1.0))
         .unwrap();
-    world.insert_resource(engine_input::Input::new(map));
+    let mut input = engine_input::Input::new(map);
+    input.start_binding_capture(engine_input::ActionKind::Axis2d);
+    world.insert_resource(input);
     let walkers: Vec<Entity> = (0..WALKERS)
         .map(|i| {
             let walker = world.spawn((Transform::from_xyz(i as f32 * 3.0, 0.0, -60.0),));

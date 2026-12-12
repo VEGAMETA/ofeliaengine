@@ -68,6 +68,7 @@ mod entry;
 mod field_clips;
 mod game;
 mod graphs;
+pub mod input_user;
 mod loading;
 mod net;
 mod overlay;
