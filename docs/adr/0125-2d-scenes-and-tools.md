@@ -1288,7 +1288,18 @@ disabling the floor. The offscreen test exercises the player's tick and restart.
 
 `World2d::add_sensor` and `add_polygon_sensor` attach massless overlap shapes.
 `sensor_events` gives the last step's entries followed by its exits, in each native
-array's order. An exit
-keeps both shape IDs so callers can match their earlier entry after a body is
-removed. Body IDs are optional because a shape can be gone by the time the exit
-arrives. The capsule mover ignores sensor shapes when it casts for obstacles.
+array's order. An exit keeps both shape IDs so callers can match the earlier entry
+after a body is removed. Body IDs are optional because a shape can be gone by the
+time the exit arrives. The capsule mover ignores sensor shapes when it casts for
+obstacles.
+
+Set `Collider2d.sensor` to `true` for a scene sensor. Older colliders default to
+solid. `ScenePhysics2d` publishes entity pairs in the `SensorEvents2d` world resource
+after the fixed step. Shape replacement can end one overlap and start another on
+the same tick, so scene events publish the exits first. The resource is cleared
+when Play stops.
+
+Luau scripts on either entity receive `on_touch(self, other, point, normal)` and
+`on_untouch(self, other)` at the start of the next tick. Both vectors are zero for
+a sensor overlap. If the other entity despawned, the surviving script receives
+`nil` for `other`.

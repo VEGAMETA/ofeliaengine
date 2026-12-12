@@ -889,6 +889,9 @@ Last updated: 2026-10-28.
   - **E13-5 2D scene bodies** (ADR 0125): `Collider2d` and `Body2d` are saved as
     scene components and synchronized with Box2D during the player's fixed tick.
     Dynamic bodies update their XY pose, and Stop clears their physics world.
+  - **E13-5 2D sensors** (ADR 0125): `Collider2d.sensor` persists in scenes. Luau
+    receives `on_touch` and `on_untouch` on both entities. Rust reads the fixed
+    step's entity pairs through the `SensorEvents2d` resource.
   - **Remaining tile map tools and auto-tiling deferred** (the owner, 2026-12-11).
   - **E13-3c-1, painting tile maps** (#529): Image: New Tile Set…, a dropped `.tileset`
     makes a map, Tab paints (left), erases (right), Ctrl+click picks; a stroke one undo

@@ -100,9 +100,11 @@ From Rust, `player.add_script(door, "Door")` gives one with its defaults.
 - **They run in the entities' order** (the order they were made in), the same on every
   machine.
 - **Define only the hooks you need:** each one costs a call per instance.
-- **Contacts need a physics world** (the game's, or the player's own: see the libraries
-  below). A `Trigger` component makes an entity a sensor: a box, a sphere or a capsule
-  around it, that pushes nothing and hears what comes in.
+- **3D contacts** come from the game's physics world or the player's own. A `Trigger`
+  adds a box, sphere or capsule sensor that reports overlaps without pushing bodies.
+- **2D sensor overlaps** use the same hooks on both entities. Set `Collider2d.sensor`
+  to `true` on the sensor. `point` and `normal` are zero vectors. If the other entity
+  has despawned, `on_untouch` receives `nil` for `other`.
 
 ```luau
 -- A coin: on an entity with a `Trigger`, picked up by the player.

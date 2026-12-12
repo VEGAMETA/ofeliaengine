@@ -1626,7 +1626,11 @@ impl Player {
         if let Some(net) = self.net.as_mut() {
             net.end(&mut self.runtime.world);
         }
-        self.physics2d = None;
+        if self.physics2d.take().is_some() {
+            self.runtime
+                .world
+                .remove_resource::<crate::SensorEvents2d>();
+        }
     }
 
     /// Reads asset file `file` again on its next use, and makes the models that use it

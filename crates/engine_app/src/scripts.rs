@@ -630,6 +630,7 @@ pub struct Scripts {
     /// The physics world whose contacts were heard last (its address), and its step then:
     /// a step's contacts are heard once.
     heard: (usize, u64),
+    sensor_events_heard: Option<(engine_physics2d::ShapeId, u64)>,
     /// A step's contacts, copied out of the physics world before any is heard (scratch):
     /// no hook runs while the stage holds the physics world.
     contacts: Vec<Contact>,
@@ -771,6 +772,7 @@ impl Scripts {
             modules,
             needs: BTreeMap::new(),
             heard: (0, 0),
+            sensor_events_heard: None,
             contacts: Vec::new(),
             events_heard: 0,
             events: Vec::new(),
@@ -1923,19 +1925,25 @@ impl Scripts {
     /// The last physics step's contacts heard by the instances of the entities in them
     /// (ADR 0114 E7-3), once each step: `on_touch(self, other, point, normal)` when a body
     /// began touching one of the entity's bodies or its trigger, `on_untouch(self, other)`
-    /// when it stopped; the normal points from the instance's entity toward the other.
+    /// when it stopped. A 3D contact's normal points toward the other entity. A 2D
+    /// sensor overlap supplies zero for both vectors.
     fn touches(&mut self) {
-        let physics = OPEN_PHYSICS.get();
-        if physics.is_null() {
+        // SAFETY: the stage's worlds, borrowed until their contacts are copied out.
+        let (physics, world) = unsafe { (OPEN_PHYSICS.get().as_ref(), OPEN_WORLD.get().as_ref()) };
+        let physics = physics.filter(|physics| {
+            let at = (core::ptr::from_ref(*physics) as usize, physics.steps());
+            core::mem::replace(&mut self.heard, at) != at
+        });
+        let sensors = world
+            .and_then(World::resource::<crate::SensorEvents2d>)
+            .filter(|events| {
+                events
+                    .stamp()
+                    .is_some_and(|at| self.sensor_events_heard.replace(at) != Some(at))
+            });
+        if physics.is_none() && sensors.is_none() {
             return;
         }
-        // SAFETY: the stage's physics world, borrowed until its contacts are copied out.
-        let physics = unsafe { &*physics };
-        let at = (core::ptr::from_ref(physics) as usize, physics.steps());
-        if at == self.heard {
-            return;
-        }
-        self.heard = at;
         let mut listened = core::mem::take(&mut self.listening);
         listened.clear();
         listened.extend((0..self.components.len()).filter(|&k| {
@@ -1948,17 +1956,28 @@ impl Scripts {
         }
         let mut contacts = core::mem::take(&mut self.contacts);
         contacts.clear();
-        contacts.extend(
-            engine_physics::PhysicsBackend::contact_events(physics.backend())
-                .iter()
-                .map(|event| Contact {
-                    a: physics.entity_of(event.a),
-                    b: physics.entity_of(event.b),
-                    begin: event.kind == engine_physics::ContactKind::Begin,
-                    point: event.point,
-                    normal: event.normal,
-                }),
-        );
+        if let Some(physics) = physics {
+            contacts.extend(
+                engine_physics::PhysicsBackend::contact_events(physics.backend())
+                    .iter()
+                    .map(|event| Contact {
+                        a: physics.entity_of(event.a),
+                        b: physics.entity_of(event.b),
+                        begin: event.kind == engine_physics::ContactKind::Begin,
+                        point: event.point,
+                        normal: event.normal,
+                    }),
+            );
+        }
+        if let (Some(world), Some(sensors)) = (world, sensors) {
+            contacts.extend(sensors.events().iter().map(|event| Contact {
+                a: world.contains(event.sensor).then_some(event.sensor),
+                b: world.contains(event.visitor).then_some(event.visitor),
+                begin: event.began,
+                point: Vec3::ZERO,
+                normal: Vec3::ZERO,
+            }));
+        }
         for c in &contacts {
             for (me, other, normal) in [(c.a, c.b, c.normal), (c.b, c.a, -c.normal)] {
                 let Some(me) = me else {

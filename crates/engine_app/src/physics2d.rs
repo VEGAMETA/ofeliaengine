@@ -3,12 +3,12 @@
 use engine_core::math::{Affine3A, Mat2, Quat, Vec2, Vec3};
 use engine_ecs::{Entity, QueryState, Transform, Without, World};
 use engine_physics2d::{
-    BodyId, BodyKind, MAX_POLYGON_POINTS, Material, Physics2dError, Shape, Transform2d, Velocity2d,
-    World2d,
+    BodyId, BodyKind, MAX_POLYGON_POINTS, Material, Physics2dError, Shape, ShapeId, Transform2d,
+    Velocity2d, World2d,
 };
 use engine_reflect::Reflect;
 use engine_runtime::{Disabled, Inactive};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// What drives a 2D body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
@@ -78,6 +78,8 @@ pub struct Collider2d {
     pub restitution: f32,
     /// A layer for casts and overlaps, from 0 to 63.
     pub layer: u8,
+    /// Reports overlaps without pushing other bodies or adding mass.
+    pub sensor: bool,
 }
 
 impl Default for Collider2d {
@@ -93,11 +95,41 @@ impl Default for Collider2d {
             friction: material.friction,
             restitution: material.restitution,
             layer: 0,
+            sensor: false,
         }
     }
 }
 
 engine_ecs::reflect_component!(Collider2d);
+
+/// An overlap between a scene sensor and another scene collider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SensorEvent2d {
+    /// The sensor's entity. It can have despawned by the time an exit arrives.
+    pub sensor: Entity,
+    /// The visitor's entity. It can have despawned by the time an exit arrives.
+    pub visitor: Entity,
+    /// True for entry and false for exit.
+    pub began: bool,
+}
+
+/// Scene sensor events from the last fixed step, stored as a world resource.
+#[derive(Default)]
+pub struct SensorEvents2d {
+    events: Vec<SensorEvent2d>,
+    stamp: Option<(ShapeId, u64)>,
+}
+
+impl SensorEvents2d {
+    /// The step's exits followed by its entries, in each native array's order.
+    pub fn events(&self) -> &[SensorEvent2d] {
+        &self.events
+    }
+
+    pub(crate) fn stamp(&self) -> Option<(ShapeId, u64)> {
+        self.stamp
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Geometry {
@@ -130,6 +162,7 @@ struct Description {
     shape: Geometry,
     material: Material,
     layer: u8,
+    sensor: bool,
 }
 
 impl Description {
@@ -188,17 +221,24 @@ impl Description {
                 restitution: collider.restitution,
             },
             layer: collider.layer,
+            sensor: collider.sensor,
         })
     }
 
     fn attach(self, world: &mut World2d, body: BodyId) -> Result<(), Physics2dError> {
-        match self.shape {
-            Geometry::Primitive(shape) => {
+        match (self.shape, self.sensor) {
+            (Geometry::Primitive(shape), false) => {
                 world.add_shape_on_layer(body, shape, self.material, self.layer)
             }
-            Geometry::Polygon { points, count } => {
+            (Geometry::Primitive(shape), true) => {
+                world.add_sensor(body, shape, self.layer).map(|_| ())
+            }
+            (Geometry::Polygon { points, count }, false) => {
                 world.add_polygon_on_layer(body, &points[..count], self.material, self.layer)
             }
+            (Geometry::Polygon { points, count }, true) => world
+                .add_polygon_sensor(body, &points[..count], self.layer)
+                .map(|_| ()),
         }
     }
 }
@@ -332,17 +372,22 @@ pub struct ScenePhysics2d {
     colliders: Colliders,
     inputs: Vec<Input>,
     bodies: BTreeMap<Entity, Placed>,
+    entities: HashMap<BodyId, Entity>,
+    sensor_pairs: HashMap<[ShapeId; 2], (Entity, Entity)>,
     tick: u64,
 }
 
 impl ScenePhysics2d {
     /// A world that simulates on the XY plane.
     pub fn new(world: &mut World, gravity: Vec2) -> Self {
+        world.remove_resource::<SensorEvents2d>();
         Self {
             backend: World2d::new(gravity),
             colliders: QueryState::new(world),
             inputs: Vec::new(),
             bodies: BTreeMap::new(),
+            entities: HashMap::new(),
+            sensor_pairs: HashMap::new(),
             tick: 0,
         }
     }
@@ -378,18 +423,20 @@ impl ScenePhysics2d {
         self.inputs.sort_unstable_by_key(|input| input.entity);
         let tick = self.tick;
         let backend = &mut self.backend;
+        let entities = &mut self.entities;
         for &input in &self.inputs {
             let body = self
                 .bodies
                 .entry(input.entity)
-                .or_insert_with(|| Self::make(backend, input, tick));
+                .or_insert_with(|| Self::make(backend, entities, input, tick));
             if input.description != body.description {
                 let velocity = body.body.and_then(|id| {
                     let velocity = backend.velocity(id).ok();
                     let _ = backend.destroy_body(id);
+                    entities.remove(&id);
                     velocity
                 });
-                *body = Self::make(backend, input, tick);
+                *body = Self::make(backend, entities, input, tick);
                 if input.description.motion == Motion2d::Dynamic
                     && let (Some(id), Some(velocity)) = (body.body, velocity)
                 {
@@ -424,6 +471,7 @@ impl ScenePhysics2d {
             }
             if let Some(id) = body.body {
                 let _ = backend.destroy_body(id);
+                entities.remove(&id);
             }
             false
         });
@@ -445,13 +493,64 @@ impl ScenePhysics2d {
                 body.local = local;
             }
         }
+        self.publish_sensors(world);
     }
 
-    fn make(backend: &mut World2d, input: Input, tick: u64) -> Placed {
+    fn publish_sensors(&mut self, world: &mut World) {
+        let raw = self.backend.sensor_events();
+        if !raw.is_empty() && world.resource::<SensorEvents2d>().is_none() {
+            world.insert_resource(SensorEvents2d::default());
+        }
+        let Some(published) = world.resource_mut::<SensorEvents2d>() else {
+            return;
+        };
+        published.events.clear();
+        // End a removed shape's overlap before starting one with its replacement.
+        let exits = raw.iter().filter(|event| !event.began);
+        let entries = raw.iter().filter(|event| event.began);
+        for event in exits.chain(entries) {
+            let pair = [event.sensor, event.visitor];
+            let endpoints = if event.began {
+                let (Some(&sensor), Some(&visitor)) = (
+                    event.sensor_body.and_then(|id| self.entities.get(&id)),
+                    event.visitor_body.and_then(|id| self.entities.get(&id)),
+                ) else {
+                    continue;
+                };
+                self.sensor_pairs.insert(pair, (sensor, visitor));
+                Some((sensor, visitor))
+            } else {
+                // A native exit's shapes may be gone. The entry kept their entities.
+                self.sensor_pairs.remove(&pair)
+            };
+            if let Some((sensor, visitor)) = endpoints {
+                published.events.push(SensorEvent2d {
+                    sensor,
+                    visitor,
+                    began: event.began,
+                });
+            }
+        }
+        // The shape ID also identifies its world across Play runs.
+        published.stamp = raw
+            .first()
+            .filter(|_| !published.events.is_empty())
+            .map(|event| (event.sensor, self.tick));
+    }
+
+    fn make(
+        backend: &mut World2d,
+        entities: &mut HashMap<BodyId, Entity>,
+        input: Input,
+        tick: u64,
+    ) -> Placed {
         let pose = input.pose;
         let id = backend.create_body(input.description.motion.into(), pose.position, pose.angle);
         let body = match input.description.attach(backend, id) {
-            Ok(()) => Some(id),
+            Ok(()) => {
+                entities.insert(id, input.entity);
+                Some(id)
+            }
             Err(error) => {
                 let _ = backend.destroy_body(id);
                 log::warn!(target: "engine_app::physics2d", "Collider on {:?} failed ({error})", input.entity);
@@ -507,6 +606,15 @@ mod tests {
                 ..Collider2d::default()
             },
         ));
+        scene.spawn((
+            SceneId::new(),
+            Name::new("Gate"),
+            Transform::from_xyz(3.0, 1.0, 0.0),
+            Collider2d {
+                sensor: true,
+                ..Collider2d::default()
+            },
+        ));
         let sprite = scene.spawn((
             SceneId::new(),
             Name::new("Crate"),
@@ -529,6 +637,9 @@ mod tests {
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let sprite = engine_scene::find_named(&mut world, "Crate").unwrap();
         let floor = engine_scene::find_named(&mut world, "Ground").unwrap();
+        let gate = engine_scene::find_named(&mut world, "Gate").unwrap();
+        assert!(!world.get::<Collider2d>(floor).unwrap().sensor);
+        assert!(world.get::<Collider2d>(gate).unwrap().sensor);
         let mut physics = ScenePhysics2d::new(&mut world, Vec2::new(0.0, -10.0));
         for _ in 0..180 {
             physics.step(&mut world, 1.0 / 60.0);
@@ -545,6 +656,118 @@ mod tests {
         }
         assert!(physics.body_of(floor).is_none());
         assert!(world.get::<Transform>(sprite).unwrap().translation.y < 0.0);
+    }
+
+    #[test]
+    fn a_scene_sensor_notifies_both_scripts_once_and_reports_a_despawned_visitor() {
+        let root = std::env::temp_dir().join(format!(
+            "ofelia-physics2d-sensor-{}",
+            engine_scene::AssetId::new()
+        ));
+        let folder = root.join("scripts");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("gate.luau"),
+            r#"local Gate = component("Gate2d", {})
+local zero = vector.create(0, 0, 0)
+
+function Gate.on_touch(self, other, point, normal)
+    local gate = world.find("Gate")
+    local expected = if self.entity == gate then world.find("Visitor") else gate
+    assert(other == expected and other ~= nil and point == zero and normal == zero)
+    local witness = world.find("Witness").Transform
+    witness.translation += vector.create(1, 0, 0)
+end
+
+function Gate.on_untouch(self, other)
+    local witness = world.find("Witness").Transform
+    witness.translation += if other == nil then vector.create(0, 0, 1) else vector.create(0, 1, 0)
+end
+
+return Gate
+"#,
+        )
+        .unwrap();
+        let mut world = World::new();
+        let sensor = world.spawn((
+            Name::new("Gate"),
+            Transform::IDENTITY,
+            Collider2d {
+                shape: ColliderShape2d::Polygon,
+                points: vec![
+                    Vec2::NEG_ONE,
+                    Vec2::new(1.0, -1.0),
+                    Vec2::ONE,
+                    Vec2::new(-1.0, 1.0),
+                ],
+                sensor: true,
+                ..Collider2d::default()
+            },
+        ));
+        let visitor = world.spawn((
+            Name::new("Visitor"),
+            Transform::IDENTITY,
+            Body2d::default(),
+            Collider2d::default(),
+        ));
+        let witness = world.spawn((Name::new("Witness"), Transform::IDENTITY));
+        let mut scripts = crate::scripts::Scripts::load(&mut world, &root, &folder).unwrap();
+        assert!(scripts.add(&mut world, sensor, "Gate2d"));
+        assert!(scripts.add(&mut world, visitor, "Gate2d"));
+        let mut physics = ScenePhysics2d::new(&mut world, Vec2::ZERO);
+        let dt = 1.0 / 60.0;
+        let entered = SensorEvent2d {
+            sensor,
+            visitor,
+            began: true,
+        };
+        let left = SensorEvent2d {
+            began: false,
+            ..entered
+        };
+        let witness_at = |world: &World| world.get::<Transform>(witness).unwrap().translation;
+
+        physics.step(&mut world, dt);
+        assert_eq!(
+            world.resource::<SensorEvents2d>().unwrap().events(),
+            &[entered]
+        );
+        assert_eq!(witness_at(&world), Vec3::ZERO);
+        scripts.tick(&mut world, dt);
+        scripts.tick(&mut world, dt);
+        assert_eq!(witness_at(&world), Vec3::new(2.0, 0.0, 0.0));
+
+        world.get_mut::<Collider2d>(visitor).unwrap().half_extents = Vec2::splat(0.25);
+        physics.step(&mut world, dt);
+        assert_eq!(
+            world.resource::<SensorEvents2d>().unwrap().events(),
+            &[left, entered]
+        );
+        scripts.tick(&mut world, dt);
+        assert_eq!(witness_at(&world), Vec3::new(4.0, 2.0, 0.0));
+
+        assert!(world.despawn(visitor));
+        world.spawn((Name::new("Replacement"), Transform::IDENTITY));
+        physics.step(&mut world, dt);
+        assert_eq!(
+            world.resource::<SensorEvents2d>().unwrap().events(),
+            &[left]
+        );
+        scripts.tick(&mut world, dt);
+        scripts.tick(&mut world, dt);
+        assert_eq!(witness_at(&world), Vec3::new(4.0, 2.0, 1.0));
+        physics.step(&mut world, dt);
+        assert!(
+            world
+                .resource::<SensorEvents2d>()
+                .unwrap()
+                .events()
+                .is_empty()
+        );
+
+        std::fs::remove_file(folder.join("gate.luau")).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
