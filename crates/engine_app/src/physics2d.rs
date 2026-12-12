@@ -546,4 +546,52 @@ mod tests {
         assert!(physics.body_of(floor).is_none());
         assert!(world.get::<Transform>(sprite).unwrap().translation.y < 0.0);
     }
+
+    #[test]
+    fn luau_can_change_the_motion_and_collider_of_a_scene_body() {
+        let root = std::env::temp_dir().join(format!(
+            "ofelia-physics2d-luau-{}",
+            engine_scene::AssetId::new()
+        ));
+        let folder = root.join("scripts");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("release.luau"),
+            r#"local Release = component("Release2d", {})
+function Release.on_tick(self)
+    self.Body2d.motion = "Dynamic"
+    self.Collider2d.shape = "Circle"
+    self.Collider2d.radius = 0.25
+end
+return Release
+"#,
+        )
+        .unwrap();
+        let mut world = World::new();
+        let entity = world.spawn((
+            Transform::from_xyz(0.0, 2.0, 1.0),
+            Body2d {
+                motion: Motion2d::Static,
+            },
+            Collider2d::default(),
+        ));
+        let mut scripts = crate::scripts::Scripts::load(&mut world, &root, &folder).unwrap();
+        assert!(scripts.add(&mut world, entity, "Release2d"));
+        let dt = 1.0 / 60.0;
+        let mut physics = ScenePhysics2d::new(&mut world, Vec2::new(0.0, -10.0));
+        physics.step(&mut world, dt);
+        let before = physics.body_of(entity).unwrap();
+        scripts.tick(&mut world, dt);
+        assert_eq!(
+            world.get::<Body2d>(entity).unwrap().motion,
+            Motion2d::Dynamic
+        );
+        let collider = world.get::<Collider2d>(entity).unwrap();
+        assert_eq!(collider.shape, ColliderShape2d::Circle);
+        assert_eq!(collider.radius, 0.25);
+        physics.step(&mut world, dt);
+        assert_ne!(physics.body_of(entity), Some(before));
+        assert!(world.get::<Transform>(entity).unwrap().translation.y < 2.0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
