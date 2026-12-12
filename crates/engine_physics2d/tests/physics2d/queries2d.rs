@@ -11,6 +11,75 @@ use engine_physics2d::{
 const DT: f32 = 1.0 / 60.0;
 
 #[test]
+fn sensor_exit_keeps_the_visitor_shape_after_its_body_is_destroyed() {
+    let mut world = World2d::new(Vec2::ZERO);
+    let area = world.create_body(BodyKind::Static, Vec2::ZERO, 0.0);
+    let sensor = world
+        .add_sensor(
+            area,
+            Shape::Box {
+                half_extents: Vec2::ONE,
+            },
+            2,
+        )
+        .unwrap();
+    let visitor = world.create_body(BodyKind::Dynamic, -3.0 * Vec2::X, 0.0);
+    world
+        .add_shape(visitor, Shape::Circle { radius: 0.25 }, Material::default())
+        .unwrap();
+    world.step(DT, 4);
+    assert!(world.sensor_events().is_empty());
+    world
+        .set_transform(visitor, Transform2d::default())
+        .unwrap();
+    world.step(DT, 4);
+    let [entered] = world.sensor_events() else {
+        panic!("{:?}", world.sensor_events())
+    };
+    let entered = *entered;
+    assert!(entered.began);
+    assert_eq!(entered.sensor, sensor);
+    assert_eq!(entered.sensor_body, Some(area));
+    assert_eq!(entered.visitor_body, Some(visitor));
+    assert!(world.transform(visitor).unwrap().position.length() < 0.001);
+    world.destroy_body(visitor).unwrap();
+    world.step(DT, 4);
+    let [left] = world.sensor_events() else {
+        panic!("{:?}", world.sensor_events())
+    };
+    assert!(!left.began);
+    assert_eq!(left.sensor, entered.sensor);
+    assert_eq!(left.visitor, entered.visitor);
+    assert_eq!(left.sensor_body, Some(area));
+    assert_eq!(left.visitor_body, None);
+    world.step(DT, 4);
+    assert!(world.sensor_events().is_empty());
+}
+
+#[test]
+fn the_capsule_mover_passes_through_a_polygon_sensor() {
+    let mut world = World2d::new(Vec2::ZERO);
+    let area = world.create_body(BodyKind::Static, Vec2::ZERO, 0.0);
+    world
+        .add_polygon_sensor(
+            area,
+            &[
+                Vec2::new(-1.0, -1.0),
+                Vec2::new(1.0, -1.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(-1.0, 1.0),
+            ],
+            0,
+        )
+        .unwrap();
+    let mut mover = Mover2d::new(-3.0 * Vec2::X, 1.8, 0.3);
+    for _ in 0..90 {
+        world.move_mover(&mut mover, 4.0 * Vec2::X, DT);
+    }
+    assert!(mover.position.x > 2.5, "{mover:?}");
+}
+
+#[test]
 fn polygon_points_form_a_collider_on_the_requested_layer() {
     let mut world = World2d::new(Vec2::ZERO);
     let body = world.create_body(BodyKind::Static, Vec2::new(3.0, 2.0), 0.0);

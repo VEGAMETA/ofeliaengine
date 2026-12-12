@@ -75,40 +75,42 @@ int e2d_body_valid(uint64_t body) { return b2Body_IsValid(body_from_u64(body)) ?
 
 // `layer` 0..63 is the shape's category bit (queries and movers filter by layer masks);
 // the shape collides with every layer.
-static b2ShapeDef shape_def(float density, float friction, float restitution, int layer)
+static b2ShapeDef shape_def(float density, float friction, float restitution, int layer, int sensor)
 {
 	b2ShapeDef def = b2DefaultShapeDef();
 	def.density = density;
 	def.material.friction = friction;
 	def.material.restitution = restitution;
 	def.enableContactEvents = true;
+	def.enableSensorEvents = true;
+	def.isSensor = sensor != 0;
 	def.filter.categoryBits = (uint64_t)1 << (layer & 63);
 	return def;
 }
 
-void e2d_body_add_box(uint64_t body, float hx, float hy, float density, float friction, float restitution, int layer)
+uint64_t e2d_body_add_box(uint64_t body, float hx, float hy, float density, float friction, float restitution, int layer, int sensor)
 {
-	b2ShapeDef def = shape_def(density, friction, restitution, layer);
+	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
 	b2Polygon box = b2MakeBox(hx, hy);
-	b2CreatePolygonShape(body_from_u64(body), &def, &box);
+	return b2StoreShapeId(b2CreatePolygonShape(body_from_u64(body), &def, &box));
 }
 
-void e2d_body_add_circle(uint64_t body, float radius, float density, float friction, float restitution, int layer)
+uint64_t e2d_body_add_circle(uint64_t body, float radius, float density, float friction, float restitution, int layer, int sensor)
 {
-	b2ShapeDef def = shape_def(density, friction, restitution, layer);
+	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
 	b2Circle circle = {{0.0f, 0.0f}, radius};
-	b2CreateCircleShape(body_from_u64(body), &def, &circle);
+	return b2StoreShapeId(b2CreateCircleShape(body_from_u64(body), &def, &circle));
 }
 
 // A capsule along the body's y axis: the segment from (0, -half_length) to (0, half_length).
-void e2d_body_add_capsule(uint64_t body, float half_length, float radius, float density, float friction, float restitution, int layer)
+uint64_t e2d_body_add_capsule(uint64_t body, float half_length, float radius, float density, float friction, float restitution, int layer, int sensor)
 {
-	b2ShapeDef def = shape_def(density, friction, restitution, layer);
+	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
 	b2Capsule capsule = {{0.0f, -half_length}, {0.0f, half_length}, radius};
-	b2CreateCapsuleShape(body_from_u64(body), &def, &capsule);
+	return b2StoreShapeId(b2CreateCapsuleShape(body_from_u64(body), &def, &capsule));
 }
 
-int e2d_body_add_polygon(uint64_t body, const float* xy, int count, float density, float friction, float restitution, int layer)
+uint64_t e2d_body_add_polygon(uint64_t body, const float* xy, int count, float density, float friction, float restitution, int layer, int sensor)
 {
 	_Static_assert(B2_MAX_POLYGON_VERTICES == 8, "Rust uses the same polygon point limit");
 	b2Vec2 points[B2_MAX_POLYGON_VERTICES];
@@ -117,10 +119,9 @@ int e2d_body_add_polygon(uint64_t body, const float* xy, int count, float densit
 	b2Hull hull = b2ComputeHull(points, count);
 	if (hull.count < 3)
 		return 0;
-	b2ShapeDef def = shape_def(density, friction, restitution, layer);
+	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
 	b2Polygon polygon = b2MakePolygon(&hull, 0.0f);
-	b2ShapeId shape = b2CreatePolygonShape(body_from_u64(body), &def, &polygon);
-	return B2_IS_NON_NULL(shape) ? 1 : 0;
+	return b2StoreShapeId(b2CreatePolygonShape(body_from_u64(body), &def, &polygon));
 }
 
 // out: x, y, angle.
@@ -166,6 +167,36 @@ int e2d_world_begin_contacts(uint32_t world, uint64_t* out, int capacity)
 		out[2 * i + 1] = body_to_u64(b2Shape_GetBody(events.beginEvents[i].shapeIdB));
 	}
 	return events.beginCount;
+}
+
+// Five words per event: the shape and body ids, and whether the overlap began.
+static void write_sensor_event(uint64_t* out, b2ShapeId sensor, b2ShapeId visitor, bool began)
+{
+	out[0] = b2StoreShapeId(sensor);
+	out[1] = b2StoreShapeId(visitor);
+	out[2] = b2Shape_IsValid(sensor) ? body_to_u64(b2Shape_GetBody(sensor)) : 0;
+	out[3] = b2Shape_IsValid(visitor) ? body_to_u64(b2Shape_GetBody(visitor)) : 0;
+	out[4] = began ? 1 : 0;
+}
+
+int e2d_world_sensor_events(uint32_t world, uint64_t* out, int capacity)
+{
+	b2SensorEvents events = b2World_GetSensorEvents(world_from_u32(world));
+	int count = events.beginCount + events.endCount;
+	if (count <= capacity)
+	{
+		for (int i = 0; i < events.beginCount; ++i)
+		{
+			b2SensorBeginTouchEvent event = events.beginEvents[i];
+			write_sensor_event(out + 5 * i, event.sensorShapeId, event.visitorShapeId, true);
+		}
+		for (int i = 0; i < events.endCount; ++i)
+		{
+			b2SensorEndTouchEvent event = events.endEvents[i];
+			write_sensor_event(out + 5 * (events.beginCount + i), event.sensorShapeId, event.visitorShapeId, false);
+		}
+	}
+	return count;
 }
 
 // Moves a kinematic body to reach the target at the end of the next step of `dt`.

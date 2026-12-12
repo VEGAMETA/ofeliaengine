@@ -1283,3 +1283,12 @@ body handles. Rust games can query the world through `Player::physics2d`.
 
 The scene round-trip test covers a polygon floor, a dynamic body under a parent and
 disabling the floor. The offscreen test exercises the player's tick and restart.
+
+## Box2D sensor events in E13-5
+
+`World2d::add_sensor` and `add_polygon_sensor` attach massless overlap shapes.
+`sensor_events` gives the last step's entries followed by its exits, in each native
+array's order. An exit
+keeps both shape IDs so callers can match their earlier entry after a body is
+removed. Body IDs are optional because a shape can be gone by the time the exit
+arrives. The capsule mover ignores sensor shapes when it casts for obstacles.

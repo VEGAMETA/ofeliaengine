@@ -2883,7 +2883,7 @@ static float MoverCastCallback( const b2BoxCastInput* input, int proxyId, uint64
 
 	b2Shape* shape = b2Array_Get( world->shapes, shapeId );
 
-	if ( b2ShouldQueryCollide( shape->filter, worldContext->filter ) == false )
+	if ( shape->sensorIndex != B2_NULL_INDEX || b2ShouldQueryCollide( shape->filter, worldContext->filter ) == false )
 	{
 		return worldContext->fraction;
 	}

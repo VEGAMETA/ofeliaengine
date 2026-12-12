@@ -26,6 +26,11 @@ the new version fixes.
 
 ## Local modifications
 
+### Box2D: capsule mover through sensors (ADR 0125)
+
+`TreeCastMoverCallback` in `src/physics_world.c` skips sensor shapes. The capsule
+mover passes through triggers while the world's overlap events still report them.
+
 ### FidelityFX SDK: Brixelizer on AMD's Vulkan compiler (ADR 0090)
 
 Three changes in `sdk/include/FidelityFX/gpu/brixelizer/`, each marked "an ofeliaengine
