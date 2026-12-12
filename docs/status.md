@@ -894,6 +894,8 @@ Last updated: 2026-10-28.
     step's entity pairs through the `SensorEvents2d` resource.
   - **E13-5 Luau 2D queries** (ADR 0125): rays, shape casts and overlaps use
     `physics2d` with typed arguments, layer filters and optional entity exclusion.
+  - **E13-5 collider offsets** (ADR 0125): the saved `Collider2d.offset` moves the
+    shape in local XY, including under rotated or scaled parents.
   - **Remaining tile map tools and auto-tiling deferred** (the owner, 2026-12-11).
   - **E13-3c-1, painting tile maps** (#529): Image: New Tile Set…, a dropped `.tileset`
     makes a map, Tab paints (left), erases (right), Ctrl+click picks; a stroke one undo

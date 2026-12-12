@@ -372,7 +372,7 @@ Luau's sandbox.
 pack's bodies and the scene's models and brushes, and steps them after every tick
 ([physics.md](physics.md#the-players-own-physics-world)).
 
-`physics2d` queries the scene's `Collider2d` geometry. It uses XY and returns
+`physics2d` queries the scene's solid `Collider2d` shapes. It uses XY and returns
 hit points and normals with Z set to zero. A query shape can be
 `{ shape = "Circle", radius = 0.25 }`, `{ shape = "Box", half_extents = vector.one }`,
 or `{ shape = "Capsule", radius = 0.25, half_length = 0.5 }`. The angle is in radians.

@@ -49,9 +49,9 @@ pub enum ColliderShape2d {
     /// A box in local XY.
     #[default]
     Box,
-    /// A circle at the entity's origin.
+    /// A circle.
     Circle,
-    /// A capsule along local Y, around the origin.
+    /// A capsule along local Y.
     Capsule,
     /// Convex hull of three to eight points in local XY.
     Polygon,
@@ -62,6 +62,8 @@ pub enum ColliderShape2d {
 pub struct Collider2d {
     /// Local geometry.
     pub shape: ColliderShape2d,
+    /// Translation of the shape in the entity's local XY plane.
+    pub offset: Vec2,
     /// Half the dimensions of a box.
     pub half_extents: Vec2,
     /// The radius of a circle or capsule.
@@ -87,6 +89,7 @@ impl Default for Collider2d {
         let material = Material::default();
         Self {
             shape: ColliderShape2d::Box,
+            offset: Vec2::ZERO,
             half_extents: Vec2::splat(0.5),
             radius: 0.5,
             half_length: 0.5,
@@ -160,6 +163,7 @@ fn polygon(points: &[Vec2], x: Vec2, y: Vec2) -> Option<Geometry> {
 struct Description {
     motion: Motion2d,
     shape: Geometry,
+    offset: Vec2,
     material: Material,
     layer: u8,
     sensor: bool,
@@ -167,7 +171,9 @@ struct Description {
 
 impl Description {
     fn new(collider: &Collider2d, motion: Motion2d, x: Vec2, y: Vec2) -> Option<Self> {
-        if collider.layer >= 64
+        let offset = x * collider.offset.x + y * collider.offset.y;
+        if !offset.is_finite()
+            || collider.layer >= 64
             || [collider.density, collider.friction, collider.restitution]
                 .into_iter()
                 .any(|value| !value.is_finite() || value < 0.0)
@@ -215,6 +221,7 @@ impl Description {
         Some(Self {
             motion,
             shape,
+            offset,
             material: Material {
                 density: collider.density,
                 friction: collider.friction,
@@ -226,19 +233,26 @@ impl Description {
     }
 
     fn attach(self, world: &mut World2d, body: BodyId) -> Result<(), Physics2dError> {
-        match (self.shape, self.sensor) {
-            (Geometry::Primitive(shape), false) => {
-                world.add_shape_on_layer(body, shape, self.material, self.layer)
-            }
-            (Geometry::Primitive(shape), true) => {
-                world.add_sensor(body, shape, self.layer).map(|_| ())
-            }
-            (Geometry::Polygon { points, count }, false) => {
-                world.add_polygon_on_layer(body, &points[..count], self.material, self.layer)
-            }
-            (Geometry::Polygon { points, count }, true) => world
-                .add_polygon_sensor(body, &points[..count], self.layer)
+        match self.shape {
+            Geometry::Primitive(shape) if self.sensor => world
+                .add_sensor_at(body, shape, self.offset, self.layer)
                 .map(|_| ()),
+            Geometry::Primitive(shape) => {
+                world.add_shape_at(body, shape, self.offset, self.material, self.layer)
+            }
+            Geometry::Polygon { mut points, count } => {
+                let points = &mut points[..count];
+                for point in &mut *points {
+                    *point += self.offset;
+                }
+                if self.sensor {
+                    world
+                        .add_polygon_sensor(body, points, self.layer)
+                        .map(|_| ())
+                } else {
+                    world.add_polygon_on_layer(body, points, self.material, self.layer)
+                }
+            }
         }
     }
 }
@@ -635,6 +649,7 @@ mod tests {
             Name::new("Gate"),
             Transform::from_xyz(3.0, 1.0, 0.0),
             Collider2d {
+                offset: Vec2::new(0.75, 0.25),
                 sensor: true,
                 ..Collider2d::default()
             },
@@ -662,8 +677,12 @@ mod tests {
         let sprite = engine_scene::find_named(&mut world, "Crate").unwrap();
         let floor = engine_scene::find_named(&mut world, "Ground").unwrap();
         let gate = engine_scene::find_named(&mut world, "Gate").unwrap();
-        assert!(!world.get::<Collider2d>(floor).unwrap().sensor);
-        assert!(world.get::<Collider2d>(gate).unwrap().sensor);
+        let floor_collider = world.get::<Collider2d>(floor).unwrap();
+        assert!(!floor_collider.sensor);
+        assert_eq!(floor_collider.offset, Vec2::ZERO);
+        let gate_collider = world.get::<Collider2d>(gate).unwrap();
+        assert!(gate_collider.sensor);
+        assert_eq!(gate_collider.offset, Vec2::new(0.75, 0.25));
         let mut physics = ScenePhysics2d::new(&mut world, Vec2::new(0.0, -10.0));
         for _ in 0..180 {
             physics.step(&mut world, 1.0 / 60.0);
@@ -718,6 +737,7 @@ return Gate
             Transform::IDENTITY,
             Collider2d {
                 shape: ColliderShape2d::Polygon,
+                offset: Vec2::new(3.0, 0.0),
                 points: vec![
                     Vec2::NEG_ONE,
                     Vec2::new(1.0, -1.0),
@@ -730,7 +750,7 @@ return Gate
         ));
         let visitor = world.spawn((
             Name::new("Visitor"),
-            Transform::IDENTITY,
+            Transform::from_xyz(3.0, 0.0, 0.0),
             Body2d::default(),
             Collider2d::default(),
         ));
@@ -795,6 +815,71 @@ return Gate
     }
 
     #[test]
+    fn local_collider_offsets_follow_the_world_basis_and_leave_body_origins() {
+        let cases = [
+            (ColliderShape2d::Box, 0.0),
+            (ColliderShape2d::Box, 0.4),
+            (ColliderShape2d::Circle, 0.4),
+            (ColliderShape2d::Capsule, 0.4),
+            (ColliderShape2d::Polygon, 0.4),
+        ];
+        let offset = Vec2::new(1.75, 1.5);
+        let dt = 1.0 / 60.0;
+        for (shape, angle) in cases {
+            let mut world = World::new();
+            let parent_transform = Transform::from_xyz(3.0, 1.0, 1.0)
+                .with_rotation(Quat::from_rotation_z(0.6))
+                .with_scale(Vec3::new(2.0, 0.7, 1.0));
+            let local = Transform::from_xyz(0.5, -1.0, 4.0)
+                .with_rotation(Quat::from_rotation_z(angle))
+                .with_scale(Vec3::new(-1.0, 1.1, 1.0));
+            let parent = world.spawn((parent_transform,));
+            let entity = world.spawn((
+                local,
+                Collider2d {
+                    shape,
+                    offset,
+                    half_extents: Vec2::splat(0.3),
+                    radius: 0.25,
+                    half_length: 0.25,
+                    points: vec![Vec2::NEG_ONE, Vec2::X, Vec2::ONE, Vec2::NEG_X],
+                    ..Collider2d::default()
+                },
+            ));
+            world.set_parent(entity, Some(parent)).unwrap();
+            let placed = parent_transform.to_affine() * local.to_affine();
+            let origin = placed.transform_point3(Vec3::ZERO).truncate();
+            let center = placed.transform_point3(offset.extend(0.0)).truncate();
+            let hits_at = |physics: &ScenePhysics2d, center: Vec2| {
+                let mut hits = Vec::new();
+                physics.backend().overlap_shape(
+                    Shape::Circle { radius: 0.04 },
+                    center,
+                    0.0,
+                    engine_physics2d::QueryFilter2d::default(),
+                    &mut hits,
+                );
+                hits
+            };
+
+            let mut physics = ScenePhysics2d::new(&mut world, Vec2::ZERO);
+            physics.step(&mut world, dt);
+            let body = physics.body_of(entity).unwrap();
+            let pose = physics.backend().transform(body).unwrap();
+            assert!(pose.position.abs_diff_eq(origin, 0.001), "{pose:?}");
+            assert_eq!(hits_at(&physics, center), [body], "{shape:?}");
+            assert!(hits_at(&physics, origin).is_empty(), "{shape:?}");
+
+            world.get_mut::<Collider2d>(entity).unwrap().offset = Vec2::ZERO;
+            physics.step(&mut world, dt);
+            let moved = physics.body_of(entity).unwrap();
+            assert_ne!(body, moved);
+            assert_eq!(hits_at(&physics, origin), [moved], "{shape:?}");
+            assert!(hits_at(&physics, center).is_empty(), "{shape:?}");
+        }
+    }
+
+    #[test]
     fn luau_can_change_the_motion_and_collider_of_a_scene_body() {
         let root = std::env::temp_dir().join(format!(
             "ofelia-physics2d-luau-{}",
@@ -809,6 +894,7 @@ function Release.on_tick(self)
     self.Body2d.motion = "Dynamic"
     self.Collider2d.shape = "Circle"
     self.Collider2d.radius = 0.25
+    self.Collider2d.offset = vector.create(1.0, -0.5, 0)
 end
 return Release
 "#,
@@ -836,6 +922,7 @@ return Release
         let collider = world.get::<Collider2d>(entity).unwrap();
         assert_eq!(collider.shape, ColliderShape2d::Circle);
         assert_eq!(collider.radius, 0.25);
+        assert_eq!(collider.offset, Vec2::new(1.0, -0.5));
         physics.step(&mut world, dt);
         assert_ne!(physics.body_of(entity), Some(before));
         assert!(world.get::<Transform>(entity).unwrap().translation.y < 2.0);

@@ -32,8 +32,9 @@ fn player_steps_2d_scene_bodies_and_releases_the_world_at_stop() {
         },
     ));
     let sensor = player.world_mut().spawn((
-        Transform::from_xyz(0.0, 0.5, 0.0),
+        Transform::from_xyz(0.0, -0.5, 0.0),
         Collider2d {
+            offset: Vec2::Y,
             half_extents: Vec2::splat(0.25),
             sensor: true,
             ..Collider2d::default()

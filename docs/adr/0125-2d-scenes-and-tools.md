@@ -1273,7 +1273,13 @@ motion. Both components use the scene grammar.
 Body2d.motion = Dynamic
 Collider2d.shape = Box
 Collider2d.half_extents = (0.5, 0.5)
+Collider2d.offset = (0.0, -0.25)
 ```
+
+The offset translates just the collider in the entity's local XY plane.
+It follows the entity's rotation and scale, including its parents' transforms.
+The default is zero for older scenes. A change to the offset updates the Box2D
+shape at the next fixed step.
 
 The player creates a `ScenePhysics2d` when a collider first reaches the fixed tick.
 It steps the Box2D world after the game hook. Dynamic motion updates XY and the
@@ -1306,7 +1312,7 @@ a sensor overlap. If the other entity despawned, the surviving script receives
 
 ## Luau 2D queries in E13-5
 
-`physics2d.raycast`, `cast` and `overlap` use the scene's Box2D world. Casts return
+`physics2d.raycast`, `cast` and `overlap` query the scene's solid Box2D shapes. Casts return
 the scene entity, XY point and normal, and distance. Overlap yields each scene
 entity once. `physics2d.filter` takes layer indices and an optional entity to
 skip. Shape queries take a box, circle or capsule and a rotation in radians.

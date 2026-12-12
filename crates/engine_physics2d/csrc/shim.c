@@ -88,25 +88,25 @@ static b2ShapeDef shape_def(float density, float friction, float restitution, in
 	return def;
 }
 
-uint64_t e2d_body_add_box(uint64_t body, float hx, float hy, float density, float friction, float restitution, int layer, int sensor)
+uint64_t e2d_body_add_box(uint64_t body, float x, float y, float hx, float hy, float density, float friction, float restitution, int layer, int sensor)
 {
 	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
-	b2Polygon box = b2MakeBox(hx, hy);
+	b2Polygon box = b2MakeOffsetBox(hx, hy, (b2Vec2){x, y}, (b2Rot){1.0f, 0.0f});
 	return b2StoreShapeId(b2CreatePolygonShape(body_from_u64(body), &def, &box));
 }
 
-uint64_t e2d_body_add_circle(uint64_t body, float radius, float density, float friction, float restitution, int layer, int sensor)
+uint64_t e2d_body_add_circle(uint64_t body, float x, float y, float radius, float density, float friction, float restitution, int layer, int sensor)
 {
 	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
-	b2Circle circle = {{0.0f, 0.0f}, radius};
+	b2Circle circle = {{x, y}, radius};
 	return b2StoreShapeId(b2CreateCircleShape(body_from_u64(body), &def, &circle));
 }
 
-// A capsule along the body's y axis: the segment from (0, -half_length) to (0, half_length).
-uint64_t e2d_body_add_capsule(uint64_t body, float half_length, float radius, float density, float friction, float restitution, int layer, int sensor)
+// A capsule centred at (x, y) along the body's y axis.
+uint64_t e2d_body_add_capsule(uint64_t body, float x, float y, float half_length, float radius, float density, float friction, float restitution, int layer, int sensor)
 {
 	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);
-	b2Capsule capsule = {{0.0f, -half_length}, {0.0f, half_length}, radius};
+	b2Capsule capsule = {{x, y - half_length}, {x, y + half_length}, radius};
 	return b2StoreShapeId(b2CreateCapsuleShape(body_from_u64(body), &def, &capsule));
 }
 

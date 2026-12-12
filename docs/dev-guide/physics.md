@@ -556,7 +556,13 @@ kept as you left it; when its mesh changes, the editor tells you.
 
 ## 12. 2D physics
 
-2D games use `engine_physics2d`, a small layer over Box2D v3:
+In a scene, add `Collider2d` for a box, circle, capsule or convex polygon in XY.
+Use `Body2d` to give it dynamic or kinematic motion. `Collider2d.offset` moves the
+shape relative to the entity's pivot and follows the entity's rotation and scale.
+It works for sensors too. Luau scripts can read or change the offset and query the
+world through `physics2d`. See [Scripting](scripting.md#the-libraries).
+
+Rust games can use `engine_physics2d`, a small layer over Box2D v3.
 
 ```rust
 use engine_core::math::Vec2;

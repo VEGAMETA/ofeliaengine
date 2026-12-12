@@ -43,6 +43,8 @@ mod ffi {
         pub(crate) fn e2d_body_valid(body: u64) -> i32;
         pub(crate) fn e2d_body_add_box(
             body: u64,
+            x: f32,
+            y: f32,
             hx: f32,
             hy: f32,
             density: f32,
@@ -53,6 +55,8 @@ mod ffi {
         ) -> u64;
         pub(crate) fn e2d_body_add_circle(
             body: u64,
+            x: f32,
+            y: f32,
             radius: f32,
             density: f32,
             friction: f32,
@@ -62,6 +66,8 @@ mod ffi {
         ) -> u64;
         pub(crate) fn e2d_body_add_capsule(
             body: u64,
+            x: f32,
+            y: f32,
             half_length: f32,
             radius: f32,
             density: f32,
@@ -502,7 +508,23 @@ impl World2d {
         material: Material,
         layer: u8,
     ) -> Result<(), Physics2dError> {
-        self.add_primitive(body, shape, material, layer, false)
+        self.add_shape_at(body, shape, Vec2::ZERO, material, layer)
+    }
+
+    /// Attaches a shape centred at `center` in body space on the query layer.
+    ///
+    /// # Errors
+    ///
+    /// The body, layer, shape or centre is invalid.
+    pub fn add_shape_at(
+        &mut self,
+        body: BodyId,
+        shape: Shape,
+        center: Vec2,
+        material: Material,
+        layer: u8,
+    ) -> Result<(), Physics2dError> {
+        self.add_primitive(body, shape, center, material, layer, false)
             .map(|_| ())
     }
 
@@ -517,17 +539,33 @@ impl World2d {
         shape: Shape,
         layer: u8,
     ) -> Result<ShapeId, Physics2dError> {
+        self.add_sensor_at(body, shape, Vec2::ZERO, layer)
+    }
+
+    /// Adds a massless sensor centred at `center` in body space on the query layer.
+    ///
+    /// # Errors
+    ///
+    /// The body, layer, shape or centre is invalid.
+    pub fn add_sensor_at(
+        &mut self,
+        body: BodyId,
+        shape: Shape,
+        center: Vec2,
+        layer: u8,
+    ) -> Result<ShapeId, Physics2dError> {
         let material = Material {
             density: 0.0,
             ..Material::default()
         };
-        self.add_primitive(body, shape, material, layer, true)
+        self.add_primitive(body, shape, center, material, layer, true)
     }
 
     fn add_primitive(
         &mut self,
         body: BodyId,
         shape: Shape,
+        center: Vec2,
         material: Material,
         layer: u8,
         sensor: bool,
@@ -542,19 +580,42 @@ impl World2d {
             restitution,
         } = material;
         let (kind, a, b) = shape.raw().ok_or(Physics2dError::InvalidShape)?;
+        if !center.is_finite() {
+            return Err(Physics2dError::InvalidShape);
+        }
+        let [x, y] = center.to_array();
         let layer = i32::from(layer);
         let sensor = i32::from(sensor);
-        // SAFETY: the body is valid; the dimensions are positive (checked by `raw`).
+        // SAFETY: the body, local centre and dimensions were checked above.
         let shape = unsafe {
             match kind {
-                0 => {
-                    ffi::e2d_body_add_circle(raw, a, density, friction, restitution, layer, sensor)
-                }
-                1 => {
-                    ffi::e2d_body_add_box(raw, a, b, density, friction, restitution, layer, sensor)
-                }
+                0 => ffi::e2d_body_add_circle(
+                    raw,
+                    x,
+                    y,
+                    a,
+                    density,
+                    friction,
+                    restitution,
+                    layer,
+                    sensor,
+                ),
+                1 => ffi::e2d_body_add_box(
+                    raw,
+                    x,
+                    y,
+                    a,
+                    b,
+                    density,
+                    friction,
+                    restitution,
+                    layer,
+                    sensor,
+                ),
                 _ => ffi::e2d_body_add_capsule(
                     raw,
+                    x,
+                    y,
                     a,
                     b,
                     density,
