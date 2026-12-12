@@ -60,6 +60,9 @@ const NOTICES: &str = include_str!("../../../THIRD_PARTY_NOTICES.md");
 /// by path and what the player reads by folder (the sounds go as a pack instead).
 const ALWAYS_FOLDERS: [&str; 2] = ["scripts", "loc"];
 
+/// Project settings are read by the player and travel with every build.
+const PROJECT_SETTINGS: &str = "settings";
+
 /// The game's sounds folder, the sound pack made of it in `data/`, and its compression
 /// level (`ofeliaengine sounds build`'s).
 const SOUNDS: &str = "sounds";
@@ -67,9 +70,9 @@ const SOUND_PACK: &str = "sounds.pack";
 const SOUND_LEVEL: i32 = 19;
 
 /// Files never read for the assets they name: they are not text.
-const BINARY: [&str; 18] = [
+const BINARY: [&str; 19] = [
     "png", "jpg", "jpeg", "ktx2", "dds", "bin", "glb", "wav", "ogg", "opus", "flac", "webm", "ttf",
-    "otf", "pack", "exe", "aseprite", "ase",
+    "otf", "pack", "exe", "aseprite", "ase", "navmesh",
 ];
 
 /// The largest file read for the assets it names.
@@ -287,7 +290,11 @@ pub fn plan(root: &Path, file: &BuildFile) -> Plan {
     {
         queue.push_back((normal(scene), String::from(BUILD_FILE)));
     }
-    for always in &file.always {
+    let settings = root
+        .join(PROJECT_SETTINGS)
+        .is_dir()
+        .then_some(PROJECT_SETTINGS);
+    for always in file.always.iter().map(String::as_str).chain(settings) {
         let path = normal(always);
         let full = root.join(&path);
         if full.is_dir() {
@@ -316,6 +323,12 @@ pub fn plan(root: &Path, file: &BuildFile) -> Plan {
             plan.files.insert(meta);
         }
         let ext = extension(&path);
+        if ext == "scene" {
+            let navigation = engine_assets::navigation::scene_navigation_path(Path::new(&path));
+            if root.join(&navigation).is_file() {
+                queue.push_back((normal(&navigation.to_string_lossy()), path.clone()));
+            }
+        }
         if BINARY.contains(&ext.as_str()) {
             continue;
         }
@@ -1082,8 +1095,13 @@ mod tests {
         let root = project("plan");
         game(&root);
         write(&root, "sounds/door.wav", "RIFF");
+        write(&root, "scenes/main.navmesh", "navigation");
+        write(&root, "unused/other.navmesh", "unused navigation");
         let mut file = BuildFile::for_game(&root, "My game", "scenes/main.scene");
         assert_eq!(file.always, ["scripts"], "the sounds go as a pack");
+        // The game can acquire settings after its build file was created.
+        write(&root, "settings/input.settings", "[input version=1]");
+        write(&root, "settings/physics.settings", "[physics version=1]");
         let plan = plan(&root, &file);
         let files: Vec<&str> = plan.files.iter().map(String::as_str).collect();
         assert_eq!(
@@ -1093,8 +1111,11 @@ mod tests {
                 "models/fox.bin",
                 "models/fox.gltf",
                 "models/fur coat.png",
+                "scenes/main.navmesh",
                 "scenes/main.scene",
                 "scripts/door.luau",
+                "settings/input.settings",
+                "settings/physics.settings",
                 "textures/paint.png",
                 "textures/paint.png.meta",
             ]

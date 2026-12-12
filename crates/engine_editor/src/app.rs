@@ -82,7 +82,7 @@ use crate::shell::{
     BreakOptionsView, CODE_LINE, CODE_TEXT, CodeRun, CodeSide, CodeView, Field, FieldAction,
     FieldEvent, FileItem, FileKind, MarkKind, MarkLook, MenuEntry, MenuItem, OpenFile, OutlineRow,
     Palette, PaletteAction, PaletteRow, PaletteView, Section, ShellModel, ShellResponse, Token,
-    TreeItem, Widget, build, dismissed,
+    TreeItem, Widget, dismissed,
 };
 use crate::snap::{Quantity, Snapping};
 use crate::sound_handles::{Shape, SoundChange, SoundDrag, SoundHandle, SoundHandles};
@@ -1124,6 +1124,7 @@ struct CommandIds {
     undo: CommandId,
     redo: CommandId,
     save: CommandId,
+    project_settings: CommandId,
     /// Scenes in tabs (E5-5a): open, new, close, reopen, the next and previous tab.
     open_scene: CommandId,
     open_script: CommandId,
@@ -1377,6 +1378,7 @@ fn commands() -> (Commands, CommandIds) {
         undo: c.register("edit.undo", "Edit", "Undo"),
         redo: c.register("edit.redo", "Edit", "Redo"),
         save: c.register("file.save", "File", "Save Scene"),
+        project_settings: c.register("project.settings", "Project", "Settings…"),
         open_scene: c.register("file.open", "File", "Open Scene…"),
         open_script: c.register("file.open_script", "File", "Open Script…"),
         code_find: c.register("code.find", "Code", "Find"),
@@ -3409,6 +3411,7 @@ struct Editor {
     /// in pixels, its bar's line, and a pan being dragged.
     sheets: Vec<crate::sheet::SheetDoc>,
     active_sheet: Option<usize>,
+    project_settings: Option<Box<crate::project_input::ProjectSettings>>,
     sheet_rect: Option<[u32; 4]>,
     sheet_status: String,
     sheet_labels: Vec<String>,
@@ -4079,9 +4082,11 @@ struct Editor {
     /// The entities [`Self::sprite_outline`] walks, kept between frames.
     sprite_stack: Vec<Entity>,
     cameras_q: Option<QueryState<(Entity, &'static Camera, &'static GlobalTransform)>>,
-    nav_key: BlockoutKey,
+    nav_settings: Option<crate::navigation::Agent>,
+    nav_brushes: BlockoutKey,
+    nav_key: Option<NavBakeKey>,
     nav_job: Option<std::sync::mpsc::Receiver<Result<NavBaked, String>>>,
-    nav_changed: Option<(Instant, BlockoutKey)>,
+    nav_changed: Option<(Instant, NavBakeKey)>,
     /// The bakes' own workers, made with the first: the player's pool keeps its frames.
     nav_pool: Option<std::sync::Arc<engine_core::jobs::ThreadPool>>,
     /// A brush being drawn (B, Shift+B), and its brush once it has a size, as last made.
@@ -4641,6 +4646,10 @@ impl Editor {
         let (commands, ids) = commands();
         let (keymap, shortcuts) = keymap(&ids, KeyPreset::default());
         let thumbnails = Thumbnails::new(&root);
+        let nav_settings = crate::navigation::load(&root).unwrap_or_else(|error| {
+            log::warn!(target: "engine_editor", "{error}");
+            None
+        });
         Ok(Self {
             ui,
             text: UiText::new()?,
@@ -4682,6 +4691,7 @@ impl Editor {
             graph_rect: None,
             sheets: Vec::new(),
             active_sheet: None,
+            project_settings: None,
             sheet_rect: None,
             sheet_status: String::new(),
             sheet_labels: Vec::new(),
@@ -5046,7 +5056,9 @@ impl Editor {
             sprite_outline: Default::default(),
             sprite_stack: Vec::new(),
             cameras_q: None,
-            nav_key: Vec::new(),
+            nav_settings,
+            nav_brushes: Vec::new(),
+            nav_key: None,
             nav_job: None,
             nav_changed: None,
             nav_pool: None,
@@ -5192,6 +5204,11 @@ impl Editor {
                 WindowEventKind::Focused(false) => self.set_game_mouse(false),
                 _ => {}
             }
+        }
+        if let Some(page) = self.project_settings.as_mut().filter(|p| p.active)
+            && page.event(&event.kind)
+        {
+            return;
         }
         let input = &mut self.input;
         match event.kind {
@@ -5373,6 +5390,9 @@ impl Editor {
     /// The frame's editing (see [`Self::update`]).
     #[allow(clippy::too_many_lines)]
     fn update_frame(&mut self, world: &mut World) {
+        if let Some(page) = self.project_settings.as_mut().filter(|p| p.active) {
+            page.poll();
+        }
         // The frame's time, for flying: at most a tenth of a second, so a stall does not
         // throw the camera.
         let now = Instant::now();
@@ -7884,7 +7904,12 @@ impl Editor {
             }
         }
         self.ui.begin_frame(self.input.ui_input(scale), logical);
-        let response = build(&mut self.ui, &model, &self.palette);
+        let (response, project_edit) = crate::shell::build_with_project(
+            &mut self.ui,
+            &model,
+            &self.palette,
+            self.project_settings.as_deref(),
+        );
         self.ui.end_frame(&mut self.text);
         // The lists' rooms, for the next frame (the sections first: they borrow the
         // fields).
@@ -7927,6 +7952,12 @@ impl Editor {
         self.code_rect = (response.code != 0)
             .then(|| self.ui.rect_of(response.code))
             .flatten();
+        if let Some(edit) = project_edit.field {
+            self.project_settings_edit(edit);
+        }
+        if let Some(edit) = project_edit.button {
+            self.project_settings_edit(edit);
+        }
 
         if let Some(i) = response.tool {
             self.active_tool = i;
@@ -8969,9 +9000,17 @@ impl Editor {
                         .contains(&id)))
                 && (!coding || self.editor_command(id))
                 && (self.active_graph.is_none() || self.graph_command(id))
+                && (!self.project_settings_active()
+                    || self.editor_command(id)
+                    || id == self.ids.undo
+                    || id == self.ids.redo)
             {
                 self.run(world, id);
             }
+        }
+        if self.project_settings_active() {
+            self.input.next_frame();
+            return;
         }
         // An image's sheet covers the viewport (ADR 0125's E13-2c): its pointer and keys,
         // none of the viewport's tools.
@@ -13671,6 +13710,7 @@ impl Editor {
     /// place. A tab with nothing unsaved whose file changed on disk is read again. Not
     /// while playing.
     fn show_tab(&mut self, world: &mut World, index: usize) {
+        self.hide_project_settings();
         let active = self.active_tab();
         if index == active || index >= self.tabs.len() {
             return;
@@ -13752,6 +13792,7 @@ impl Editor {
         let ids = &self.ids;
         [
             ids.save,
+            ids.project_settings,
             ids.open_scene,
             ids.open_script,
             ids.new_scene,
@@ -14949,11 +14990,59 @@ impl Editor {
         self.write_session(world);
     }
 
+    fn project_settings_active(&self) -> bool {
+        self.project_settings
+            .as_ref()
+            .is_some_and(|page| page.active)
+    }
+
+    fn hide_project_settings(&mut self) {
+        if let Some(page) = &mut self.project_settings {
+            page.hide();
+        }
+    }
+
+    fn show_project_settings(&mut self) {
+        if let Some(page) = &mut self.project_settings {
+            if !page.opened {
+                page.edit(crate::project_input::Edit::Reload, "");
+                page.physics.edit(crate::project_physics::Edit::Reload, "");
+                page.navigation.edit(crate::navigation::Edit::Reload, "");
+                page.lighting.edit(crate::lighting::Edit::Reload, "");
+            }
+            page.opened = true;
+            page.active = true;
+        } else {
+            self.project_settings = Some(Box::new(crate::project_input::ProjectSettings::open(
+                &self.root,
+            )));
+        }
+        self.active_script = None;
+        self.active_graph = None;
+        self.active_sheet = None;
+        self.code_focus = false;
+        self.view_rect = None;
+    }
+
+    fn project_settings_edit(&mut self, edit: crate::project_input::Edit) {
+        use crate::project_input::Edit;
+        if edit == Edit::Show {
+            self.show_project_settings();
+        } else if let Some(page) = &mut self.project_settings {
+            if edit == Edit::Close {
+                page.close();
+            } else if page.active {
+                page.edit(edit, self.ui.edited_text());
+            }
+        }
+    }
+
     /// Shows script tab `k`: its code where the viewport is, the keys to it.
     fn show_script(&mut self, world: &World, k: usize) {
         if k >= self.scripts.len() {
             return;
         }
+        self.hide_project_settings();
         self.active_script = Some(k);
         self.active_graph = None;
         self.active_sheet = None;
@@ -14981,6 +15070,7 @@ impl Editor {
         if k >= self.sheets.len() {
             return;
         }
+        self.hide_project_settings();
         self.active_script = None;
         self.active_graph = None;
         self.active_sheet = Some(k);
@@ -15615,6 +15705,7 @@ impl Editor {
         if g >= self.graphs.len() {
             return;
         }
+        self.hide_project_settings();
         self.active_script = None;
         self.active_sheet = None;
         self.active_graph = Some(g);
@@ -18955,7 +19046,7 @@ impl Editor {
         }
     }
 
-    /// "File: New Scene" (Ctrl+N): an empty untitled scene in a new tab; Ctrl+S names it.
+    /// "File: New Scene" (Ctrl+N): an untitled scene with the project's lighting defaults.
     fn new_scene(&mut self, world: &mut World) {
         self.active_script = None;
         self.active_graph = None;
@@ -18967,15 +19058,24 @@ impl Editor {
             return;
         }
         let id = AssetId::new();
+        let lighting = match crate::lighting::new_scene(&self.root, id) {
+            Ok(text) => text,
+            Err(error) => {
+                self.say(format!("Lighting defaults: {error}"));
+                None
+            }
+        };
+        let saved_head = if lighting.is_some() { u64::MAX } else { 0 };
         let autosave = self.session.as_ref().map_or_else(PathBuf::new, |s| {
             s.dir.join(session::autosave_name(None, id))
         });
         let doc = Doc {
             path: None,
             id,
-            text: format!("[scene version={} id={id}]\n", engine_scene::VERSION),
+            text: lighting
+                .unwrap_or_else(|| format!("[scene version={} id={id}]\n", engine_scene::VERSION)),
             key: self.new_doc_key(),
-            saved_head: 0,
+            saved_head,
             base: None,
             autosave,
             autosaved: None,
@@ -19701,34 +19801,83 @@ impl Editor {
         }
     }
 
-    /// The navigation's frame (ADR 0110 E2b-4b): a bake's answer taken; a bake started in
-    /// the background once the brushes have stayed as they are for [`NAV_WAIT`] and no
-    /// gesture runs, from the visible surface of the brushes that collide, for a human-sized
-    /// agent (`BakeSettings::default`).
-    fn navigation_frame(&mut self, blockout: &engine_app::Blockout, world: &World) {
-        let key = blockout_key(blockout, world);
-        if key != self.nav_key && self.nav_changed.as_ref().is_none_or(|(_, k)| *k != key) {
-            self.nav_changed = Some((Instant::now(), key));
-        }
+    /// Previews navigation while editing and bakes saved scenes for Play and builds.
+    fn navigation_frame(&mut self, player: &mut Player) {
+        let head = self.history.head_of(self.doc_key);
+        let source = self
+            .session
+            .as_ref()
+            .filter(|s| {
+                self.nav_settings.is_some_and(|settings| settings.enabled)
+                    && self.scene_path.is_some()
+                    && head == self.saved_head
+                    && !s.conflict
+            })
+            .and_then(|s| s.base);
+        let active = self.play.is_none() && (self.show_nav || source.is_some());
+        let key = active.then(|| {
+            fill_blockout_key(&mut self.nav_brushes, player.blockout(), player.world());
+            NavBakeKey {
+                doc: self.doc_key,
+                head,
+                source,
+                brushes: core::mem::take(&mut self.nav_brushes),
+                colliders: player.assets().collider_epoch(),
+                settings: self.nav_settings.map_or_else(
+                    engine_nav::BakeSettings::default,
+                    crate::navigation::Agent::bake_settings,
+                ),
+            }
+        });
+        let current = key.is_some() && key == self.nav_key;
         if let Some(job) = &self.nav_job {
             match job.try_recv() {
                 Ok(Ok(baked)) => {
                     self.nav_job = None;
-                    let tiles = if baked.tiles == 1 { "tile" } else { "tiles" };
-                    self.say(format!(
-                        "Navigation: {} {tiles} from {} triangles in {:.0} ms",
-                        baked.tiles, baked.triangles, baked.ms
-                    ));
-                    self.nav_edges = baked.edges;
-                    self.nav_lines = nav_lines(&self.nav_edges);
+                    if current {
+                        if let Err(error) = baked.saved {
+                            self.say(format!("Navigation not saved: {error}"));
+                        } else {
+                            let tiles = if baked.tiles == 1 { "tile" } else { "tiles" };
+                            self.say(format!(
+                                "Navigation: {} {tiles} from {} triangles in {:.0} ms",
+                                baked.tiles, baked.triangles, baked.ms
+                            ));
+                        }
+                        self.nav_edges = baked.edges;
+                        self.nav_lines = nav_lines(&self.nav_edges);
+                    }
                 }
                 Ok(Err(e)) => {
                     self.nav_job = None;
-                    self.say(format!("Navigation not baked: {e}"));
+                    if current {
+                        self.say(format!("Navigation not baked: {e}"));
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.nav_job = None,
             }
+        }
+        let Some(key) = key else {
+            self.nav_changed = None;
+            self.nav_key = None;
+            self.nav_edges.clear();
+            for lines in &mut self.nav_lines {
+                lines.clear();
+            }
+            return;
+        };
+        if current {
+            self.nav_changed = None;
+            self.nav_brushes = key.brushes;
+            return;
+        }
+        if self.nav_changed.as_ref().is_none_or(|(_, k)| *k != key) {
+            if let Some((_, stale)) = self.nav_changed.replace((Instant::now(), key)) {
+                self.nav_brushes = stale.brushes;
+            }
+        } else {
+            self.nav_brushes = key.brushes;
         }
         let due = self
             .nav_changed
@@ -19740,7 +19889,43 @@ impl Editor {
         let Some((_, key)) = self.nav_changed.take() else {
             return;
         };
-        self.nav_key = key;
+        let models = self
+            .model_query
+            .get_or_insert_with(|| QueryState::new(player.world_mut()));
+        let world = player.world();
+        let mut places: ModelKey = models
+            .iter_readonly(world)
+            .filter(|&(e, m, _)| {
+                !is_off(world, e)
+                    && !world
+                        .parent(e)
+                        .and_then(|p| world.get::<BrushGroup>(p))
+                        .is_some_and(|g| g.is_baked() && g.baked.file == m.mesh.file)
+            })
+            .map(|(e, m, g)| (e, m.mesh, g.0.to_cols_array()))
+            .collect();
+        places.sort_unstable_by_key(|&(e, _, _)| e.to_bits());
+        let mut geometry = Vec::new();
+        for (_, mesh, place) in places {
+            match player.assets_mut().collider(mesh) {
+                ColliderState::Made(model) => {
+                    if !model.sensor && model.motion == engine_assets::colliders::Motion::Static {
+                        geometry.push((model, Affine3A::from_cols_array(&place)));
+                    }
+                }
+                ColliderState::Coming => {
+                    self.nav_changed = Some((Instant::now(), key));
+                    return;
+                }
+                ColliderState::None => {}
+            }
+        }
+        let source = key
+            .source
+            .zip(self.scene_path.as_deref())
+            .map(|(base, path)| (self.root.join(path), base.hash));
+        let settings = key.settings;
+        self.nav_key = Some(key);
         // Half the cores, at most four: 400 rooms (357 tiles) bake in 0.15 s on four
         // workers, 0.61 s on one (`engine_nav` tests, ADR 0110).
         let pool = match &self.nav_pool {
@@ -19766,24 +19951,39 @@ impl Editor {
             }
         };
         let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
-        blockout.surface_triangles(world, &mut vertices, &mut triangles);
+        player
+            .blockout()
+            .surface_triangles(player.world(), &mut vertices, &mut triangles);
         let (send, answer) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name(String::from("ofelia-navigation-bake"))
             .spawn(move || {
                 let start = Instant::now();
-                let settings = engine_nav::BakeSettings::default();
+                for (model, place) in geometry {
+                    engine_assets::navigation::append_collider_triangles(
+                        &model.collider,
+                        place.into(),
+                        &mut vertices,
+                        &mut triangles,
+                    );
+                }
                 let result = pool
                     .install(|| engine_nav::bake(&vertices, &triangles, &settings, Some(&pool)))
                     .and_then(|data| {
                         let mesh = engine_nav::NavMesh::new(&data)?;
                         let mut edges = Vec::new();
                         mesh.edges(&mut edges);
+                        let saved = source.map_or(Ok(()), |(path, hash)| {
+                            engine_assets::navigation::write_scene_navigation(&path, hash, &data)
+                                .map(|_| ())
+                                .map_err(|error| format!("{}: {error}", path.display()))
+                        });
                         Ok(NavBaked {
                             edges,
                             tiles: data.tiles.len(),
                             triangles: triangles.len(),
                             ms: start.elapsed().as_secs_f64() * 1e3,
+                            saved,
                         })
                     })
                     .map_err(|e| e.to_string());
@@ -19984,6 +20184,23 @@ impl Editor {
     fn run(&mut self, world: &mut World, id: CommandId) {
         self.commands.ran(id);
         let ids = self.ids;
+        if id == ids.project_settings {
+            self.show_project_settings();
+            return;
+        }
+        if let Some(page) = self.project_settings.as_mut().filter(|page| page.active) {
+            if id == ids.undo || id == ids.redo {
+                page.history(id == ids.undo);
+                return;
+            }
+            if id == ids.close_scene {
+                page.close();
+                return;
+            }
+            if id == ids.save {
+                return;
+            }
+        }
         // The game's build (ADR 0126's G4), from any tab.
         if [
             ids.build_game,
@@ -20319,10 +20536,13 @@ impl Editor {
             // The scenes' tabs, then the scripts', then the graphs'.
             let scenes = self.tabs.len();
             let scripts = self.scripts.len();
-            let n = scenes + scripts + self.graphs.len();
+            let documents = scenes + scripts + self.graphs.len();
+            let n =
+                documents + usize::from(self.project_settings.as_ref().is_some_and(|p| p.opened));
             let at = match (self.active_script, self.active_graph) {
                 (Some(k), _) => scenes + k,
                 (None, Some(g)) => scenes + scripts + g,
+                (None, None) if self.project_settings_active() => documents,
                 (None, None) => self.active_tab(),
             };
             let to = if id == ids.next_tab {
@@ -20334,8 +20554,10 @@ impl Editor {
                 self.show_scene_tab(world, to);
             } else if to < scenes + scripts {
                 self.show_script(world, to - scenes);
-            } else {
+            } else if to < documents {
                 self.show_graph(world, to - scenes - scripts);
+            } else {
+                self.show_project_settings();
             }
         } else if id == ids.save || id == ids.save_over_disk {
             let conflict = self.session.as_ref().is_some_and(|s| s.conflict);
@@ -20592,9 +20814,8 @@ impl Editor {
             self.pick_step(world, k);
         } else if id == ids.navigation {
             self.show_nav = !self.show_nav;
-            self.nav_key.clear();
             self.say(String::from(if self.show_nav {
-                "Navigation shown: where an agent 1.8 m tall walks, baked a moment after each edit"
+                "Navigation shown: updated a moment after each edit"
             } else {
                 "Navigation hidden"
             }));
@@ -21133,6 +21354,10 @@ impl Editor {
             return;
         }
         self.assets_changed = None;
+        match crate::navigation::load(&self.root) {
+            Ok(settings) => self.nav_settings = settings,
+            Err(error) => log::warn!(target: "engine_editor", "{error}"),
+        }
         let report = self.asset_db.scan();
         if report.read == 0 && report.gone == 0 {
             return;
@@ -30116,9 +30341,23 @@ impl<G> EditorGame<G> {
         if self.game.is_some() || self.shared.borrow().play.is_some() {
             return;
         }
+        if let Err(error) = player.reload_project_input() {
+            self.shared.borrow_mut().say(error);
+        }
+        if let Err(error) = player.reload_project_physics() {
+            self.shared.borrow_mut().say(error.to_string());
+        }
         let asked = Instant::now();
+        if let Some(scene) = self.scene_path() {
+            if let Err(error) = player.load_scene_navigation(scene) {
+                self.shared.borrow_mut().say(error.to_string());
+            }
+        } else {
+            player.clear_scene_navigation();
+        }
         {
             let mut shared = self.shared.borrow_mut();
+            shared.hide_project_settings();
             // The scene as it is goes to the session first, as before a restart.
             shared.save_session(player.world_mut());
             let playing = shared.prepare_play(player.world_mut(), from_here);
@@ -30838,6 +31077,7 @@ impl<G> EditorGame<G> {
         for doc in &mut shared.sheets {
             doc.image = player.sprite_texture(engine_scene::AssetRef::file(doc.id));
         }
+        shared.navigation_frame(player);
         // The newest pick's entity, and what to outline (ADR 0109), through the
         // extraction's slots.
         let runtime = player.runtime();
@@ -30845,15 +31085,6 @@ impl<G> EditorGame<G> {
         if let Some(group) = shared.export_group.take() {
             let message = shared.export(player.blockout(), &runtime.world, group);
             shared.say(message);
-        }
-        // The navigation's overlay (E2b-4b): baked in the background a moment after the
-        // brushes last changed.
-        if shared.show_nav {
-            shared.navigation_frame(player.blockout(), &runtime.world);
-        } else {
-            shared.nav_edges.clear();
-            shared.nav_lines = Default::default();
-            shared.nav_key.clear();
         }
         // The colliders' overlay (ADR 0110 E2b-4): the edges again when a group changed.
         if shared.show_colliders {
@@ -31417,7 +31648,12 @@ impl<G> EditorGame<G> {
 
     /// The navigation mesh's edges the overlay shows now (View: Navigation): for tests.
     pub fn navigation_edges(&self) -> Vec<(Vec3, Vec3, bool)> {
-        self.shared.borrow().nav_edges.clone()
+        let shared = self.shared.borrow();
+        if shared.show_nav {
+            shared.nav_edges.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     /// The entity under the pointer in the viewport, as the newest pick saw it (ADR 0109).
@@ -32365,17 +32601,20 @@ const MOTION_COLORS: [[f32; 4]; 4] = [
 /// What the blockout's groups are now. Colliders and the navigation are made again when it
 /// changes.
 fn blockout_key(blockout: &engine_app::Blockout, world: &World) -> BlockoutKey {
-    let mut key: BlockoutKey = blockout
-        .groups()
-        .map(|(g, epoch)| {
-            let placed = world
-                .get::<GlobalTransform>(g)
-                .map_or(Affine3A::IDENTITY, |t| t.0);
-            (g, epoch, placed.to_cols_array())
-        })
-        .collect();
-    key.sort_unstable_by_key(|k| k.0.to_bits());
+    let mut key = Vec::new();
+    fill_blockout_key(&mut key, blockout, world);
     key
+}
+
+fn fill_blockout_key(key: &mut BlockoutKey, blockout: &engine_app::Blockout, world: &World) {
+    key.clear();
+    key.extend(blockout.groups().map(|(g, epoch)| {
+        let placed = world
+            .get::<GlobalTransform>(g)
+            .map_or(Affine3A::IDENTITY, |t| t.0);
+        (g, epoch, placed.to_cols_array())
+    }));
+    key.sort_unstable_by_key(|k| k.0.to_bits());
 }
 
 /// How long the project's folder stays quiet before a change is scanned (a save writes a
@@ -33449,6 +33688,16 @@ fn baked_models(world: &World, group: Entity, files: &[AssetId]) -> Vec<Entity> 
         .collect()
 }
 
+#[derive(PartialEq)]
+struct NavBakeKey {
+    doc: u32,
+    head: u64,
+    source: Option<Base>,
+    brushes: BlockoutKey,
+    colliders: u64,
+    settings: engine_nav::BakeSettings,
+}
+
 /// A navigation mesh baked in the background: its edges (ends, a boundary or not), how
 /// many tiles, from how many triangles, in how long.
 #[derive(Debug)]
@@ -33457,6 +33706,7 @@ struct NavBaked {
     tiles: usize,
     triangles: usize,
     ms: f64,
+    saved: Result<(), String>,
 }
 
 /// How long the brushes stay as they are before their navigation is baked again.
@@ -33975,7 +34225,6 @@ impl Overlay for EditorOverlay {
                 // world, tested against the scene's depth, so a line on a surface never
                 // flickers against it and one behind a wall is faint.
                 if !editor.game_view() {
-                    // Empty when hidden.
                     let [boundary, inner] = &editor.nav_lines;
                     let [statics, dynamics, kinematics, sensors] = &editor.model_lines;
                     let [selected_bones, other_bones] = &editor.skeleton_lines;
@@ -33995,12 +34244,12 @@ impl Overlay for EditorOverlay {
                         models(kinematics, 2),
                         models(sensors, 3),
                         LineBatch {
-                            lines: boundary,
+                            lines: if editor.show_nav { boundary } else { &[] },
                             color: [0.35, 1.0, 0.45, 0.9],
                             hidden: 0.25,
                         },
                         LineBatch {
-                            lines: inner,
+                            lines: if editor.show_nav { inner } else { &[] },
                             color: [0.35, 1.0, 0.45, 0.3],
                             hidden: 0.1,
                         },
@@ -34544,6 +34793,150 @@ mod tests {
         ed.update(world);
         mouse(ed, at, Some(false));
         ed.update(world);
+    }
+
+    #[test]
+    fn project_input_tab_captures_a_chord_and_undoes_the_file_edit() {
+        use engine_app::project_settings::InputSettings;
+
+        let dir = folder("project-input-page");
+        let mut world = World::new();
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            Some(PathBuf::from("main.scene")),
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.run(&mut world, ed.ids.project_settings);
+        ed.update(&mut world);
+        assert!(ed.project_settings_active());
+        assert_eq!(texts(&ed, "Project Settings").len(), 1);
+        for label in ["+ Context", "+ Action", "Listen"] {
+            // The clicks apply after layout. Draw the new list before locating its controls.
+            ed.update(&mut world);
+            let buttons = texts(&ed, label);
+            let r = buttons.first().unwrap_or_else(|| {
+                let frame = ed.ui.last_frame();
+                let drawn: Vec<_> = frame
+                    .commands
+                    .iter()
+                    .filter_map(|command| match command {
+                        DrawCmd::Text { range, .. } => Some(&frame.text[range.clone()]),
+                        _ => None,
+                    })
+                    .collect();
+                panic!("missing {label} in {drawn:?}");
+            });
+            click(
+                &mut ed,
+                &mut world,
+                [r.pos[0] + r.size[0] * 0.5, r.pos[1] + r.size[1] * 0.5],
+            );
+        }
+        assert!(
+            ed.project_settings
+                .as_ref()
+                .unwrap()
+                .listen_hint()
+                .is_some()
+        );
+        key(&mut ed, 0x11, 0x1D, true); // Left Ctrl.
+        key(&mut ed, u16::from(b'K'), 0x25, true);
+        key(&mut ed, u16::from(b'K'), 0x25, false);
+        key(&mut ed, 0x11, 0x1D, false);
+        ed.update(&mut world);
+
+        let read = || InputSettings::load(&dir).unwrap().unwrap();
+        let settings = read();
+        assert!(settings.contexts.contains_key("context"));
+        assert_eq!(
+            settings.actions["action"].bindings["context"],
+            ["ControlLeft+KeyK"]
+        );
+        ed.run(&mut world, ed.ids.undo);
+        assert!(read().actions["action"].bindings.is_empty());
+        ed.run(&mut world, ed.ids.redo);
+        assert_eq!(read(), settings);
+
+        let path = dir.join(InputSettings::PATH);
+        let changed = settings.to_text(AssetId::new());
+        std::fs::write(&path, &changed).unwrap();
+        ed.run(&mut world, ed.ids.undo);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        assert!(
+            ed.project_settings
+                .as_ref()
+                .unwrap()
+                .error
+                .contains("changed on disk")
+        );
+        ed.run(&mut world, ed.ids.close_scene);
+        assert!(!ed.project_settings_active());
+        drop(ed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_physics_tab_edits_a_rate_and_a_collision_pair() {
+        use engine_app::project_settings::{InputSettings, PhysicsSettingsFile};
+
+        let dir = folder("project-physics-page");
+        let input_path = dir.join(InputSettings::PATH);
+        std::fs::create_dir_all(input_path.parent().unwrap()).unwrap();
+        std::fs::write(&input_path, "[invalid version=1]\n").unwrap();
+        let mut world = World::new();
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            Some(PathBuf::from("main.scene")),
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.run(&mut world, ed.ids.project_settings);
+        let click_label = |ed: &mut Editor, world: &mut World, label: &str| {
+            ed.update(world);
+            let r = texts(ed, label)
+                .into_iter()
+                .max_by(|a, b| a.pos[0].total_cmp(&b.pos[0]))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            click(
+                ed,
+                world,
+                [r.pos[0] + r.size[0] * 0.5, r.pos[1] + r.size[1] * 0.5],
+            );
+        };
+        click_label(&mut ed, &mut world, "Physics");
+        assert_eq!(
+            ed.project_settings.as_ref().unwrap().page,
+            crate::project_input::Page::Physics,
+        );
+        click_label(&mut ed, &mut world, "64");
+        chord(&mut ed, &mut world, &[CTRL, (0x41, 0x1E)]);
+        chars(&mut ed, "120");
+        chord(&mut ed, &mut world, &[ENTER]);
+        let read = || PhysicsSettingsFile::load(&dir).unwrap().unwrap();
+        assert_eq!(read().tick_hz, 120.0);
+        click_label(&mut ed, &mut world, "+ Layer");
+        assert_eq!(read().layers.len(), 3);
+        // The right-hand button edits the selected layer's row of the matrix.
+        click_label(&mut ed, &mut world, "Static");
+        assert_eq!(
+            read().world_settings().unwrap().collides,
+            [0b110, 0b011, 0b001]
+        );
+        ed.run(&mut world, ed.ids.undo);
+        assert_eq!(read().world_settings().unwrap().collides[2], 0);
+        ed.run(&mut world, ed.ids.redo);
+        assert_eq!(read().world_settings().unwrap().collides[2], 1);
+        assert_eq!(
+            std::fs::read_to_string(input_path).unwrap(),
+            "[invalid version=1]\n"
+        );
+        drop(ed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

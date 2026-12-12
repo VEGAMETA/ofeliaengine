@@ -200,6 +200,7 @@ pub struct ScenePhysics {
     bodies: Vec<BodyId>,
     /// The world's settings: the layers the scene's bodies name.
     settings: PhysicsSettings,
+    collision_steps: u32,
     /// The moving bodies with ids, for saves (made with the pack's bodies).
     saved: Option<engine_ecs::QueryState<(&'static RigidBody, &'static SceneId)>>,
     /// The blockout's bodies, by brush group (ADR 0110), and the groups seen by the last
@@ -269,6 +270,13 @@ const TOLERANCE: f32 = 1e-3;
 impl ScenePhysics {
     /// An empty world.
     pub fn new(settings: &PhysicsSettings) -> Result<Self, AppError> {
+        Self::with_collision_steps(settings, 1)
+    }
+
+    pub(crate) fn with_collision_steps(
+        settings: &PhysicsSettings,
+        collision_steps: u32,
+    ) -> Result<Self, AppError> {
         Ok(Self {
             physics: JoltBackend::new(settings).map_err(AppError::at("the physics world"))?,
             sync: None,
@@ -276,6 +284,7 @@ impl ScenePhysics {
             placed: HashMap::new(),
             bodies: Vec::new(),
             settings: settings.clone(),
+            collision_steps,
             saved: None,
             blockout: HashMap::new(),
             blockout_seen: Vec::new(),
@@ -303,6 +312,30 @@ impl ScenePhysics {
     /// The world's settings: the collision layers by name.
     pub fn settings(&self) -> &PhysicsSettings {
         &self.settings
+    }
+
+    /// The collision substeps run per fixed tick.
+    pub fn collision_steps(&self) -> u32 {
+        self.collision_steps
+    }
+
+    /// Applies changes that keep the world's collision filters and bodies valid.
+    pub(crate) fn update_project_settings(
+        &mut self,
+        settings: &PhysicsSettings,
+        collision_steps: u32,
+    ) -> bool {
+        if self.settings.layer_names != settings.layer_names
+            || self.settings.collides != settings.collides
+        {
+            return false;
+        }
+        if self.physics.gravity() != settings.gravity {
+            self.physics.set_gravity(settings.gravity);
+        }
+        self.settings.gravity = settings.gravity;
+        self.collision_steps = collision_steps;
+        true
     }
 
     /// The entity body `body` belongs to, as its user data names it (a model's, a brush
@@ -906,6 +939,13 @@ impl ScenePhysics {
         }
     }
 
+    /// Releases the model bodies and their ECS links before replacing a scene's world.
+    pub(crate) fn detach_models(&mut self, world: &mut World) {
+        for (entity, body) in std::mem::take(&mut self.models) {
+            self.drop_model_body(world, entity, body);
+        }
+    }
+
     /// The bodies of the scene's brushes and models in step ([`Self::sync_blockout`],
     /// [`Self::sync_models`]): one call from `Game::before_ticks`. Returns how many bodies
     /// it made.
@@ -1073,10 +1113,10 @@ impl ScenePhysics {
         engine_profiler::zone!("app::physics::step");
         self.steps += 1;
         let Some(sync) = self.sync.as_mut() else {
-            return self.physics.step(dt, 1);
+            return self.physics.step(dt, self.collision_steps);
         };
         sync.push(world, &mut self.physics, dt);
-        self.physics.step(dt, 1)?;
+        self.physics.step(dt, self.collision_steps)?;
         sync.pull(world, &self.physics);
         Ok(())
     }

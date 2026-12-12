@@ -62,7 +62,7 @@ pub use animator::{
 pub use camera::{Camera, CameraView, MainCamera, look_rotation};
 pub use engine_physics::ecs::FixedStep;
 pub use extract::{Derived, ExtractStats, MeshRenderer, RenderExtract, SceneSink};
-pub use lights::{LightExtract, PointLight, SpotLight, Sun};
+pub use lights::{LightExtract, PointLight, SceneEnvironment, SceneFog, SceneSky, SpotLight, Sun};
 pub use probes::{GiExtract, GiVolume, ProbeExtract, ProbeSink, ReflectionProbe};
 pub use runtime::{Driven, FrameStages, Runtime};
 pub use skinned::SkinnedMesh;

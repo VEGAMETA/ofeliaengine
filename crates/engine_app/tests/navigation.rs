@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 
+mod common;
+
 use engine_assets::colliders::cook_colliders;
 use engine_assets::import_gltf;
 use engine_assets::navigation::level_triangles;
@@ -67,4 +69,69 @@ fn sponza_bakes_and_paths_cross_its_courtyard() {
         path.iter()
             .all(|p| p.y.abs() < 0.5 && p.x >= lo.x && p.x <= hi.x)
     );
+}
+
+#[test]
+fn a_project_player_loads_its_start_scenes_baked_mesh() {
+    let id = engine_scene::AssetId::new();
+    let root = std::env::temp_dir().join(format!("ofelia-scene-navigation-{id}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let scene = root.join("level.scene");
+    let text = format!("[scene version=4 id={id}]\n");
+    std::fs::write(&scene, &text).unwrap();
+    let open = || {
+        common::player_with(|settings| {
+            settings.window = engine_app::Window::Offscreen {
+                width: 64,
+                height: 64,
+            };
+            settings.project = Some(root.clone());
+            settings.scene = Some("level.scene".into());
+        })
+    };
+    let Some((mut player, _)) = open() else {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    };
+    assert!(!player.load_navigation().unwrap());
+    let points = [
+        Vec3::new(-10.0, 0.0, -10.0),
+        Vec3::new(-10.0, 0.0, 10.0),
+        Vec3::new(10.0, 0.0, 10.0),
+        Vec3::new(10.0, 0.0, -10.0),
+    ];
+    let data = bake(
+        &points,
+        &[[0, 1, 2], [0, 2, 3]],
+        &BakeSettings::default(),
+        None,
+    )
+    .unwrap();
+    let hash = engine_core::hash::state_hash64(text.as_bytes());
+    assert!(
+        engine_assets::navigation::write_scene_navigation(&scene, hash, &data)
+            .unwrap()
+            .is_some()
+    );
+    assert!(player.load_navigation().unwrap());
+    let nav = player.world_mut().resource_mut::<NavMesh>().unwrap();
+    let mut corners = Vec::new();
+    assert_eq!(
+        nav.path(
+            Vec3::new(-8.0, 0.0, 0.0),
+            Vec3::new(8.0, 0.0, 0.0),
+            Vec3::ONE,
+            &mut corners
+        ),
+        PathStatus::Complete,
+    );
+    assert!(corners.len() >= 2);
+    drop(player);
+    let (mut player, _) = open().unwrap();
+    assert!(player.world().resource::<NavMesh>().is_some());
+    assert!(!player.load_scene_navigation("other.scene").unwrap());
+    assert!(!player.load_navigation().unwrap());
+    assert!(player.world().resource::<NavMesh>().is_none());
+    drop(player);
+    let _ = std::fs::remove_dir_all(&root);
 }

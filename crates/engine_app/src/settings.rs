@@ -153,7 +153,8 @@ pub struct PlayerSettings {
     /// (`Some(true)`), or straight into it (`Some(false)`); `None`: apart only when the
     /// swapchain presents across adapters (`engine_render::present`).
     pub present_apart: Option<bool>,
-    /// The simulation's fixed rate, ticks a second (ADR 0019: 64).
+    /// The simulation's fixed rate, ticks a second. The default of 64 lets
+    /// `settings/physics.settings` set the rate when the project supplies the physics world.
     pub tick_hz: f64,
     /// Where the pipeline cache is kept (ADR 0055): `None` for
     /// `%LOCALAPPDATA%\<title>\`; `Some(None)` keeps none.
@@ -195,7 +196,7 @@ pub struct PlayerSettings {
     /// it, the scene's models and brushes kept in step before the ticks, stepped after each
     /// tick, its bodies' entities interpolated each frame. Scripts query it
     /// (`physics.raycast`); sound travels through it when the game gives no acoustics.
-    /// `None` (the default): none.
+    /// `None` (the default): use the project's `settings/physics.settings` if present.
     pub physics: Option<engine_physics::PhysicsSettings>,
 }
 
@@ -288,6 +289,8 @@ impl PlayerSettings {
     }
 }
 
+pub(crate) const DEFAULT_TICK_HZ: f64 = 64.0;
+
 impl Default for PlayerSettings {
     fn default() -> Self {
         Self {
@@ -325,7 +328,7 @@ impl Default for PlayerSettings {
             video_decode: false,
             pipeline_statistics: false,
             present_apart: None,
-            tick_hz: 64.0,
+            tick_hz: DEFAULT_TICK_HZ,
             pipeline_cache: None,
             warm_up: true,
             process_setup: true,

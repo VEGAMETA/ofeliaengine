@@ -247,6 +247,34 @@ fn the_editor_draws_its_scene_in_the_viewport() {
         "the dock in scRGB: {value}, from SDR's {srgb_byte} ({} expected)",
         linear * 2.5
     );
+
+    let original_sky = player.environment_mut().sky();
+    let original_fog = player.environment_mut().fog();
+    std::fs::create_dir_all(dir.join("settings")).unwrap();
+    std::fs::write(
+        dir.join("settings/lighting.settings"),
+        "[lighting version=1]\nsky.zenith = (0.25, 0.1, 0.2)\nfog.density = 0.02\n",
+    )
+    .unwrap();
+    assert!(game.run_command(player.world_mut(), "file.new"));
+    editor_frame(&mut player, &mut game, &mut overlay);
+    assert!(game.unsaved());
+    assert_eq!(
+        player.environment_mut().sky().zenith,
+        Vec3::new(0.25, 0.1, 0.2)
+    );
+    assert_eq!(player.environment_mut().fog().unwrap().density, 0.02);
+    assert!(game.run_command(player.world_mut(), "file.save"));
+    let file = dir.join(game.scene_path().unwrap());
+    assert!(
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains("SceneEnvironment")
+    );
+    assert!(game.run_command(player.world_mut(), "file.close"));
+    editor_frame(&mut player, &mut game, &mut overlay);
+    assert_eq!(player.environment_mut().sky(), original_sky);
+    assert_eq!(player.environment_mut().fog(), original_fog);
     overlay.destroy(&mut player).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1250,6 +1278,12 @@ fn view_navigation_bakes_the_brushes_in_the_background() {
     let dir = std::env::temp_dir().join(format!("ofelia-editor-nav-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("settings")).unwrap();
+    std::fs::write(
+        dir.join("settings/navigation.settings"),
+        "[navigation version=1]\n",
+    )
+    .unwrap();
     let mut world = World::new();
     let group = world.spawn((
         SceneId::new(),
@@ -1323,10 +1357,21 @@ fn view_navigation_bakes_the_brushes_in_the_background() {
     let (mut game, mut overlay) =
         engine_editor::editor(&mut player, &settings, |_| Ok(NoGame)).unwrap();
     player.set_frame_time(Some(1.0 / 60.0));
-    for _ in 0..10 {
+    let scene = dir.join("main.scene");
+    game.begin_session(&mut player).unwrap();
+    let sidecar = engine_assets::navigation::scene_navigation_path(&scene);
+    let start = std::time::Instant::now();
+    while !sidecar.is_file() {
         editor_frame(&mut player, &mut game, &mut overlay);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
     assert!(game.navigation_edges().is_empty(), "off at first");
+    let saved = std::fs::read(&sidecar).unwrap();
+    assert!(game.run_command(player.world_mut(), "play.play"));
+    editor_frame(&mut player, &mut game, &mut overlay);
+    assert!(player.world().resource::<engine_nav::NavMesh>().is_some());
+    assert!(game.run_command(player.world_mut(), "play.stop"));
+    editor_frame(&mut player, &mut game, &mut overlay);
     assert!(game.run_command(player.world_mut(), "view.navigation"));
     // Frames until the bake answers (it waits 0.3 s after the brushes last changed).
     let baked =
@@ -1378,12 +1423,13 @@ fn view_navigation_bakes_the_brushes_in_the_background() {
     }
     // The wall moved 3 m along x: baked again, the boundaries follow it.
     let wall = engine_scene::find_named(player.world_mut(), "Wall").unwrap();
-    player
-        .world_mut()
-        .get_mut::<Transform>(wall)
-        .unwrap()
-        .translation
-        .x = 3.0;
+    game.set(
+        player.world_mut(),
+        wall,
+        "Transform.translation",
+        "(3, 0, -1)",
+    )
+    .unwrap();
     let before = edges;
     let start = std::time::Instant::now();
     let edges = loop {
@@ -1401,6 +1447,22 @@ fn view_navigation_bakes_the_brushes_in_the_background() {
         along(&edges, 2.3) && along(&edges, 3.7),
         "the boundaries moved with it"
     );
+    assert_eq!(std::fs::read(&sidecar).unwrap(), saved, "unsaved edit");
+    assert!(game.run_command(player.world_mut(), "file.save"));
+    let start = std::time::Instant::now();
+    while std::fs::read(&sidecar).unwrap() == saved {
+        editor_frame(&mut player, &mut game, &mut overlay);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+    assert!(game.run_command(player.world_mut(), "play.play"));
+    editor_frame(&mut player, &mut game, &mut overlay);
+    let mesh = player.world().resource::<engine_nav::NavMesh>().unwrap();
+    let mut play_edges = Vec::new();
+    mesh.edges(&mut play_edges);
+    assert!(along(&play_edges, 2.3) && along(&play_edges, 3.7));
+    assert!(game.run_command(player.world_mut(), "play.stop"));
+    editor_frame(&mut player, &mut game, &mut overlay);
+    game.end_session(player.world_mut());
     overlay.destroy(&mut player).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

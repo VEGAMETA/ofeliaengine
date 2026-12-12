@@ -98,3 +98,65 @@ Unreal).
   - the Project Settings tab (S2);
   - the player's overrides and rebinding API (S3);
   - physics, navigation, lighting (S4–S6).
+
+## Physics settings as built (S4, 2026-12-11)
+
+- `settings/physics.settings` stores gravity, tick rate, collision substeps and
+  named layers. The first two layers serve the existing default body indices.
+  Each pair can be listed in either row. The player expands the names into the
+  symmetric bit matrix that Jolt already uses.
+- A Rust-supplied physics world takes precedence. A tick rate that differs from
+  the code's default also takes precedence. Project rates drive the simulation
+  clock and network driver together.
+- The **Physics** page persists edits with undo and redo. The collision matrix is
+  edited one selected layer at a time, keeping labels readable up to 32 layers.
+- Launch reads the file. Play from a project scene refreshes it. Gravity and
+  substeps can update the existing world. A changed matrix creates a new world
+  and releases the previous scene's body links once the replacement is ready.
+
+## As built (S5)
+
+- The Navigation page saves the agent's height, radius, step and slope limit in
+  `settings/navigation.settings`. The Auto Bake switch enables saving a bake when a
+  scene is opened or saved. View → Navigation previews edits in the background.
+- The bake uses colliding blockout surfaces and static model colliders. Each
+  `<scene>.navmesh` contains one version-8 navigation entry with the saved scene's
+  content hash. The reader uses a bake only when that hash matches the scene. The
+  build includes the sidecar with each reached source scene.
+- Play and project startup load the sidecar. Luau exposes `nav.closest(point)` and
+  `nav.path(from, to)` with complete, partial and missing path results.
+
+## As built (S6)
+
+The Lighting page edits the optional defaults in `settings/lighting.settings`.
+New Scene reads that file and creates ordinary scene entities for the configured
+lighting.
+
+```text
+[lighting version=1]
+
+sun.color = (3, 3, 3)
+sun.ambient = (0.03, 0.03, 0.03)
+sun.rotation = (-45, -25, 0)
+sky.zenith = (0.12, 0.25, 0.6)
+fog.density = 0.01
+exposure.value = 1.0
+gi.spacing = 1.0
+```
+
+Sun rotation uses XYZ Euler angles in degrees. The environment entity supplies
+gradient sky radiance and height fog. Exposure belongs to the new scene's camera.
+Set `exposure.automatic = true` to use the value as compensation in EV. GI uses a
+probe volume with a center, half extents and spacing in metres.
+
+## As built (S2, 2026-12-11)
+
+- **Project: Settings…** opens the **Input** page. It edits contexts, priorities and
+  activation rules, action names, kinds and deadzones, and bindings by context. Renaming
+  a context takes its action bindings along in the same step.
+- Bindings can be typed or captured while listening. Capture supports keys, chords, mouse
+  buttons, wheel, XInput buttons and axes, and paired or directional button bindings.
+- Each accepted edit updates the authored file atomically and is one undo step. An
+  external edit is detected before writing and can be loaded through **Reload**. Contexts
+  with all defaults keep their entry when saved.
+- Starting Play reloads the authored map. A map the game supplies in code keeps precedence.
