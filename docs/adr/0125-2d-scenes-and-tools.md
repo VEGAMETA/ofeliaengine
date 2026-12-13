@@ -1386,25 +1386,101 @@ the draft. Applying subtracts the old offset from the new local points to preser
 the offset and every surface property. Tests cover new and existing components,
 undo and redo, stale results and a GPU capture through a half-transparent sprite.
 
-## E13-6 renderer prototype (2026-12-14)
+## As built in E13-6 (renderer stage, 2026-12-14)
 
-The two candidates share the same 32-pixel light grid. Each group of 32 sources
-adds one plane of words. Point and spot sources project each edge onto a square
-around the source. Directional sources use parallel rays across the view. A
-compute pass stores the nearest blocker in a 1,024-texel R32F row per source.
-Hard shadows compare one sample. Filtered shadows average five comparisons.
+### Design and architectural decision
 
-`LightPath2d::Direct` evaluates lights at each sprite fragment. `Texture` evaluates
-flat surfaces first at half the width and height in RGBA16F. A normal-mapped
-sprite still evaluates lights per fragment, so overlapping sprites retain their
-own normals. The six unlit shader binaries are unchanged. Lighting is opt-in.
+- **Shared lighting front end:** both shading paths share a 32-pixel screen-space light grid
+  (one plane of `u32` words per group of 32 visible lights) and a compute pass (`2d shadows`)
+  that projects polygon occluder edges into 1,024-texel `R32_SFLOAT` rows (square projection
+  for point and spot lights, parallel rays across the view for directional lights). Hard
+  shadows compare one sample; filtered shadows average five neighbouring samples (wrapping
+  around point/spot seams and clamping at directional view edges).
+- **Both paths stay (`LightPath2d::Direct` default, `LightPath2d::Texture` opt-in):**
+  measurements on both reference GPUs showed that neither path strictly dominates every 2D
+  workload (below):
+  - `Direct` (default) evaluates lights per sprite fragment and preserves pixel-exact hard
+    and filtered shadows, pixel-art crispness at 640 × 360 and normal-mapped scenes with few
+    small lights.
+  - `Texture` accumulates flat-surface irradiance once at half width and half height in
+    `R16G16B16A16_SFLOAT` (`2d light texture`) and is 3.4–7.3× faster at 1920 × 1080 on
+    multi-light or large-light flat scenes.
+  - Automatic switching between paths is not added in this stage.
+- **Lean flat `Texture` shader without batch splitting:** `Canvas` tracks whether any sprite
+  since `clear` carries a normal map (`has_normals`). Under `LightPath2d::Texture`, canvases
+  without normal maps bind `fragmentLightTextureFlat` (7,240 B SPIR-V; only `shade()` plus
+  one bilinear light-texture fetch, no `shade_lights` loop and no fragment read of shadow
+  strips). Mixed canvases bind `fragmentLightTexture` (14,320 B SPIR-V), evaluating
+  normal-mapped sprites per fragment without splitting batches.
+- **Zero cost when unlit:** lighting is opt-in (`Renderer2d::enable_lighting`,
+  `Renderer2d::add_lit_pass`). All six unlit `sprite.*.spv` binaries remain byte-identical.
+- **Radeon 26.8.1 workaround:** a bare `uint*` for the light grid returned zero for every
+  cell on the Radeon 2-CU driver under Slang 2026.18.3 `-O`. Wrapping the word in `LightMask`
+  keeps the 4-byte stride and passes identical pixel checks on both adapters.
 
-On the Radeon 2-CU (26.8.1), a bare `uint*` for the grid returned zero even for
-the first occupied cell. Wrapping the word in `LightMask` keeps the four-byte
-stride and passed the same pixel tests on both adapters with Slang 2026.18.3.
-The tests also cover the 33rd source, a shadow across the wrap seam, mirrored UVs
-and frame allocations after warm-up.
+### Measurements (`examples/light_bench.rs`, ref-1, `release`)
 
-This is a renderer experiment. The choice of path awaits measurements of GPU
-time and image quality on both adapters. Scene components, tools and scripting
-are separate work.
+Scene: `R16G16B16A16_SFLOAT` target, full-screen background + 900 overlapping sprites
+(48 px at 1080p, 16 px at 360p; ~2× total overdraw), 16 polygon pillars (64 occluder edges),
+`Shadow2d::Filtered` (point, spot and directional lights), medians of 40 frames after 10
+warm-up frames and `device.wait_for_pipeline_warm_up()`, under `Local\ofeliaengine-gpu-steps`.
+
+| Resolution | Surface | Lights | Path | CPU prep µs (RTX / Rad) | GPU shadows µs (RTX / Rad) | GPU light tex µs (RTX / Rad) | GPU 2d µs (RTX / Rad) | GPU total µs (RTX / Rad) |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| 1920×1080 | flat | unlit | Unlit | 10.8 / 16.4 | 0.0 / 0.0 | 0.0 / 0.0 | 82.8 / 1,105.0 | **82.8 / 1,105.0** |
+| 1920×1080 | flat | 8 small | Direct | 15.5 / 18.8 | 10.8 / 65.5 | 0.0 / 0.0 | 137.2 / 3,425.1 | **147.8 / 3,490.4** |
+| 1920×1080 | flat | 8 small | Texture | 15.7 / 20.9 | 10.8 / 65.4 | 15.4 / 317.9 | 84.0 / 2,083.5 | **110.0 / 2,468.3** |
+| 1920×1080 | flat | 64 small | Direct | 19.7 / 28.2 | 21.5 / 485.4 | 0.0 / 0.0 | 553.0 / 15,561.6 | **574.4 / 16,047.2** |
+| 1920×1080 | flat | 64 small | Texture | 22.9 / 24.9 | 21.7 / 485.4 | 63.5 / 1,748.1 | 84.0 / 2,084.8 | **168.7 / 4,320.0** |
+| 1920×1080 | flat | 8 large | Direct | 17.0 / 24.2 | 10.7 / 65.4 | 0.0 / 0.0 | 558.1 / 15,696.5 | **568.4 / 15,761.9** |
+| 1920×1080 | flat | 8 large | Texture | 16.4 / 21.4 | 10.7 / 65.4 | 64.5 / 1,678.7 | 84.0 / 2,087.4 | **159.4 / 3,835.2** |
+| 1920×1080 | flat | 64 large | Direct | 38.7 / 69.7 | 19.4 / 485.5 | 0.0 / 0.0 | 3,480.6 / 109,701.1 | **3,500.4 / 110,194.6** |
+| 1920×1080 | flat | 64 large | Texture | 26.5 / 39.2 | 19.3 / 485.4 | 389.1 / 12,507.8 | 75.8 / 2,084.1 | **483.7 / 15,073.2** |
+| 1920×1080 | normal-fg | 8 small | Direct / Texture | 15.6 / 19.3 vs 17.1 / 21.0 | 9.8 / 65.5 | 0 vs 13.3 / 317.9 | 133.1 / 3,949 vs 115.7 / 3,654 | **142.9 / 4,014.4 vs 139.2 / 4,037.5** |
+| 1920×1080 | normal-fg | 8 large | Direct / Texture | 15.8 / 22.6 vs 16.4 / 23.9 | 9.6 / 65.4 | 0 vs 56.3 / 1,679.2 | 507.9 / 16,235 vs 314.4 / 10,630 | **518.0 / 16,300.2 vs 380.4 / 12,373.8** |
+| 640×360 | flat | unlit | Unlit | 9.8 / 19.6 | 0.0 / 0.0 | 0.0 / 0.0 | 13.6 / 135.8 | **13.6 / 135.8** |
+| 640×360 | flat | 8 small | Direct / Texture | 12.9 / 24.4 vs 14.7 / 21.3 | 9.8 / 65.5 | 0 vs 4.1 / 40.2 | 20.5 / 432.6 vs 14.3 / 243.9 | **30.4 / 498.3 vs 28.3 / 349.5** |
+| 640×360 | flat | 64 small | Direct / Texture | 15.2 / 20.5 vs 18.8 / 22.3 | 19.3 / 485.6 | 0 vs 13.3 / 236.4 | 72.7 / 2,172.7 vs 14.3 / 243.8 | **91.7 / 2,658.4 vs 46.0 / 966.1** |
+| 640×360 | flat | 8 large | Direct / Texture | 13.2 / 18.4 vs 14.4 / 21.0 | 9.8 / 65.4 | 0 vs 10.2 / 191.4 | 66.6 / 1,882.4 vs 14.3 / 243.4 | **76.4 / 1,947.8 vs 34.4 / 500.5** |
+| 640×360 | flat | 64 large | Direct / Texture | 16.5 / 25.7 vs 17.6 / 23.6 | 19.1 / 485.5 | 0 vs 62.5 / 1,431.1 | 441.3 / 13,361.0 vs 14.3 / 243.3 | **460.8 / 13,846.2 vs 95.6 / 2,160.4** |
+| 640×360 | normal-fg | 8 small | Direct / Texture | 12.9 / 19.0 vs 14.4 / 21.2 | 9.8 / 65.5 | 0 vs 4.1 / 40.1 | 21.5 / 495.2 vs 19.5 / 456.2 | **31.3 / 560.7 vs 33.6 / 561.6** |
+
+- **Effect of the lean flat `Texture` shader:** removing the unused `shade_lights` branch
+  from flat canvases reduced the Radeon `2d` pass from **2,645 → 2,084 µs (−21.2 %, −560 µs)**
+  at 1080p and **301 → 243 µs (−19.2 %, −58 µs)** at 640 × 360 (RTX: 86 → 84 µs at 1080p),
+  bringing Radeon 1080p `8 large` total from 4.39 ms to **3.84 ms** (4.11× faster than
+  `Direct`) and `8 small` from 3.03 ms to **2.47 ms**.
+
+### Image quality (`Direct` reference vs half-resolution `Texture`, sRGB `/255`)
+
+Both GPUs produced matching quality metrics:
+
+| Resolution | Surface | Lights | Shadow | MAE | RMSE | p99 | Max | >2/255 | >10/255 |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1920×1080 | flat | 8 small | Hard / Filtered | 0.050 / 0.036 | 1.174 / 0.737 | 0.10 / 0.31 | 152.4 / 147.9 | 0.38 % / 0.50 % | 0.21 % / 0.11 % |
+| 1920×1080 | flat | 64 small | Filtered | 0.095 | 0.998 | 2.77 | 92.7 | 1.29 % | 0.29 % |
+| 1920×1080 | flat | 8 large | Hard / Filtered | 0.338 / 0.258 | 2.020 / 0.871 | 12.51 / 4.72 | 102.1 / 68.8 | 5.12 % / 5.71 % | 1.42 % / 0.16 % |
+| 1920×1080 | flat | 64 large | Filtered | 0.180 | 0.517 | 2.28 | 34.6 | 1.22 % | 0.08 % |
+| 640×360 | flat | 8 small | Hard / Filtered | 0.148 / 0.117 | 2.086 / 1.646 | 4.16 / 3.46 | 135.4 / 135.4 | 1.24 % / 1.29 % | 0.66 % / 0.49 % |
+| 640×360 | flat | 64 small | Filtered | 0.306 | 2.260 | 13.01 | 102.6 | 3.89 % | 1.32 % |
+| 640×360 | flat | 8 large | Hard / Filtered | 0.923 / 0.492 | 3.519 / 1.655 | 20.90 / 8.46 | 104.5 / 68.9 | 14.16 % / 10.19 % | 3.96 % / 0.77 % |
+
+At 1080p with filtered shadows, half-resolution irradiance keeps `>10/255` differences below
+0.3 % of pixels (confined to 1-pixel shadow boundaries). At pixel-art 640 × 360 (and with
+hard shadows), half-resolution texels span 2 × 2 art pixels and smear shadow boundaries
+(`p99` up to 20.9 / 255, 10–14 % of pixels `>2/255`), confirming `Direct` as the default.
+
+### Verification and follow-up
+
+- Verified on both RTX 4060 Ti and Radeon 2-CU: 12 unit tests, 7 GPU tests (covering point,
+  spot, directional, ambient, hard/filtered shadows, 33rd light, all four square-projection
+  corners and wrap seam, overlapping lights and occluders, rotated y-up `Camera2d`, odd
+  `129 × 65` target dimensions, linear normal decoding and all UV flips), 2 steady-state
+  zero-allocation tests (covering `Direct`, flat `Texture` and mixed normal-mapped `Texture`
+  with 0 heap allocations) and 1 doc test. All 11 SPIR-V modules match Slang 2026.18.3 and
+  pass `spirv-val`.
+- **Separate follow-up:** scene components (`Light2d`, `Occluder2d`), editor gizmos, tile-set
+  occluders and Luau API come in the next stage. A pre-existing `engine_render` transient-heap
+  alignment bug on Radeon (`crates/engine_render/src/graph/physical.rs:612,636`, triggered
+  when one `RenderGraph` reuses a smaller-aligned heap for a later 64 KiB-aligned image) is
+  tracked separately (`fix/graph-heap-alignment`).

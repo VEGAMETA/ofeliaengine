@@ -13,12 +13,14 @@ use engine_rhi::{
 
 const DIRECT: &[u8] = include_bytes!("../shaders/lighting.fragmentLit.spv");
 const TEXTURE: &[u8] = include_bytes!("../shaders/lighting.fragmentLightTexture.spv");
+const TEXTURE_FLAT: &[u8] = include_bytes!("../shaders/lighting.fragmentLightTextureFlat.spv");
 const SHADOW: &[u8] = include_bytes!("../shaders/shadow2d.shadowStrips.spv");
 const BAKE: &[u8] = include_bytes!("../shaders/lighting.lightTexture.spv");
 
 pub(crate) struct LightPipelines {
     direct: LazyPipeline,
     texture: LazyPipeline,
+    texture_flat: LazyPipeline,
     shadow: LazyPipeline,
     bake: LazyPipeline,
     pub(crate) max_rows: u32,
@@ -63,6 +65,7 @@ impl LightPipelines {
         let vertex = spirv_words(vertex_bytes).ok_or_else(invalid)?;
         let direct = spirv_words(DIRECT).ok_or_else(invalid)?;
         let texture = spirv_words(TEXTURE).ok_or_else(invalid)?;
+        let texture_flat = spirv_words(TEXTURE_FLAT).ok_or_else(invalid)?;
         let shadow = spirv_words(SHADOW).ok_or_else(invalid)?;
         let bake = spirv_words(BAKE).ok_or_else(invalid)?;
         let formats = [format];
@@ -92,16 +95,18 @@ impl LightPipelines {
             &[
                 draw(&direct, c"fragmentLit"),
                 draw(&texture, c"fragmentLightTexture"),
+                draw(&texture_flat, c"fragmentLightTextureFlat"),
                 compute(&shadow, c"shadowStrips"),
                 compute(&bake, c"lightTexture"),
             ],
         );
-        let [direct, texture, shadow, bake]: [LazyPipeline; 4] =
+        let [direct, texture, texture_flat, shadow, bake]: [LazyPipeline; 5] =
             list.try_into().map_err(|_| invalid())?;
         let limits = &device.adapter().limits;
         Ok(Self {
             direct,
             texture,
+            texture_flat,
             shadow,
             bake,
             max_rows: limits
@@ -115,11 +120,15 @@ impl LightPipelines {
         fg: &mut FrameGraph<'g>,
         bindless: &'g Bindless,
         lights: PreparedLights,
+        has_normals: bool,
     ) -> Result<LitDraw<'g>, Render2dError> {
         // Resolve every pipeline first. A failed description cannot leave the
         // graph with half of a lighting pass.
         let error = |_: RhiError| Render2dError::LightingUnavailable;
-        let pipeline = if lights.surface.is_some() {
+        let flat_texture = lights.surface.is_some() && !has_normals;
+        let pipeline = if flat_texture {
+            &self.texture_flat
+        } else if lights.surface.is_some() {
             &self.texture
         } else {
             &self.direct
@@ -191,7 +200,7 @@ impl LightPipelines {
         Ok(LitDraw {
             pipeline,
             frame,
-            strips,
+            strips: if flat_texture { None } else { strips },
             surface,
         })
     }

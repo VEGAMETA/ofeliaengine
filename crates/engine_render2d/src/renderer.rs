@@ -493,7 +493,7 @@ impl Renderer2d {
                 .ok_or(Render2dError::LightingUnavailable)?;
             let desc = fg.texture_desc(target);
             let prepared = scene.stage(view, [desc.width, desc.height], ring, shaders.max_rows)?;
-            Some(shaders.declare(fg, bindless, prepared)?)
+            Some(shaders.declare(fg, bindless, prepared, canvas.has_normals())?)
         } else {
             None
         };

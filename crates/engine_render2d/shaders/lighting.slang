@@ -116,6 +116,16 @@ float4 fragmentLit(VertexOut input) : SV_Target0
 }
 
 [shader("fragment")]
+float4 fragmentLightTextureFlat(VertexOut input) : SV_Target0
+{
+    float4 base = shade(input);
+    LightFrame frame = loadAligned<16>(push.inputs.frame);
+    float2 uv = input.position.xy * frame.inv_extent;
+    float3 value = g_textures[push.inputs.surface].SampleLevel(g_samplers[1], uv, 0.0).rgb;
+    return float4(base.rgb * value, base.a);
+}
+
+[shader("fragment")]
 float4 fragmentLightTexture(VertexOut input) : SV_Target0
 {
     float4 base = shade(input);

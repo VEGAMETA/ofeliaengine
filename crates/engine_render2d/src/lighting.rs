@@ -95,8 +95,9 @@ pub enum LightPath2d {
     /// Shade at each sprite fragment. Preserves sharp shadows and normal maps.
     #[default]
     Direct,
-    /// Sample a half-resolution diffuse light texture. Normal-mapped sprites
-    /// still evaluate the lights at their own surface.
+    /// Sample a half-resolution diffuse light texture. Canvases without normal
+    /// maps use a lean lookup shader; mixed canvases evaluate normal-mapped
+    /// sprites per fragment without splitting batches.
     Texture,
 }
 

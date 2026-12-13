@@ -98,10 +98,13 @@ fn measure(lit: bool) {
         for i in 0..5000 {
             let x = (i % 100) as f32;
             let y = (i / 100) as f32 + (t + x).sin();
-            canvas.draw(
-                &Quad::sprite((i % 7) as u32, Vec2::new(x, y), Vec2::ONE)
-                    .order(Order::y_sorted(0, y)),
-            );
+            let quad = Quad::sprite((i % 7) as u32, Vec2::new(x, y), Vec2::ONE)
+                .order(Order::y_sorted(0, y));
+            if lit && i == 0 && frame_index % 4 == 3 {
+                canvas.draw_with_normal(&quad, 1);
+            } else {
+                canvas.draw(&quad);
+            }
         }
         canvas.set_clip(Some(ClipRect {
             x: 10,
