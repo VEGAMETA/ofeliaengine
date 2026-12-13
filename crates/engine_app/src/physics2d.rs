@@ -105,6 +105,97 @@ impl Default for Collider2d {
 
 engine_ecs::reflect_component!(Collider2d);
 
+/// The boundary used by a scene collider, in world metres. The vertices are
+/// the centres of one or two round caps, or the corners of a convex polygon.
+#[derive(Clone, Copy, Debug)]
+pub struct ColliderOutline2d {
+    vertices: [Vec2; MAX_POLYGON_POINTS],
+    len: usize,
+    /// The radius of a circle or capsule. Zero for polygons and boxes.
+    pub radius: f32,
+}
+
+impl ColliderOutline2d {
+    /// One centre for a circle, two for a capsule, or a polygon in boundary order.
+    pub fn vertices(&self) -> &[Vec2] {
+        &self.vertices[..self.len]
+    }
+}
+
+impl Collider2d {
+    /// The maximum number of local points of a polygon.
+    pub const MAX_POINTS: usize = MAX_POLYGON_POINTS;
+
+    /// Preview this collider at an entity's current transform, without creating
+    /// a body or stepping the simulation. Returns `None` for disabled entities,
+    /// invalid shapes and singular XY transforms. See [`ColliderOutline2d`].
+    ///
+    /// ```
+    /// use engine_app::Collider2d;
+    /// use engine_ecs::{Transform, World};
+    /// let mut world = World::new();
+    /// let e = world.spawn((Transform::IDENTITY,));
+    /// let outline = Collider2d::default().world_outline(&world, e).unwrap();
+    /// assert_eq!(outline.vertices().len(), 4);
+    /// ```
+    pub fn world_outline(&self, world: &World, e: Entity) -> Option<ColliderOutline2d> {
+        let input = Input::read(world, e, self, None, *world.get::<Transform>(e)?)?;
+        let rotation = Mat2::from_angle(input.pose.angle);
+        let place = |p: Vec2| input.pose.position + rotation * p;
+        let offset = input.description.offset;
+        let mut vertices = [Vec2::ZERO; MAX_POLYGON_POINTS];
+        let (len, radius) = match input.description.shape {
+            Geometry::Primitive(Shape::Box { half_extents }) => {
+                let [x, y] = half_extents.to_array();
+                for (vertex, p) in vertices.iter_mut().zip([
+                    Vec2::new(-x, -y),
+                    Vec2::new(x, -y),
+                    Vec2::new(x, y),
+                    Vec2::new(-x, y),
+                ]) {
+                    *vertex = place(offset + p);
+                }
+                (4, 0.0)
+            }
+            Geometry::Primitive(Shape::Circle { radius }) => {
+                vertices[0] = place(offset);
+                (1, radius)
+            }
+            Geometry::Primitive(Shape::Capsule {
+                half_length,
+                radius,
+            }) => {
+                vertices[0] = place(offset - Vec2::Y * half_length);
+                vertices[1] = place(offset + Vec2::Y * half_length);
+                (2, radius)
+            }
+            Geometry::Polygon { mut points, count } => {
+                // Box2D welds in body space after applying the local offset.
+                let points = &mut points[..count];
+                for point in &mut *points {
+                    *point += offset;
+                }
+                let boundary = engine_physics2d::polygon_hull(points);
+                if boundary.len() < 3 {
+                    return None;
+                }
+                for (vertex, &point) in vertices.iter_mut().zip(boundary) {
+                    *vertex = place(point);
+                }
+                (boundary.len(), 0.0)
+            }
+        };
+        if !radius.is_finite() || vertices[..len].iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        Some(ColliderOutline2d {
+            vertices,
+            len,
+            radius,
+        })
+    }
+}
+
 /// An overlap between a scene sensor and another scene collider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SensorEvent2d {
@@ -620,6 +711,39 @@ mod tests {
 
     use super::*;
     use engine_scene::{Name, SceneId, SceneRegistry};
+
+    #[test]
+    fn outlines_use_the_body_basis_and_the_native_hull() {
+        let mut world = World::new();
+        let parent = world
+            .spawn((Transform::from_xyz(3.0, 1.0, 2.0).with_scale(Vec3::new(-2.0, 3.0, 1.0)),));
+        let e = world.spawn((Transform::IDENTITY,));
+        world.set_parent(e, Some(parent)).unwrap();
+        let mut collider = Collider2d {
+            offset: Vec2::new(1.0, 2.0),
+            shape: ColliderShape2d::Polygon,
+            points: vec![Vec2::X, Vec2::Y, Vec2::ONE, Vec2::ZERO, Vec2::splat(0.5)],
+            ..Default::default()
+        };
+        let outline = collider.world_outline(&world, e).unwrap();
+        assert_eq!(outline.vertices().len(), 4);
+        for p in [Vec2::new(1.0, 7.0), Vec2::new(-1.0, 10.0)] {
+            assert!(outline.vertices().iter().any(|&v| v.abs_diff_eq(p, 0.001)));
+        }
+        collider.points.fill(Vec2::ONE);
+        assert!(collider.world_outline(&world, e).is_none());
+        collider.shape = ColliderShape2d::Capsule;
+        let outline = collider.world_outline(&world, e).unwrap();
+        assert_eq!(outline.radius, 1.5);
+        assert!(outline.vertices()[0].abs_diff_eq(Vec2::new(1.0, 8.5), 0.001));
+        assert!(outline.vertices()[1].abs_diff_eq(Vec2::new(1.0, 5.5), 0.001));
+        collider.shape = ColliderShape2d::Circle;
+        let outline = collider.world_outline(&world, e).unwrap();
+        assert_eq!(outline.radius, 1.5);
+        assert!(outline.vertices()[0].abs_diff_eq(Vec2::new(1.0, 7.0), 0.001));
+        world.insert(parent, Disabled::default());
+        assert!(collider.world_outline(&world, e).is_none());
+    }
 
     #[test]
     fn saved_2d_colliders_and_bodies_simulate_under_a_parent() {

@@ -1320,3 +1320,17 @@ skip. Shape queries take a box, circle or capsule and a rotation in radians.
 The player prepares the authored colliders before the first script tick. Later
 queries see the last completed fixed step. The Box2D borrow is scoped to the
 Luau stage or debugger evaluation, and reopened each time a stage resumes.
+
+## As built in E13-5 on 2026-12-13 — collider outlines
+
+A preview needs the shape that will actually collide. Connecting a polygon's authored
+points in order can draw a self-intersection. Even a separate convex hull in local space
+can disagree with Box2D's welding threshold after a scale or a shear. The C shim now
+uses the same Box2D hull operation when creating a shape and when inspecting it. Rust's
+`engine_physics2d::polygon_hull` takes up to eight points in caller storage.
+
+`Collider2d::world_outline` reads the same body pose, dimensions, offset and validation
+as the fixed tick. The result holds the hull or cap centres and the radius by value.
+The caller can inspect a draft without inserting it in the scene or building a physics
+world. Tests cover mirrored and parented shapes, interior points, degenerate input and
+inactive parents. The scene and script formats stay unchanged.

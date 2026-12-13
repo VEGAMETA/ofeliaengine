@@ -76,6 +76,7 @@ mod ffi {
             layer: i32,
             sensor: i32,
         ) -> u64;
+        pub(crate) fn e2d_polygon_hull(xy: *mut f32, count: i32) -> i32;
         pub(crate) fn e2d_body_add_polygon(
             body: u64,
             xy: *const f32,
@@ -182,6 +183,38 @@ pub struct ShapeId {
 
 /// The maximum number of points in a convex polygon collider.
 pub const MAX_POLYGON_POINTS: usize = 8;
+
+/// Computes the convex hull in place with the same welding as
+/// [`World2d::add_polygon`]. Returns the boundary in order, or an empty slice
+/// for an invalid point set. No world or heap storage is needed.
+///
+/// ```
+/// use engine_core::math::Vec2;
+/// use engine_physics2d::polygon_hull;
+/// let mut corners = [Vec2::ONE, Vec2::X, Vec2::ZERO, Vec2::Y, Vec2::splat(0.5)];
+/// assert_eq!(polygon_hull(&mut corners).len(), 4);
+/// ```
+pub fn polygon_hull(points: &mut [Vec2]) -> &[Vec2] {
+    if !(3..=MAX_POLYGON_POINTS).contains(&points.len())
+        || points.iter().any(|point| !point.is_finite())
+    {
+        return &[];
+    }
+    let mut xy = [0.0; 2 * MAX_POLYGON_POINTS];
+    for (pair, point) in xy.chunks_exact_mut(2).zip(points.iter()) {
+        pair.copy_from_slice(&point.to_array());
+    }
+    // SAFETY: the shim reads two floats per input and writes at most as many
+    // pairs back into this fixed array. It retains no pointer.
+    let count = unsafe { ffi::e2d_polygon_hull(xy.as_mut_ptr(), points.len() as i32) };
+    let Some(hull) = points.get_mut(..count as usize) else {
+        return &[];
+    };
+    for (p, pair) in hull.iter_mut().zip(xy.chunks_exact(2)) {
+        *p = Vec2::new(pair[0], pair[1]);
+    }
+    hull
+}
 
 /// A collision shape, centred on the body's origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
