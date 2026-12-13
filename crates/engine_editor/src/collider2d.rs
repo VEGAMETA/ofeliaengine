@@ -14,6 +14,7 @@ type Colliders =
 #[derive(Default)]
 pub(crate) struct Outlines {
     pub(crate) lines: [Vec<[Vec3; 2]>; 4],
+    pub(crate) preview: Option<ColliderOutline2d>,
     query: Option<Colliders>,
 }
 
@@ -26,6 +27,7 @@ impl Outlines {
         view: Option<(f32, f32)>,
         preview: Option<(Entity, &Collider2d)>,
     ) {
+        self.preview = None;
         for lines in &mut self.lines {
             lines.clear();
         }
@@ -37,10 +39,14 @@ impl Outlines {
         }
         engine_profiler::zone!("editor::collider2d");
         let query = all.then(|| self.query.get_or_insert_with(|| QueryState::new(world)));
+        let replaced = preview.map(|(e, _)| e);
         let mut add = |e, collider: &Collider2d| {
             let Some(outline) = collider.world_outline(world, e) else {
                 return;
             };
+            if Some(e) == replaced {
+                self.preview = Some(outline);
+            }
             let batch = if collider.sensor {
                 3
             } else {
@@ -52,7 +58,6 @@ impl Outlines {
             };
             segments(&outline, z, pixels_per_metre, &mut self.lines[batch]);
         };
-        let replaced = preview.map(|(e, _)| e);
         if let Some(q) = query {
             for (e, collider) in q.iter_readonly(world) {
                 if Some(e) != replaced {

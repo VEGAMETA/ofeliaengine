@@ -1204,6 +1204,7 @@ struct CommandIds {
     /// Tab: editing the selected brushes' faces (E2b-5).
     edit_faces: CommandId,
     edit_collider: CommandId,
+    trace_collider: CommandId,
     /// A blockout group written as a glTF beside the scene (E2b-6).
     export: CommandId,
     /// Blockout groups baked into glTF files drawn in their place, and back (E2b-6).
@@ -1460,6 +1461,7 @@ fn commands() -> (Commands, CommandIds) {
         hollow: c.register("blockout.hollow", "Blockout", "Room or Solid"),
         edit_faces: c.register("blockout.edit_faces", "Blockout", "Edit Faces"),
         edit_collider: c.register("physics2d.edit_collider", "2D Physics", "Edit Collider"),
+        trace_collider: c.register("physics2d.trace", "2D Physics", "Trace from Pixels"),
         export: c.register("blockout.export", "Blockout", "Export to glTF"),
         bake: c.register("blockout.bake", "Blockout", "Bake to Mesh"),
         unbake: c.register("blockout.unbake", "Blockout", "Unbake"),
@@ -3937,6 +3939,7 @@ struct Editor {
     /// Editing brushes' faces (Tab, ADR 0110 E2b-5).
     face_edit: Option<FaceEdit>,
     collider_edit: Option<crate::collider2d::Edit>,
+    collider_trace: Option<Box<crate::collider_trace::Trace>>,
     /// Painting a tile map (Tab, ADR 0125's E13-3c).
     tile_paint: Option<crate::tiles::TilePaint>,
     /// What tile painting paints (a cell's value), kept between paintings.
@@ -4990,6 +4993,7 @@ impl Editor {
             gizmo_drag: None,
             face_edit: None,
             collider_edit: None,
+            collider_trace: None,
             tile_paint: None,
             tile_brush: None,
             export_group: None,
@@ -5231,6 +5235,7 @@ impl Editor {
             WindowEventKind::Focused(focused) => {
                 if !focused {
                     input.focus_lost();
+                    self.collider_trace = None;
                     if let Some(edit) = &mut self.collider_edit {
                         edit.cancel();
                     }
@@ -5457,6 +5462,9 @@ impl Editor {
             self.fps = self.frames as f64 / elapsed;
             self.frames = 0;
             self.since = Instant::now();
+        }
+        if self.collider_trace.is_some() {
+            self.trace_frame(world);
         }
         // A keyboard transform has the frame's keys and clicks while it runs.
         if self.key_transform.is_some() {
@@ -6724,6 +6732,9 @@ impl Editor {
         }
         if self.draw.is_some() {
             let _ = write!(self.status, "{}  ·  ", draw::HELP);
+        }
+        if let Some(trace) = &self.collider_trace {
+            trace.status(&mut self.status);
         }
         if self.collider_edit.is_some() {
             self.status.push_str("2D collider  ·  Drag a handle or the orange centre  ·  Polygon: Alt+click adds, Delete removes a point  ·  Esc cancels  ·  Tab ends  ·  ");
@@ -9179,7 +9190,8 @@ impl Editor {
         let preview = self
             .collider_edit
             .as_ref()
-            .and_then(crate::collider2d::Edit::preview);
+            .and_then(crate::collider2d::Edit::preview)
+            .or_else(|| self.collider_trace.as_ref().map(|t| (t.entity, &t.draft)));
         self.collider_outlines
             .frame(world, &self.selection, self.show_colliders, flat, preview);
         let eye = self.orbit.eye();
@@ -10090,6 +10102,7 @@ impl Editor {
     fn selection_changed(&mut self, before: Option<Entity>) {
         if self.active() != before {
             self.collider_edit = None;
+            self.collider_trace = None;
             self.open_choice = None;
             self.typing = None;
             self.drag = None;
@@ -10169,6 +10182,7 @@ impl Editor {
             && self.side_drag.is_none()
             && self.sound_drag.is_none()
             && self.collider_edit.is_none()
+            && self.collider_trace.is_none()
             && self.face_edit.as_ref().is_none_or(|f| !f.dragging())
             && self.key_transform.is_none()
             && self.draw.is_none()
@@ -10556,10 +10570,9 @@ impl Editor {
         self.reach_lines.clear();
         self.zone_label.clear();
         // The camera icon can cover the centre handle of a sprite at the origin.
-        let Some(rect) = self
-            .view_rect
-            .filter(|_| self.overlays && self.collider_edit.is_none())
-        else {
+        let Some(rect) = self.view_rect.filter(|_| {
+            self.overlays && self.collider_edit.is_none() && self.collider_trace.is_none()
+        }) else {
             return;
         };
         let view = ViewProj::new(&self.orbit, rect);
@@ -11253,7 +11266,7 @@ impl Editor {
             self.hovered_side = None;
             return;
         }
-        if self.collider_edit.is_some() {
+        if self.collider_edit.is_some() || self.collider_trace.is_some() {
             self.collider_frame(world, &view, cursor, scale);
             self.hovered_handle = None;
             self.handles.clear();
@@ -11944,6 +11957,79 @@ impl Editor {
                 .layout(view, Mode::Rotate, turn.drag.pivot, turn.drag.axes, scale);
         self.hovered_handle = Some(turn.drag.handle);
         self.joint_turn = Some(turn);
+    }
+
+    fn start_trace(&mut self, world: &World) {
+        let Some(e) = self.active() else {
+            self.say(String::from("Select a sprite to trace"));
+            return;
+        };
+        if self.orbit.flat.is_none()
+            || self.game_view()
+            || self.active_graph.is_some()
+            || self.active_script.is_some()
+            || self.active_sheet.is_some()
+            || self.project_settings_active()
+            || self.tile_paint.is_some()
+            || self.draw.is_some()
+            || self.key_transform.is_some()
+            || self.gizmo_drag.is_some()
+        {
+            self.say(String::from(
+                "Open the 2D scene view and finish the current tool first",
+            ));
+            return;
+        }
+        match crate::collider_trace::Trace::start(world, &self.asset_db, e) {
+            Ok(trace) => {
+                self.press_at = None;
+                self.face_edit = None;
+                self.joint_edit = None;
+                self.collider_edit = None;
+                self.collider_trace = Some(Box::new(trace));
+            }
+            Err(error) => self.say(error),
+        }
+    }
+
+    fn trace_frame(&mut self, world: &mut World) {
+        use crate::collider_trace::Action;
+        let Some(mut trace) = self.collider_trace.take() else {
+            return;
+        };
+        if self.active() != Some(trace.entity)
+            || self.orbit.flat.is_none()
+            || self.game_view()
+            || self.active_graph.is_some()
+            || self.active_sheet.is_some()
+            || self.active_script.is_some()
+            || self.project_settings_active()
+            || self.draw.is_some()
+            || self.tile_paint.is_some()
+            || self.key_transform.is_some()
+        {
+            return;
+        }
+        let free = self.command_palette.is_none()
+            && self.ui.editing().is_none()
+            && !self.add_open
+            && self.open_choice.is_none()
+            && !self.view_menu_open
+            && self.renaming.is_none();
+        let take = free && !self.input.ctrl() && !self.input.alt();
+        let keys = if take { self.input.letters() } else { &[] };
+        let action = trace.advance(world, &self.asset_db, keys, self.input.shift());
+        if take {
+            self.input.consume_keys();
+        }
+        match action {
+            Ok(Action::Wait) => self.collider_trace = Some(trace),
+            Ok(Action::Apply) => {
+                self.set_collider(world, trace.entity, trace.draft, "Trace from Pixels")
+            }
+            Ok(Action::Cancel) => {}
+            Err(error) => self.say(error),
+        }
     }
 
     fn toggle_collider_edit(&mut self, world: &World) {
@@ -13295,6 +13381,7 @@ impl Editor {
         self.draw = None;
         self.face_edit = None;
         self.collider_edit = None;
+        self.collider_trace = None;
         self.drag = None;
         self.gizmo_drag = None;
         if let Some(turn) = self.joint_turn.take()
@@ -13850,6 +13937,7 @@ impl Editor {
         self.drawn = None;
         self.face_edit = None;
         self.collider_edit = None;
+        self.collider_trace = None;
         self.drag = None;
         self.gizmo_drag = None;
         self.side_drag = None;
@@ -20447,6 +20535,14 @@ impl Editor {
     fn run(&mut self, world: &mut World, id: CommandId) {
         self.commands.ran(id);
         let ids = self.ids;
+        if self.collider_trace.is_some() {
+            if id == ids.delete || id == ids.trace_collider {
+                return;
+            }
+            if id != ids.colliders {
+                self.collider_trace = None;
+            }
+        }
         if id == ids.project_settings {
             self.show_project_settings();
             return;
@@ -20896,6 +20992,8 @@ impl Editor {
             self.start_draw(op);
         } else if id == ids.hollow {
             self.toggle_rooms(world);
+        } else if id == ids.trace_collider {
+            self.start_trace(world);
         } else if id == ids.edit_collider {
             self.toggle_collider_edit(world);
         } else if id == ids.edit_faces {
@@ -31920,6 +32018,15 @@ impl<G> EditorGame<G> {
             .is_some_and(|e| shared.thumbnails.made(Subject::File(e.id)))
     }
 
+    /// Whether Trace from Pixels has a valid preview awaiting Enter.
+    pub fn collider_trace_ready(&self) -> bool {
+        self.shared
+            .borrow()
+            .collider_trace
+            .as_ref()
+            .is_some_and(|t| t.ready())
+    }
+
     /// How many lines the colliders' overlay draws now (View: Colliders): the blockout's,
     /// then the models' by how they move (static, dynamic, kinematic, sensors). For tests.
     pub fn collider_lines(&self) -> [usize; 5] {
@@ -32660,6 +32767,45 @@ fn hover(edit: &FaceEdit, view: &ViewProj, at: Vec2, reach: f32) -> Option<Hover
 }
 
 fn draw_collider_handles(editor: &Editor, rect: [u32; 4], canvas: &mut Canvas) {
+    if editor.collider_trace.is_some()
+        && let Some(hull) = &editor.collider_outlines.preview
+    {
+        // The contour often lies exactly on a sprite's selection rectangle.
+        // Outline it in screen space, including the vertices Box2D kept.
+        let view = ViewProj::new(&editor.orbit, rect);
+        let at = |point: Vec2| {
+            view.screen(point.extend(editor.orbit.target.z))
+                .filter(|p| p.is_finite())
+        };
+        let points = hull.vertices();
+        let scale = editor.scale.max(0.5);
+        let order = Order::layer(-1);
+        let dark = Vec4::new(0.025, 0.035, 0.055, 0.95);
+        let bright = Vec4::new(0.26, 1.0, 0.84, 1.0);
+        canvas.set_clip(Some(clip_of(rect)));
+        for (width, colour) in [(4.0, dark), (2.0, bright)] {
+            for (i, &p) in points.iter().enumerate() {
+                if let (Some(a), Some(b)) = (at(p), at(points[(i + 1) % points.len()]))
+                    && a != b
+                {
+                    canvas.draw(&Quad::line(a, b, width * scale).color(colour).order(order));
+                }
+            }
+        }
+        for &p in points {
+            if let Some(pos) = at(p) {
+                for (side, colour) in [(8.0, dark), (5.0, bright)] {
+                    canvas.draw(
+                        &Quad::solid(pos, Vec2::splat(side * scale))
+                            .color(colour)
+                            .order(order),
+                    );
+                }
+            }
+        }
+        canvas.set_clip(None);
+        return;
+    }
     let Some(edit) = &editor.collider_edit else {
         return;
     };
@@ -43127,6 +43273,172 @@ return Coin
         assert!(ed.collider_edit.is_some());
         assert!(!ed.gizmo_shown);
         (ed, world, e)
+    }
+
+    fn trace_editor(name: &str) -> (Editor, World, Entity) {
+        let mut world = World::new();
+        let mut ed = draw_editor(name, &mut world);
+        let path = ed.root.join("trace.png");
+        let mut rgba = vec![255; 16 * 16 * 4];
+        for (i, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            if i % 16 >= 8 {
+                pixel[3] = 26;
+            }
+        }
+        let png =
+            engine_render::png::encode_png(16, 16, engine_render::png::PngFormat::Rgba, &rgba)
+                .unwrap();
+        std::fs::write(&path, png).unwrap();
+        ed.open_assets();
+        let id = ed.asset_db.find("trace.png").unwrap().id;
+        let e = world.spawn((
+            SceneId::new(),
+            Name::new("Trace"),
+            Transform::IDENTITY,
+            GlobalTransform::default(),
+            engine_app::Sprite::new(AssetRef::file(id)),
+        ));
+        ed.select_only(e);
+        ed.run(&mut world, ed.ids.view_2d);
+        ed.update(&mut world);
+        (ed, world, e)
+    }
+
+    fn trace_ready(ed: &mut Editor, world: &mut World) {
+        wait_for(ed, world, |ed| {
+            ed.collider_trace.as_ref().is_none_or(|t| t.ready())
+        });
+        assert!(
+            ed.collider_trace.as_ref().is_some_and(|t| t.ready()),
+            "{}",
+            ed.status
+        );
+    }
+
+    #[test]
+    fn collider_trace_adjusts_the_preview_before_one_undoable_insert() {
+        use engine_app::{Collider2d, ColliderShape2d};
+        let (mut ed, mut world, e) = trace_editor("trace-insert");
+        let steps = ed.history.steps().count();
+        ed.run(&mut world, ed.ids.trace_collider);
+        trace_ready(&mut ed, &mut world);
+        let width = |ed: &Editor| {
+            ed.collider_trace
+                .as_ref()
+                .unwrap()
+                .draft
+                .points
+                .iter()
+                .map(|p| p.x)
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        assert_eq!(width(&ed), 0.5);
+        chord(&mut ed, &mut world, &[UP]);
+        trace_ready(&mut ed, &mut world);
+        assert_eq!(width(&ed), 0.0);
+        for _ in 0..7 {
+            chord(&mut ed, &mut world, &[LEFT]);
+        }
+        trace_ready(&mut ed, &mut world);
+        assert_eq!(ed.collider_trace.as_ref().unwrap().draft.points.len(), 3);
+        chord(&mut ed, &mut world, &[RIGHT]);
+        chord(&mut ed, &mut world, &[SHIFT, DOWN]);
+        trace_ready(&mut ed, &mut world);
+        assert_eq!(width(&ed), 0.5);
+        assert!(world.get::<Collider2d>(e).is_none());
+        assert_eq!(ed.history.steps().count(), steps);
+        chord(&mut ed, &mut world, &[ENTER]);
+        wait_for(&mut ed, &mut world, |ed| ed.collider_trace.is_none());
+        assert_eq!(ed.history.steps().count(), steps + 1);
+        let after = world.get::<Collider2d>(e).unwrap().clone();
+        assert_eq!(after.shape, ColliderShape2d::Polygon);
+        assert_eq!(after.points.len(), 4);
+        ed.run(&mut world, ed.ids.undo);
+        assert!(world.get::<Collider2d>(ed.active().unwrap()).is_none());
+        ed.run(&mut world, ed.ids.redo);
+        assert_eq!(world.get::<Collider2d>(ed.active().unwrap()), Some(&after));
+        let _ = std::fs::remove_dir_all(&ed.root);
+    }
+
+    #[test]
+    fn collider_trace_preserves_offsets_and_materials_and_cancels_without_edits() {
+        use engine_app::Collider2d;
+        let (mut ed, mut world, e) = trace_editor("trace-existing");
+        let old = Collider2d {
+            offset: Vec2::new(0.5, -1.),
+            density: 3.,
+            sensor: true,
+            layer: 2,
+            friction: 0.25,
+            ..Default::default()
+        };
+        world.insert(e, old.clone());
+        let steps = ed.history.steps().count();
+        for escape in [true, false] {
+            ed.run(&mut world, ed.ids.trace_collider);
+            trace_ready(&mut ed, &mut world);
+            if escape {
+                chord(&mut ed, &mut world, &[ESCAPE]);
+            } else {
+                event(&mut ed, WindowEventKind::Focused(false));
+                event(&mut ed, WindowEventKind::Focused(true));
+                ed.update(&mut world);
+            }
+            assert!(ed.collider_trace.is_none());
+            assert_eq!(world.get::<Collider2d>(e), Some(&old));
+            assert_eq!(ed.history.steps().count(), steps);
+        }
+        ed.run(&mut world, ed.ids.trace_collider);
+        trace_ready(&mut ed, &mut world);
+        chord(&mut ed, &mut world, &[ENTER]);
+        wait_for(&mut ed, &mut world, |ed| ed.collider_trace.is_none());
+        let after = world.get::<Collider2d>(e).unwrap();
+        assert_eq!(after.points.len(), 4);
+        for p in &after.points {
+            assert_eq!((*p + after.offset).abs(), Vec2::splat(0.5));
+        }
+        assert_eq!(
+            *after,
+            Collider2d {
+                shape: after.shape,
+                points: after.points.clone(),
+                ..old.clone()
+            }
+        );
+        ed.run(&mut world, ed.ids.undo);
+        assert_eq!(world.get::<Collider2d>(ed.active().unwrap()), Some(&old));
+        let _ = std::fs::remove_dir_all(&ed.root);
+    }
+
+    #[test]
+    fn collider_trace_drops_stale_worker_results() {
+        use engine_app::{Collider2d, Sprite};
+        let (mut ed, mut world, e) = trace_editor("trace-stale");
+        let steps = ed.history.steps().count();
+        ed.run(&mut world, ed.ids.trace_collider);
+        world.get_mut::<Sprite>(e).unwrap().flip_x = 1;
+        ed.update(&mut world);
+        assert!(ed.collider_trace.is_none());
+        ed.run(&mut world, ed.ids.trace_collider);
+        trace_ready(&mut ed, &mut world);
+        let old = Collider2d::default();
+        world.insert(e, old.clone());
+        chord(&mut ed, &mut world, &[ENTER]);
+        assert!(ed.collider_trace.is_none());
+        assert_eq!(world.get::<Collider2d>(e), Some(&old));
+        ed.run(&mut world, ed.ids.trace_collider);
+        trace_ready(&mut ed, &mut world);
+        let path = ed.root.join("trace.png");
+        let mut meta = engine_scene::AssetMeta::read(&path);
+        meta.sprite.pixels_per_unit = 1234.;
+        meta.write(&path, world.get::<Sprite>(e).unwrap().image.file)
+            .unwrap();
+        chord(&mut ed, &mut world, &[ENTER]);
+        wait_for(&mut ed, &mut world, |ed| ed.collider_trace.is_none());
+        assert!(ed.collider_trace.is_none());
+        assert_eq!(ed.history.steps().count(), steps);
+        assert_eq!(world.get::<Collider2d>(e), Some(&old));
+        let _ = std::fs::remove_dir_all(&ed.root);
     }
 
     #[test]

@@ -2018,6 +2018,84 @@ fn a_click_in_the_2d_view_picks_the_sprite_that_shows_there() {
         std::fs::write(path, png).unwrap();
     }
     assert!(cyan >= 6, "2D collider edge at {x},{y}: {cyan} pixels");
+
+    // The preview should follow only the opaque half, and should still
+    // leave the original box in the world until Enter is pressed.
+    assert!(game.run_command(player.world_mut(), "physics2d.trace"));
+    let start = std::time::Instant::now();
+    while !game.collider_trace_ready() && start.elapsed().as_secs() < 10 {
+        editor_frame(&mut player, &mut game, &mut overlay);
+    }
+    assert!(game.collider_trace_ready());
+    for _ in 0..3 {
+        editor_frame(&mut player, &mut game, &mut overlay);
+    }
+    let rgba = player
+        .capture_overlaid(&mut game, Some(&mut overlay))
+        .unwrap()
+        .unwrap();
+    if let Ok(path) = std::env::var("ENGINE_EDITOR_TRACE_PNG") {
+        let png = engine_render::png::encode_png(
+            width,
+            height,
+            engine_render::png::PngFormat::Rgba,
+            &rgba,
+        )
+        .unwrap();
+        std::fs::write(path, png).unwrap();
+    }
+    let [x, y] = game
+        .screen_point(Vec3::new(0.0, 0.75, 0.0))
+        .unwrap()
+        .map(|n| n.round() as i32);
+    let mut along = 0;
+    for py in y - 5..=y + 5 {
+        for px in x - 2..=x + 2 {
+            let at = (py as usize * width as usize + px as usize) * 4;
+            let [r, g, b] = [rgba[at], rgba[at + 1], rgba[at + 2]];
+            if b > 140 && g > 140 && r < g {
+                along += 1
+            }
+        }
+    }
+    assert!(along >= 8, "trace follows the centre seam, {along} pixels");
+    assert_eq!(
+        player.world_mut().get::<engine_app::Collider2d>(front),
+        Some(&engine_app::Collider2d::default())
+    );
+    for pressed in [true, false] {
+        send(
+            &mut game,
+            WindowEventKind::Key {
+                virtual_key: 0x0d,
+                scancode: 0x1c,
+                pressed,
+                extended: false,
+                repeat: false,
+            },
+        );
+        editor_frame(&mut player, &mut game, &mut overlay);
+    }
+    let start = std::time::Instant::now();
+    while player
+        .world_mut()
+        .get::<engine_app::Collider2d>(front)
+        .unwrap()
+        .points
+        .is_empty()
+        && start.elapsed().as_secs() < 10
+    {
+        editor_frame(&mut player, &mut game, &mut overlay);
+    }
+    let shape = player
+        .world_mut()
+        .get::<engine_app::Collider2d>(front)
+        .unwrap();
+    assert_eq!(shape.points.len(), 4);
+    for p in &shape.points {
+        assert!(p.x == -1. || p.x == 0.);
+        assert_eq!(p.y.abs(), 1.);
+    }
     overlay.destroy(&mut player).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

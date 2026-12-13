@@ -16,6 +16,7 @@ mod checker;
 mod clip_events;
 mod code;
 mod collider2d;
+mod collider_trace;
 mod complete;
 mod dope;
 mod draw;

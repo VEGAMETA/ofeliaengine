@@ -116,6 +116,19 @@ fn the_editors_frames_do_not_allocate() {
     for name in ["a.txt", "b.txt", "c.txt"] {
         std::fs::write(dir.join("props").join(name), "a note\n").unwrap();
     }
+    let pixel_id = AssetId::new();
+    let pixel_file = dir.join("props/box.png");
+    let png = engine_render::png::encode_png(
+        16,
+        16,
+        engine_render::png::PngFormat::Rgba,
+        &[255; 16 * 16 * 4],
+    )
+    .unwrap();
+    std::fs::write(&pixel_file, png).unwrap();
+    engine_scene::AssetMeta::default()
+        .write(&pixel_file, pixel_id)
+        .unwrap();
     let (width, height) = (1280u32, 720u32);
     let settings = PlayerSettings {
         title: String::from("editor allocations"),
@@ -153,25 +166,26 @@ fn the_editors_frames_do_not_allocate() {
         (120, 600),
         (1180, 200),
     ];
-    let mut frame = |n: usize| {
+    let frame = |n: usize,
+                 player: &mut Player,
+                 game: &mut engine_editor::EditorGame<NoGame>,
+                 overlay: &mut engine_editor::EditorOverlay| {
         let (x, y) = spots[n % spots.len()];
         game.event(&WindowEvent {
             window: WindowId(0),
             time: std::time::Instant::now(),
             kind: WindowEventKind::CursorMoved { x, y },
         });
-        player
-            .frame_overlaid(&mut game, Some(&mut overlay))
-            .unwrap();
+        player.frame_overlaid(game, Some(overlay)).unwrap();
         player.set_view_rect(game.view_rect());
-        game.sync_assets(&mut player);
+        game.sync_assets(player);
     };
     for n in 0..240 {
-        frame(n);
+        frame(n, &mut player, &mut game, &mut overlay);
     }
     COUNTING.with(|c| c.set(true));
     for n in 0..240 {
-        frame(n);
+        frame(n, &mut player, &mut game, &mut overlay);
     }
     COUNTING.with(|c| c.set(false));
     assert_eq!(game.selection(), [crate_3], "still selected");
@@ -204,23 +218,41 @@ fn the_editors_frames_do_not_allocate() {
         if n == 120 {
             COUNTING.with(|c| c.set(true));
         }
-        let (x, y) = spots[n % spots.len()];
-        game.event(&WindowEvent {
-            window: WindowId(0),
-            time: std::time::Instant::now(),
-            kind: WindowEventKind::CursorMoved { x, y },
-        });
-        player
-            .frame_overlaid(&mut game, Some(&mut overlay))
-            .unwrap();
-        player.set_view_rect(game.view_rect());
-        game.sync_assets(&mut player);
+        frame(n, &mut player, &mut game, &mut overlay);
     }
     COUNTING.with(|c| c.set(false));
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     println!(
         "{} allocations in 120 frames with 2D collider tools",
         allocations - base
+    );
+    player.world_mut().insert(
+        crate_3,
+        engine_app::Sprite::new(engine_scene::AssetRef::file(pixel_id)),
+    );
+    assert!(game.run_command(player.world_mut(), "physics2d.trace"));
+    let started = std::time::Instant::now();
+    while !game.collider_trace_ready() && started.elapsed().as_secs() < 10 {
+        player
+            .frame_overlaid(&mut game, Some(&mut overlay))
+            .unwrap();
+        player.set_view_rect(game.view_rect());
+        game.sync_assets(&mut player);
+    }
+    assert!(game.collider_trace_ready());
+    for n in 0..240 {
+        if n == 120 {
+            COUNTING.with(|c| c.set(true));
+        }
+        frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    assert!(game.collider_trace_ready());
+    let previous = allocations;
+    let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 frames with the trace preview",
+        allocations - previous
     );
     if allocations > 0
         && let Ok(traces) = TRACES.lock()

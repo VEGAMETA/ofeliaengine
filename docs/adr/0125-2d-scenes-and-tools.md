@@ -1366,3 +1366,22 @@ Each of the 512 binary 3 × 3 images gives the same result as all pixel corners.
 For the 2048 × 2048 disc on ref-1 the median was 613.4 µs on decoded pixels
 (optimized dev, 51 runs). This is an authoring operation. There is no per-tick work,
 asset format change or dependency.
+
+### Trace from Pixels in the editor
+
+A synchronous command would read and decode the image on the UI thread. Spawning
+a new decode on every arrow key could leave several copies of a large sheet alive.
+Instead a single worker owns one decoded sheet for the lifetime of the preview.
+It coalesces queued settings and returns points through a channel. The editor keeps
+the original component until Enter. It accepts a result only for the current alpha
+and budget, validates the world-space hull, and draws the actual retained vertices.
+The editor thread neither reads files nor waits on a worker. With a settled preview
+it skips channel polling. Dropping the sender ends the worker.
+
+Enter asks the worker to check the size and modification time of the source and its
+metadata again. The editor also checks the entity, sprite, collider and asset entry.
+File stamps cannot detect a same-size in-place edit with a deliberately restored
+timestamp. Escape, losing focus, leaving the view or changing selection discards
+the draft. Applying subtracts the old offset from the new local points to preserve
+the offset and every surface property. Tests cover new and existing components,
+undo and redo, stale results and a GPU capture through a half-transparent sprite.

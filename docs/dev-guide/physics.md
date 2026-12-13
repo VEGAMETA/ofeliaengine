@@ -594,6 +594,25 @@ Edit Collider**. Drag the orange centre to move the shape relative to its entity
 Release to commit one undo step. **Esc** during a drag cancels that change. Press
 **Tab** again to finish. Choose a different entity to leave the tool.
 
+### Trace a collider from a sprite
+
+1. Select the sprite in the 2D scene view. Run **2D Physics → Trace from Pixels**
+   in the command palette. A sprite without a collider can use this too.
+2. Check the mint outline and its vertices. **Up** and **Down** change the minimum
+   alpha in steps of 1, or 10 with **Shift**. The initial value is 26 out of 255.
+   **Left** and **Right** set a limit of 3 to 8 vertices. Box2D can keep fewer.
+3. **Enter** applies the preview in one undo step. **Esc** cancels. Use **Tab**
+   afterwards to adjust the points.
+
+Only the current source frame is traced. The tool uses the pixel edges, the frame's
+pivot and the sprite's flips and size, including nine-slice borders and repeated
+images. A single convex hull fills holes and spans transparent gaps between separate
+parts. Reducing the vertex count may cut corners. Check the preview before applying.
+The existing offset, material, collision layer and sensor setting are preserved.
+
+The result is a normal polygon. It stays fixed when the animation advances. If the
+image or its import settings change during preview, run the command again.
+
 ### Rust API
 
 Rust games can use `engine_physics2d`, a small layer over Box2D v3.

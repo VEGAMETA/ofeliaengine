@@ -883,6 +883,9 @@ Last updated: 2026-12-13.
     contexts, the seekable decoder, legacy frames, zstd-sys) fixed by zstd 0.14.3,
     zstd-safe 8.2 and zstd-sys 2.1.2 in `engine_assets`, `engine_render` and `engine_save`;
     no code changed; cargo-deny green again.
+  - **E13-5 Trace from Pixels** (ADR 0125) fits one convex collider to a sprite
+    frame in the background. Adjust the alpha threshold and vertex limit in the
+    preview. Enter applies one undoable change and Esc cancels it.
   - **E13-5 viewport colliders** (ADR 0125) draw Box2D's boundary for the selection
     or every active collider (Alt+C). Tab edits the offset and shape with a preview
     and one undo step per change. The polygon inspector reuses its text storage.
