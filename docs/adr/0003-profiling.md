@@ -79,7 +79,6 @@ without Tracy.
 - Per-frame zone creation does not allocate after the first execution of each call site.
   The zero-allocation test passes with Tracy enabled.
 - Later work:
-  - GPU zones through tracy-client's GPU context API, together with `engine_rhi`;
   - memory profiling through a profiled global allocator, when the runtime chooses its
     allocator (mimalloc, §5);
   - Luau zones (`engine_script`);
@@ -87,3 +86,28 @@ without Tracy.
   - the in-process editor profiler, which will hook into the same macros.
 - A Tracy upgrade means bumping tracy-client-sys and telling developers which profiler
   version to download (`docs/dev-guide/profiling.md`).
+
+## Addendum (2026-12-13). GPU zones and frame boundaries
+
+**Context.** The player produced no frame boundaries in a capture. The graph sent
+the timestamps of a whole frame to Tracy alongside those of its passes. Only passes
+had GPU zones. The [Tracy 0.14.1 worker](https://github.com/wolfpld/tracy/blob/v0.14.1/server/TracyWorker.cpp#L5833-L5846)
+looks up a zone for each timestamp and dereferences it. A recording could end with
+an access violation in the capture process. Disabling GPU contexts allowed a CPU
+capture but removed queue timing from the recording.
+
+**Decision.** Leave the two raw frame timestamps with the engine. Send pass pairs
+only, using [ADR 0011](0011-render-graph.md)'s disjoint ranges. This also keeps
+the graphics queue timeline flat. A GPU zone wrapped around the frame would add a
+nesting level and would still leave work on a second queue outside it.
+
+`GpuContext::recording` tells the graph whether to open GPU zones for a new frame
+slot. A normal build with Tracy buffers from startup. An on-demand build waits
+for a connection. Reading back a slot must respect the decision at recording time,
+including when attachment happened between recording and readback. An observed
+disconnect invalidates outstanding pairs. This follows the connection checks in
+[Tracy's Vulkan integration](https://github.com/wolfpld/tracy/blob/v0.14.1/public/tracy/TracyVulkan.hpp).
+Both sources were read on 2026-12-13 (BSD-3-Clause). No source code was copied.
+
+The player marks each completed game frame once, including offscreen rendering.
+Skipped redraws and interpolated images have no game frame of their own.

@@ -39,8 +39,59 @@ pub struct PassTime {
     pub span_us: f32,
 }
 
+/// Tracy has 16-bit query ids per queue. Each in-flight slot gets a fixed,
+/// disjoint range, independent of how far its Vulkan query pool has grown.
+/// The default empty range records no events (including while disconnected
+/// in on-demand mode). A pass must fit both timestamps or it is skipped.
+#[derive(Clone, Copy, Debug, Default)]
+struct TracyQueries {
+    base: u32,
+    count: u32,
+}
+
+impl TracyQueries {
+    fn new(slot: usize, slots: usize) -> Self {
+        if slot >= slots {
+            return Self::default();
+        }
+        let count = (usize::from(u16::MAX) + 1) / slots;
+        Self {
+            base: (slot * count) as u32,
+            count: count as u32,
+        }
+    }
+
+    fn pair(self, first: u32) -> Option<(u16, u16)> {
+        if first.checked_add(1)? >= self.count {
+            return None;
+        }
+        let begin = (self.base + first) as u16;
+        Some((begin, begin + 1))
+    }
+
+    fn upload(
+        self,
+        passes: &[(&'static str, Option<u32>, u32)],
+        results: &[u64],
+        mask: u64,
+        mut emit: impl FnMut(u16, i64),
+    ) {
+        // The extra timestamps that bracket the whole frame have no matching
+        // Tracy zone. Only replay actual pass pairs, in recording order.
+        for &(_, _, first) in passes {
+            let Some((a, b)) = self.pair(first) else {
+                break;
+            };
+            let i = first as usize;
+            emit(a, (results[i] & mask) as i64);
+            emit(b, (results[i + 1] & mask) as i64);
+        }
+    }
+}
+
 #[derive(Default)]
 struct SlotQueries {
+    trace: TracyQueries,
     pool: vk::QueryPool,
     capacity: u32,
     /// Passes recorded in this slot's last frame: name, scope and first query index.
@@ -119,11 +170,6 @@ impl Timing {
         self.frame_us
     }
 
-    fn tracy_query(&self, slot: usize, query: u32) -> u16 {
-        let capacity = self.slots[slot].capacity;
-        ((slot as u32 * capacity + query) & 0xFFFF) as u16
-    }
-
     /// Whether timestamp `a` comes after `b` (the counter may wrap within its valid bits;
     /// one frame is far shorter than half its period).
     fn later(&self, a: u64, b: u64) -> bool {
@@ -143,6 +189,12 @@ impl Timing {
     ///
     /// `slot`'s previous frame has finished on the GPU.
     pub(crate) unsafe fn collect(&mut self, device: &ash::Device, slot: usize) {
+        if engine_profiler::ENABLED && self.tracy.as_ref().is_some_and(|t| !t.recording()) {
+            // A later connection has never seen outstanding zones from a past one.
+            for old in &mut self.slots {
+                old.trace = TracyQueries::default();
+            }
+        }
         let state = &mut self.slots[slot];
         self.times.clear();
         self.frame_us = None;
@@ -189,12 +241,14 @@ impl Timing {
                         self.ticks_us(self.results[begin as usize], self.results[end as usize]),
                     );
                 }
-                if let Some(tracy) = &self.tracy {
-                    let capacity = state.capacity;
-                    for (query, &timestamp) in self.results.iter().enumerate() {
-                        let id = ((slot as u32 * capacity + query as u32) & 0xFFFF) as u16;
-                        tracy.upload(id, (timestamp & self.valid_mask) as i64);
-                    }
+                if engine_profiler::ENABLED
+                    && let Some(tracy) = &self.tracy
+                {
+                    state
+                        .trace
+                        .upload(&state.pending, &self.results, self.valid_mask, |q, t| {
+                            tracy.upload(q, t)
+                        });
                 }
             }
         }
@@ -218,7 +272,19 @@ impl Timing {
         slot: usize,
         queries: u32,
     ) {
+        let slots = self.slots.len();
         let state = &mut self.slots[slot];
+        if engine_profiler::ENABLED {
+            state.trace = if self
+                .tracy
+                .as_ref()
+                .is_some_and(engine_profiler::GpuContext::recording)
+            {
+                TracyQueries::new(slot, slots)
+            } else {
+                TracyQueries::default()
+            };
+        }
         if state.capacity < queries {
             if !state.pool.is_null() {
                 // SAFETY: the slot's previous frame has finished.
@@ -297,7 +363,6 @@ impl Timing {
         if query + 2 > self.slots[slot].capacity {
             return;
         }
-        let id = self.tracy_query(slot, query);
         let state = &mut self.slots[slot];
         // SAFETY: the query was reset in this frame.
         unsafe {
@@ -310,7 +375,10 @@ impl Timing {
         };
         state.pending.push((name, scope, query));
         state.written += 1;
-        if let Some(tracy) = &self.tracy {
+        if engine_profiler::ENABLED
+            && let Some(tracy) = &self.tracy
+            && let Some((id, _)) = state.trace.pair(query)
+        {
             tracy.begin_zone(name, id);
         }
     }
@@ -335,7 +403,6 @@ impl Timing {
             return;
         }
         let query = state.written;
-        let id = self.tracy_query(slot, query);
         let state = &mut self.slots[slot];
         // SAFETY: as above.
         unsafe {
@@ -347,7 +414,10 @@ impl Timing {
             )
         };
         state.written += 1;
-        if let Some(tracy) = &self.tracy {
+        if engine_profiler::ENABLED
+            && let Some(tracy) = &self.tracy
+            && let Some((_, id)) = state.trace.pair(query - 1)
+        {
             tracy.end_zone(id);
         }
     }
@@ -444,5 +514,74 @@ unsafe fn calibrate(device: &Device, queue: Queue) -> Option<u64> {
         }
         d.destroy_command_pool(pool, None);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TracyQueries;
+
+    #[test]
+    fn tracy_gets_only_pass_pairs_and_never_frame_marks() {
+        let ids = TracyQueries::new(0, 2);
+        let mut seen = Vec::new();
+        let passes = [("first", None, 1), ("second", Some(7), 3)];
+        ids.upload(
+            &passes,
+            &[100, 101, 102, 103, 104, 105],
+            u64::MAX,
+            |q, t| seen.push((q, t)),
+        );
+        assert_eq!(seen, [(1, 101), (2, 102), (3, 103), (4, 104)]);
+        // Compute queues have no frame markers. Query zero belongs to a pass.
+        seen.clear();
+        ids.upload(&[("compute", None, 0)], &[258, 259], 0xff, |q, t| {
+            seen.push((q, t))
+        });
+        assert_eq!(seen, [(0, 2), (1, 3)]);
+    }
+
+    #[test]
+    fn tracy_ranges_do_not_overlap_when_slots_grow_independently() {
+        let a = TracyQueries::new(0, 2);
+        let b = TracyQueries::new(1, 2);
+        // Previously slot 0's 65th query aliased query 1 of a 64-wide slot 1.
+        assert_ne!(a.pair(65), b.pair(1));
+        assert_eq!(a.pair(32766), Some((32766, 32767)));
+        assert_eq!(b.pair(32766), Some((65534, 65535)));
+        assert!(a.pair(32767).is_none());
+        assert!(b.pair(u32::MAX).is_none());
+        assert!(TracyQueries::new(0, 0).pair(0).is_none());
+        assert!(TracyQueries::new(0, 65536).pair(0).is_none());
+        for n in 1..=16 {
+            let mut last = None;
+            for k in 0..n {
+                let ids = TracyQueries::new(k, n);
+                let (begin, _) = ids.pair(0).unwrap();
+                assert!(last.is_none_or(|end| begin > end));
+                last = ids.pair(ids.count - 2).map(|p| p.1);
+                assert!(ids.pair(ids.count - 1).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn tracy_skips_unannounced_or_partial_pairs() {
+        let disabled = TracyQueries::default();
+        disabled.upload(
+            &[("before connection", None, 0)],
+            &[17, 23],
+            u64::MAX,
+            |_, _| panic!("unmatched timestamp"),
+        );
+        let ids = TracyQueries { base: 12, count: 3 };
+        let mut seen = Vec::new();
+        ids.upload(
+            &[("ok", None, 0), ("too large", None, 2)],
+            &[1, 2, 3, 4],
+            u64::MAX,
+            |q, t| seen.push((q, t)),
+        );
+        assert_eq!(seen, [(12, 1), (13, 2)]);
     }
 }

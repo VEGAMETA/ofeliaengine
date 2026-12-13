@@ -373,6 +373,14 @@ impl core::fmt::Debug for GpuContext {
 }
 
 impl GpuContext {
+    /// Whether a queue should announce new GPU zones. On-demand captures only
+    /// start collecting after attachment. Regular captures buffer from startup.
+    /// Keep this choice with the queries until their timestamps arrive.
+    #[inline]
+    pub fn recording(&self) -> bool {
+        ENABLED && (!cfg!(feature = "tracy-ondemand") || is_connected())
+    }
+
     /// A Vulkan GPU context. `gpu_timestamp` is a timestamp taken at (about) the current
     /// CPU time and `period_ns` the timestamp period. `None` when profiling is compiled
     /// out or the client is not running.
