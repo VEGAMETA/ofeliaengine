@@ -4,7 +4,7 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-12-11.
+Last updated: 2026-12-13.
 
 ## 0. Now (2026-10-22)
 
@@ -883,6 +883,9 @@ Last updated: 2026-12-11.
     contexts, the seekable decoder, legacy frames, zstd-sys) fixed by zstd 0.14.3,
     zstd-safe 8.2 and zstd-sys 2.1.2 in `engine_assets`, `engine_render` and `engine_save`;
     no code changed; cargo-deny green again.
+  - **E13-5 viewport colliders** (ADR 0125) draw Box2D's boundary for the selection
+    or every active collider (Alt+C). Tab edits the offset and shape with a preview
+    and one undo step per change. The polygon inspector reuses its text storage.
   - **E13-5a, Box2D 3.2.0** (ADR 0125): updated the vendored backend and the C shim
     for query origins and kinematic targets. Resting contact, casts, deterministic
     stepping, platforms and steady-state allocations passed their release tests.
@@ -1839,10 +1842,9 @@ Left in the core: recording on the job system.
 
 ## 4. In flight
 
-Nothing beside the editor's queue (2026-10-22): the coordinator takes its items in §0's
-order, E5-5 next, one PR at a time. The records of what was here before (localization,
-colliders made from meshes, video playback, meshlets, custom materials) are under their
-items in §0 and §5; what is left of 8c (the rules file) is queue item 3.
+The project settings and 2D scene physics are on main (#534). Current work is the
+2D collider tool in E13-5 (ADR 0125). More tile map work and external AI agent
+integration are deferred at the owner's request. §5 retains the historical queue.
 
 ## 5. Queue (in order)
 

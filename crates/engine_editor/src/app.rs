@@ -1203,6 +1203,7 @@ struct CommandIds {
     hollow: CommandId,
     /// Tab: editing the selected brushes' faces (E2b-5).
     edit_faces: CommandId,
+    edit_collider: CommandId,
     /// A blockout group written as a glTF beside the scene (E2b-6).
     export: CommandId,
     /// Blockout groups baked into glTF files drawn in their place, and back (E2b-6).
@@ -1458,6 +1459,7 @@ fn commands() -> (Commands, CommandIds) {
         draw_cut: c.register("blockout.draw_cut", "Blockout", "Draw Cut"),
         hollow: c.register("blockout.hollow", "Blockout", "Room or Solid"),
         edit_faces: c.register("blockout.edit_faces", "Blockout", "Edit Faces"),
+        edit_collider: c.register("physics2d.edit_collider", "2D Physics", "Edit Collider"),
         export: c.register("blockout.export", "Blockout", "Export to glTF"),
         bake: c.register("blockout.bake", "Blockout", "Bake to Mesh"),
         unbake: c.register("blockout.unbake", "Blockout", "Unbake"),
@@ -3934,6 +3936,7 @@ struct Editor {
     gizmo_drag: Option<GizmoDrag>,
     /// Editing brushes' faces (Tab, ADR 0110 E2b-5).
     face_edit: Option<FaceEdit>,
+    collider_edit: Option<crate::collider2d::Edit>,
     /// Painting a tile map (Tab, ADR 0125's E13-3c).
     tile_paint: Option<crate::tiles::TilePaint>,
     /// What tile painting paints (a cell's value), kept between paintings.
@@ -4083,6 +4086,7 @@ struct Editor {
     /// The 2D view's outlines of the selected sprites (E13-1b-7): the selection's, the
     /// active one's.
     sprite_outline: [Vec<[Vec3; 2]>; 2],
+    collider_outlines: crate::collider2d::Outlines,
     /// The entities [`Self::sprite_outline`] walks, kept between frames.
     sprite_stack: Vec<Entity>,
     cameras_q: Option<QueryState<(Entity, &'static Camera, &'static GlobalTransform)>>,
@@ -4985,6 +4989,7 @@ impl Editor {
             gizmo_shown: false,
             gizmo_drag: None,
             face_edit: None,
+            collider_edit: None,
             tile_paint: None,
             tile_brush: None,
             export_group: None,
@@ -5060,6 +5065,7 @@ impl Editor {
             pixel_grid: Vec::new(),
             camera_frame: Vec::new(),
             sprite_outline: Default::default(),
+            collider_outlines: Default::default(),
             sprite_stack: Vec::new(),
             cameras_q: None,
             nav_settings,
@@ -5225,6 +5231,9 @@ impl Editor {
             WindowEventKind::Focused(focused) => {
                 if !focused {
                     input.focus_lost();
+                    if let Some(edit) = &mut self.collider_edit {
+                        edit.cancel();
+                    }
                     if let Some(t) = &mut self.key_transform {
                         t.cancel = true;
                     }
@@ -5490,6 +5499,14 @@ impl Editor {
             over_graph.then_some(self.ids.enter_function)
         } else if tile_map {
             over_view.then_some(self.ids.paint_tiles)
+        } else if self.orbit.flat.is_some()
+            && (self.collider_edit.is_some()
+                || self
+                    .active()
+                    .is_some_and(|e| world.get::<engine_app::Collider2d>(e).is_some()))
+            && self.active_sheet.is_none()
+        {
+            over_view.then_some(self.ids.edit_collider)
         } else if character {
             over_view.then_some(self.ids.edit_joints)
         } else {
@@ -6707,6 +6724,9 @@ impl Editor {
         }
         if self.draw.is_some() {
             let _ = write!(self.status, "{}  ·  ", draw::HELP);
+        }
+        if self.collider_edit.is_some() {
+            self.status.push_str("2D collider  ·  Drag a handle or the orange centre  ·  Polygon: Alt+click adds, Delete removes a point  ·  Esc cancels  ·  Tab ends  ·  ");
         }
         if self.face_edit.is_some() {
             let _ = write!(self.status, "{FACES_HELP}  ·  ");
@@ -9150,6 +9170,18 @@ impl Editor {
         self.input.next_frame();
         self.pixel_grid_frame();
         self.camera_frame_frame(world);
+        let flat = self
+            .orbit
+            .flat
+            .zip(self.view_rect)
+            .filter(|_| !self.game_view())
+            .map(|(height, rect)| (self.orbit.target.z, rect[3] as f32 / height));
+        let preview = self
+            .collider_edit
+            .as_ref()
+            .and_then(crate::collider2d::Edit::preview);
+        self.collider_outlines
+            .frame(world, &self.selection, self.show_colliders, flat, preview);
         let eye = self.orbit.eye();
         if let Some(camera) = camera
             && let Some(c) = world.get_mut::<Camera>(camera)
@@ -10057,6 +10089,7 @@ impl Editor {
     /// is scrolled into view.
     fn selection_changed(&mut self, before: Option<Entity>) {
         if self.active() != before {
+            self.collider_edit = None;
             self.open_choice = None;
             self.typing = None;
             self.drag = None;
@@ -10135,6 +10168,7 @@ impl Editor {
             && self.gizmo_drag.is_none()
             && self.side_drag.is_none()
             && self.sound_drag.is_none()
+            && self.collider_edit.is_none()
             && self.face_edit.as_ref().is_none_or(|f| !f.dragging())
             && self.key_transform.is_none()
             && self.draw.is_none()
@@ -10521,7 +10555,11 @@ impl Editor {
         self.view_icons.clear();
         self.reach_lines.clear();
         self.zone_label.clear();
-        let Some(rect) = self.view_rect.filter(|_| self.overlays) else {
+        // The camera icon can cover the centre handle of a sprite at the origin.
+        let Some(rect) = self
+            .view_rect
+            .filter(|_| self.overlays && self.collider_edit.is_none())
+        else {
             return;
         };
         let view = ViewProj::new(&self.orbit, rect);
@@ -11215,6 +11253,15 @@ impl Editor {
             self.hovered_side = None;
             return;
         }
+        if self.collider_edit.is_some() {
+            self.collider_frame(world, &view, cursor, scale);
+            self.hovered_handle = None;
+            self.handles.clear();
+            self.sound_handles.clear();
+            self.hovered_sound = None;
+            self.hovered_side = None;
+            return;
+        }
         // Editing faces: the faces have the pointer, the gizmo and the handles hide.
         if self.face_edit.is_some() {
             self.faces_frame(world, &view, cursor);
@@ -11897,6 +11944,178 @@ impl Editor {
                 .layout(view, Mode::Rotate, turn.drag.pivot, turn.drag.axes, scale);
         self.hovered_handle = Some(turn.drag.handle);
         self.joint_turn = Some(turn);
+    }
+
+    fn toggle_collider_edit(&mut self, world: &World) {
+        if self.collider_edit.take().is_some() {
+            return;
+        }
+        let Some(e) = self
+            .active()
+            .filter(|&e| world.get::<engine_app::Collider2d>(e).is_some())
+        else {
+            self.say(String::from("Select an entity with a Collider2d"));
+            return;
+        };
+        if self.orbit.flat.is_none()
+            || self.game_view()
+            || self.tile_paint.is_some()
+            || self.draw.is_some()
+            || self.key_transform.is_some()
+            || self.gizmo_drag.is_some()
+        {
+            self.say(String::from(
+                "Open the 2D scene view and finish the current tool first",
+            ));
+            return;
+        }
+        self.press_at = None;
+        self.face_edit = None;
+        self.joint_edit = None;
+        self.collider_edit = Some(crate::collider2d::Edit::new(e));
+    }
+
+    fn set_collider(
+        &mut self,
+        world: &mut World,
+        e: Entity,
+        shape: engine_app::Collider2d,
+        action: &str,
+    ) {
+        if world.get::<engine_app::Collider2d>(e) == Some(&shape) {
+            return;
+        }
+        // A newly chosen Polygon starts empty. Keep the first two clicks
+        // undoable as the user draws, but never collapse an existing hull.
+        let starting = shape.shape == engine_app::ColliderShape2d::Polygon
+            && shape.points.len() < 3
+            && world
+                .get::<engine_app::Collider2d>(e)
+                .is_some_and(|old| old.shape == shape.shape && old.points.len() < 3);
+        if !starting && shape.world_outline(world, e).is_none() {
+            self.say(String::from(
+                "Invalid 2D shape. Check the transform and the hull's size and points.",
+            ));
+            return;
+        }
+        self.history.begin(action, None);
+        self.history.touch(world, e);
+        world.insert(e, shape);
+        self.history.commit(world);
+    }
+
+    fn delete_collider_point(&mut self, world: &mut World) {
+        let Some(edit) = &self.collider_edit else {
+            return;
+        };
+        let e = edit.entity;
+        let hit = self
+            .input
+            .cursor()
+            .and_then(|at| edit.hit(Vec2::from_array(at), self.scale.max(0.5)));
+        let Some(crate::collider2d::Handle::Point(i)) = hit else {
+            self.say(String::from(
+                "Hover a polygon point to delete it. Tab leaves shape editing.",
+            ));
+            return;
+        };
+        if edit.preview().is_some() || self.active() != Some(e) {
+            return;
+        }
+        if let Some(c) = world.get::<engine_app::Collider2d>(e)
+            && c.shape == engine_app::ColliderShape2d::Polygon
+            && i < c.points.len()
+        {
+            if c.points.len() <= 3 {
+                self.say(String::from("A polygon needs at least three points"));
+                return;
+            }
+            let mut next = c.clone();
+            next.points.remove(i);
+            self.set_collider(world, e, next, "Delete Collider Point");
+        }
+    }
+
+    fn collider_frame(
+        &mut self,
+        world: &mut World,
+        view: &ViewProj,
+        cursor: Option<Vec2>,
+        scale: f32,
+    ) {
+        let Some(mut edit) = self.collider_edit.take() else {
+            return;
+        };
+        let e = edit.entity;
+        let Some(collider) = world.get::<engine_app::Collider2d>(e) else {
+            return;
+        };
+        if self.active() != Some(e)
+            || self.orbit.flat.is_none()
+            || self.game_view()
+            || self.tile_paint.is_some()
+            || self.draw.is_some()
+            || self.key_transform.is_some()
+        {
+            return;
+        }
+        let Some(p) = crate::collider2d::Placement::new(world_affine(world, e)) else {
+            self.say(String::from("A collider needs a nonzero scale in XY"));
+            return;
+        };
+        let free = self.command_palette.is_none()
+            && self.ui.editing().is_none()
+            && !self.add_open
+            && self.open_choice.is_none()
+            && !self.view_menu_open
+            && self.renaming.is_none();
+        let pointer = cursor.filter(|&at| free && !self.camera_drag && view.contains(at));
+        if free && self.ui.input().keys.contains(&UiKey::Escape) {
+            if !edit.cancel() {
+                return;
+            }
+        } else if edit.preview().is_some() {
+            if let Some(at) = cursor {
+                edit.slide(
+                    view,
+                    at,
+                    &self.snapping,
+                    self.input.shift(),
+                    self.input.ctrl(),
+                );
+            }
+            if self.input.released(Button::Left) {
+                if let Some(next) = edit.finish(collider) {
+                    self.set_collider(world, e, next, "Edit 2D Collider");
+                }
+            } else if !self.input.held(Button::Left) {
+                edit.cancel();
+            }
+        }
+        let Some(current) = world.get::<engine_app::Collider2d>(e) else {
+            return;
+        };
+        edit.layout(current, p, view, self.orbit.target.z);
+        if edit.preview().is_none() {
+            edit.hovered = pointer.and_then(|at| edit.hit(at, scale));
+            if let Some(at) = pointer.filter(|_| self.input.pressed(Button::Left)) {
+                if self.input.alt() && current.shape == engine_app::ColliderShape2d::Polygon {
+                    if current.points.len() >= engine_app::Collider2d::MAX_POINTS {
+                        self.say(String::from("A polygon can have at most eight points"));
+                    } else {
+                        let mut next = current.clone();
+                        next.points
+                            .push(p.local(view.ray(at).0.truncate()) - current.offset);
+                        self.set_collider(world, e, next, "Add Collider Point");
+                    }
+                } else if edit.hovered.is_some() {
+                    edit.start(current, p, view, at);
+                } else {
+                    return;
+                }
+            }
+        }
+        self.collider_edit = Some(edit);
     }
 
     fn toggle_face_edit(&mut self, world: &World) {
@@ -13075,6 +13294,7 @@ impl Editor {
         self.key_transform = None;
         self.draw = None;
         self.face_edit = None;
+        self.collider_edit = None;
         self.drag = None;
         self.gizmo_drag = None;
         if let Some(turn) = self.joint_turn.take()
@@ -13629,6 +13849,7 @@ impl Editor {
         self.draw = None;
         self.drawn = None;
         self.face_edit = None;
+        self.collider_edit = None;
         self.drag = None;
         self.gizmo_drag = None;
         self.side_drag = None;
@@ -20435,6 +20656,9 @@ impl Editor {
             self.drag = None;
             self.side_drag = None;
             self.sound_drag = None;
+            if let Some(edit) = &mut self.collider_edit {
+                edit.cancel();
+            }
             if let Some(f) = &mut self.face_edit {
                 f.drag = None;
                 f.corner_drag = None;
@@ -20672,7 +20896,10 @@ impl Editor {
             self.start_draw(op);
         } else if id == ids.hollow {
             self.toggle_rooms(world);
+        } else if id == ids.edit_collider {
+            self.toggle_collider_edit(world);
         } else if id == ids.edit_faces {
+            self.collider_edit = None;
             self.toggle_face_edit(world);
         } else if id == ids.edit_joints {
             self.toggle_joint_edit();
@@ -20804,6 +21031,7 @@ impl Editor {
         } else if id == ids.keep_list {
             self.keep_list(world);
         } else if id == ids.view_2d {
+            self.collider_edit = None;
             self.camera_move = None;
             match self.orbit_3d.take() {
                 Some(back) if self.orbit.flat.is_some() => {
@@ -20894,11 +21122,17 @@ impl Editor {
         } else if id == ids.colliders {
             self.show_colliders = !self.show_colliders;
             self.collider_key.clear();
-            self.say(String::from(if self.show_colliders {
-                "Colliders shown: the brushes' pieces that collide"
-            } else {
-                "Colliders hidden"
-            }));
+            self.say(String::from(
+                if self.orbit.flat.is_some() && self.show_colliders {
+                    "Colliders shown in 2D, including sensors"
+                } else if self.orbit.flat.is_some() {
+                    "Only selected 2D colliders shown"
+                } else if self.show_colliders {
+                    "Colliders shown: the brushes' pieces that collide"
+                } else {
+                    "Colliders hidden"
+                },
+            ));
         } else if id == ids.overlays {
             self.overlays = !self.overlays;
             self.write_session(world);
@@ -21024,6 +21258,8 @@ impl Editor {
                     .any(|&e| world.get::<Disabled>(e).is_none());
                 self.set_disabled(world, &selection, on);
             }
+        } else if id == ids.delete && self.collider_edit.is_some() {
+            self.delete_collider_point(world);
         } else if id == ids.delete {
             let roots = self.selection_roots(world);
             if !roots.is_empty() {
@@ -32423,6 +32659,35 @@ fn hover(edit: &FaceEdit, view: &ViewProj, at: Vec2, reach: f32) -> Option<Hover
         .or_else(|| faces::pick(&edit.faces, view.ray(at)).map(|(i, _)| Hover::Face(i)))
 }
 
+fn draw_collider_handles(editor: &Editor, rect: [u32; 4], canvas: &mut Canvas) {
+    let Some(edit) = &editor.collider_edit else {
+        return;
+    };
+    let scale = editor.scale.max(0.5);
+    canvas.set_clip(Some(clip_of(rect)));
+    let order = Order::layer(-1);
+    for &(handle, at) in &edit.handles {
+        let (size, colour) = if Some(handle) == edit.hovered {
+            (10.0, Vec4::new(0.45, 0.85, 1.0, 1.0))
+        } else if handle == crate::collider2d::Handle::Offset {
+            (8.0, Vec4::new(1.0, 0.65, 0.18, 1.0))
+        } else {
+            (7.0, Vec4::new(0.95, 0.97, 1.0, 1.0))
+        };
+        canvas.draw(
+            &Quad::solid(at, Vec2::splat((size + 3.0) * scale))
+                .color(Vec4::new(0.04, 0.04, 0.06, 0.95))
+                .order(order),
+        );
+        canvas.draw(
+            &Quad::solid(at, Vec2::splat(size * scale))
+                .color(colour)
+                .order(order),
+        );
+    }
+    canvas.set_clip(None);
+}
+
 /// The faces being edited (ADR 0110 E2b-5), under the panels: their edges thin and light,
 /// the parts' corners as small squares, the face, edge or corner under the pointer or
 /// dragged light blue (the selection's outline is orange); while a face is dragged, how
@@ -34274,6 +34539,11 @@ impl Overlay for EditorOverlay {
                     let [boundary, inner] = &editor.nav_lines;
                     let [statics, dynamics, kinematics, sensors] = &editor.model_lines;
                     let [selected_bones, other_bones] = &editor.skeleton_lines;
+                    let outline_2d = |motion: usize| LineBatch {
+                        lines: &editor.collider_outlines.lines[motion],
+                        color: MOTION_COLORS[motion],
+                        hidden: 1.0,
+                    };
                     let models = |lines, motion: usize| LineBatch {
                         lines,
                         color: MOTION_COLORS[motion],
@@ -34339,6 +34609,10 @@ impl Overlay for EditorOverlay {
                             color: OutlineStyle::default().colors[1],
                             hidden: 1.0,
                         },
+                        outline_2d(0),
+                        outline_2d(1),
+                        outline_2d(2),
+                        outline_2d(3),
                     ];
                     self.line_lists.add_passes(
                         pass.fg,
@@ -34421,6 +34695,7 @@ impl Overlay for EditorOverlay {
                 draw_sides(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_sound_handles(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_faces(editor, rect, &self.glyphs, &mut self.canvas);
+                draw_collider_handles(editor, rect, &mut self.canvas);
                 draw_joints(editor, rect, &self.glyphs, &mut self.canvas);
                 if editor.draw.is_some() {
                     draw_drawing(editor, rect, &self.glyphs, &mut self.canvas);
@@ -42830,6 +43105,142 @@ return Coin
         );
         ed.run(&mut world, id);
         assert!(!ed.show_skeletons);
+    }
+
+    fn collider_editor(name: &str, collider: engine_app::Collider2d) -> (Editor, World, Entity) {
+        let mut world = World::new();
+        let mut ed = draw_editor(name, &mut world);
+        let e = world.spawn((
+            SceneId::new(),
+            Name::new("Collider"),
+            Transform::IDENTITY,
+            GlobalTransform::default(),
+            collider,
+        ));
+        ed.select_only(e);
+        ed.run(&mut world, ed.ids.view_2d);
+        ed.update(&mut world);
+        let centre = on_view(&ed, Vec3::ZERO);
+        mouse(&mut ed, centre, None);
+        ed.update(&mut world);
+        chord(&mut ed, &mut world, &[TAB]);
+        assert!(ed.collider_edit.is_some());
+        assert!(!ed.gizmo_shown);
+        (ed, world, e)
+    }
+
+    #[test]
+    fn collider_box_corner_keeps_the_opposite_corner_and_undoes_in_one_step() {
+        use engine_app::Collider2d;
+        let (mut ed, mut world, e) = collider_editor("collider-box", Collider2d::default());
+        let steps = ed.history.steps().count();
+        let start = Vec3::new(0.5, 0.5, 0.0);
+        drag_world(&mut ed, &mut world, start, start + Vec3::X);
+        assert_eq!(ed.history.steps().count(), steps + 1);
+        let collider = world.get::<Collider2d>(e).unwrap();
+        assert!(collider.half_extents.abs_diff_eq(Vec2::new(1.0, 0.5), 1e-4));
+        assert!(collider.offset.abs_diff_eq(Vec2::new(0.5, 0.0), 1e-4));
+        assert_eq!(*world.get::<Transform>(e).unwrap(), Transform::IDENTITY);
+        let after = collider.clone();
+        ed.run(&mut world, ed.ids.undo);
+        let e = ed.active().unwrap();
+        assert_eq!(*world.get::<Collider2d>(e).unwrap(), Collider2d::default());
+        ed.run(&mut world, ed.ids.redo);
+        assert_eq!(
+            *world.get::<Collider2d>(ed.active().unwrap()).unwrap(),
+            after
+        );
+    }
+
+    #[test]
+    fn collider_drag_preview_cancels_on_escape_and_focus_loss() {
+        use engine_app::Collider2d;
+        let (mut ed, mut world, e) = collider_editor("collider-cancel", Collider2d::default());
+        let steps = ed.history.steps().count();
+        for escape in [true, false] {
+            let at = on_view(&ed, Vec3::ZERO);
+            mouse(&mut ed, at, Some(true));
+            ed.update(&mut world);
+            let to = on_view(&ed, Vec3::Y);
+            mouse(&mut ed, to, None);
+            ed.update(&mut world);
+            let (_, preview) = ed.collider_edit.as_ref().unwrap().preview().unwrap();
+            assert!(preview.offset.abs_diff_eq(Vec2::Y, 1e-4));
+            assert_eq!(world.get::<Collider2d>(e).unwrap().offset, Vec2::ZERO);
+            if escape {
+                chord(&mut ed, &mut world, &[ESCAPE]);
+            } else {
+                event(&mut ed, WindowEventKind::Focused(false));
+            }
+            mouse(&mut ed, to, Some(false));
+            ed.update(&mut world);
+            assert!(ed.collider_edit.as_ref().unwrap().preview().is_none());
+            assert_eq!(world.get::<Collider2d>(e).unwrap().offset, Vec2::ZERO);
+            assert_eq!(ed.history.steps().count(), steps);
+        }
+        chord(&mut ed, &mut world, &[TAB]);
+        assert!(ed.collider_edit.is_none());
+    }
+
+    #[test]
+    fn collider_polygon_accepts_points_but_rejects_a_collapsed_triangle() {
+        use engine_app::{Collider2d, ColliderShape2d};
+        let collider = Collider2d {
+            shape: ColliderShape2d::Polygon,
+            sensor: true,
+            points: vec![Vec2::NEG_X, Vec2::X, Vec2::Y],
+            ..Default::default()
+        };
+        let (mut ed, mut world, e) = collider_editor("collider-polygon", collider.clone());
+        let steps = ed.history.steps().count();
+        drag_world(&mut ed, &mut world, Vec3::Y, Vec3::ZERO);
+        assert_eq!(world.get::<Collider2d>(e), Some(&collider));
+        assert_eq!(ed.history.steps().count(), steps);
+        drag_world(&mut ed, &mut world, Vec3::Y, Vec3::Y * 1.5);
+        assert!(world.get::<Collider2d>(e).unwrap().points[2].abs_diff_eq(Vec2::Y * 1.5, 1e-4));
+        let at = on_view(&ed, -Vec3::Y);
+        key(&mut ed, ALT.0, ALT.1, true);
+        click(&mut ed, &mut world, at);
+        key(&mut ed, ALT.0, ALT.1, false);
+        assert_eq!(world.get::<Collider2d>(e).unwrap().points.len(), 4);
+        ed.run(&mut world, ed.ids.delete);
+        let after = world.get::<Collider2d>(e).unwrap();
+        assert_eq!(after.points.len(), 3);
+        assert!(after.sensor);
+        assert_eq!(ed.active(), Some(e));
+        ed.run(&mut world, ed.ids.delete);
+        assert_eq!(world.get::<Collider2d>(e).unwrap().points.len(), 3);
+        assert_eq!(ed.history.steps().count(), steps + 3);
+    }
+
+    #[test]
+    fn collider_caps_use_body_axes_and_radius_uses_larger_scale() {
+        use engine_app::{Collider2d, ColliderShape2d};
+        let collider = Collider2d {
+            shape: ColliderShape2d::Capsule,
+            ..Default::default()
+        };
+        let (mut ed, mut world, e) = collider_editor("collider-capsule", collider);
+        let parent = world.spawn((
+            SceneId::new(),
+            Name::new("Parent"),
+            Transform::IDENTITY
+                .with_rotation(Quat::from_rotation_z(core::f32::consts::FRAC_PI_2))
+                .with_scale(Vec3::new(2.0, 1.0, 1.0)),
+        ));
+        world.set_parent(e, Some(parent)).unwrap();
+        drag_world(&mut ed, &mut world, Vec3::Y, Vec3::Y * 1.5);
+        assert!((world.get::<Collider2d>(e).unwrap().radius - 0.75).abs() < 1e-4);
+        drag_world(&mut ed, &mut world, Vec3::X * 2.0, Vec3::X * 2.5);
+        assert!((world.get::<Collider2d>(e).unwrap().half_length - 1.0).abs() < 1e-4);
+        drag_world(&mut ed, &mut world, Vec3::ZERO, Vec3::Y);
+        assert!(
+            world
+                .get::<Collider2d>(e)
+                .unwrap()
+                .offset
+                .abs_diff_eq(Vec2::new(0.5, 0.0), 1e-4)
+        );
     }
 
     #[test]

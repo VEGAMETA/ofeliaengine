@@ -1980,6 +1980,44 @@ fn a_click_in_the_2d_view_picks_the_sprite_that_shows_there() {
         [0, 4],
         "the active sprite's outline"
     );
+    // The box's top edge is inside the red half of the sprite. Test the
+    // rendered overlay itself, away from the handles, grid and sprite outline.
+    player
+        .world_mut()
+        .insert(front, engine_app::Collider2d::default());
+    assert!(game.run_command(player.world_mut(), "physics2d.edit_collider"));
+    for _ in 0..3 {
+        editor_frame(&mut player, &mut game, &mut overlay);
+    }
+    let rgba = player
+        .capture_overlaid(&mut game, Some(&mut overlay))
+        .unwrap()
+        .unwrap();
+    let [x, y] = game
+        .screen_point(Vec3::new(-0.25, 0.5, 0.0))
+        .unwrap()
+        .map(|n| n.round() as i32);
+    let mut cyan = 0;
+    for py in y - 2..=y + 2 {
+        for px in x - 4..=x + 4 {
+            let at = (py as usize * width as usize + px as usize) * 4;
+            let [r, g, b] = [rgba[at], rgba[at + 1], rgba[at + 2]];
+            if b > 140 && g > 140 && r < g {
+                cyan += 1;
+            }
+        }
+    }
+    if let Ok(path) = std::env::var("ENGINE_EDITOR_COLLIDER_PNG") {
+        let png = engine_render::png::encode_png(
+            width,
+            height,
+            engine_render::png::PngFormat::Rgba,
+            &rgba,
+        )
+        .unwrap();
+        std::fs::write(path, png).unwrap();
+    }
+    assert!(cyan >= 6, "2D collider edge at {x},{y}: {cyan} pixels");
     overlay.destroy(&mut player).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

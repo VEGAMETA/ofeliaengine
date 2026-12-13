@@ -578,6 +578,24 @@ shape relative to the entity's pivot and follows the entity's rotation and scale
 It works for sensors too. Luau scripts can read or change the offset and query the
 world through `physics2d`. See [Scripting](scripting.md#the-libraries).
 
+### Edit a collider in the 2D view
+
+Select an entity with a `Collider2d` to see its outline. **Alt+C** also shows other
+active colliders. With the pointer over the 2D view press **Tab** or run **2D Physics →
+Edit Collider**. Drag the orange centre to move the shape relative to its entity.
+
+- Drag a box corner to resize it. The opposite corner stays put.
+- Drag a side handle to change the radius of a circle or capsule. Drag the top or
+  bottom of a capsule to change its length.
+- For a polygon, **Alt+click** adds a point. Drag to move it. Hover a point and
+  press **Delete** to remove it. Box2D uses the convex hull of 3 to 8 points.
+  Moving an interior point may leave the outline unchanged.
+
+Release to commit one undo step. **Esc** during a drag cancels that change. Press
+**Tab** again to finish. Choose a different entity to leave the tool.
+
+### Rust API
+
 Rust games can use `engine_physics2d`, a small layer over Box2D v3.
 
 ```rust

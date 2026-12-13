@@ -175,8 +175,53 @@ fn the_editors_frames_do_not_allocate() {
     }
     COUNTING.with(|c| c.set(false));
     assert_eq!(game.selection(), [crate_3], "still selected");
+    let base = ALLOCATIONS.load(Ordering::Relaxed);
+    println!("{base} allocations in 240 frames of the editor");
+    // The selected polygon in point editing and a capsule in the full overlay.
+    use engine_app::{Collider2d, ColliderShape2d};
+    use engine_core::math::Vec2;
+    player.world_mut().insert(
+        crate_3,
+        Collider2d {
+            shape: ColliderShape2d::Polygon,
+            points: vec![Vec2::Y, Vec2::X, Vec2::ZERO, Vec2::ONE],
+            ..Default::default()
+        },
+    );
+    let other = engine_scene::find_named(player.world_mut(), "Crate 1").unwrap();
+    player.world_mut().insert(
+        other,
+        Collider2d {
+            shape: ColliderShape2d::Capsule,
+            sensor: true,
+            ..Default::default()
+        },
+    );
+    for name in ["view.2d", "view.colliders", "physics2d.edit_collider"] {
+        assert!(game.run_command(player.world_mut(), name));
+    }
+    for n in 0..240 {
+        if n == 120 {
+            COUNTING.with(|c| c.set(true));
+        }
+        let (x, y) = spots[n % spots.len()];
+        game.event(&WindowEvent {
+            window: WindowId(0),
+            time: std::time::Instant::now(),
+            kind: WindowEventKind::CursorMoved { x, y },
+        });
+        player
+            .frame_overlaid(&mut game, Some(&mut overlay))
+            .unwrap();
+        player.set_view_rect(game.view_rect());
+        game.sync_assets(&mut player);
+    }
+    COUNTING.with(|c| c.set(false));
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
-    println!("{allocations} allocations in 240 frames of the editor");
+    println!(
+        "{} allocations in 120 frames with 2D collider tools",
+        allocations - base
+    );
     if allocations > 0
         && let Ok(traces) = TRACES.lock()
     {

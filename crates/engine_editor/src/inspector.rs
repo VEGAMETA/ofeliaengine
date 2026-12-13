@@ -140,6 +140,7 @@ pub struct Inspector {
     text: String,
     properties: Vec<Property>,
     sections: Vec<Section>,
+    /// Reused scene text for container properties in both build and compare.
     scratch: String,
     /// What [`Inspector::compare`] rebuilds into, kept between frames.
     spare: Vec<Property>,
@@ -295,7 +296,15 @@ impl Inspector {
                 for p in &mut kept[first..] {
                     // SAFETY: both are live values of the property's component.
                     unsafe {
-                        p.mixed |= mixed_parts(p, a, b, world, assets, &mut self.other_text);
+                        p.mixed |= mixed_parts(
+                            p,
+                            a,
+                            b,
+                            world,
+                            assets,
+                            &mut self.other_text,
+                            &mut self.scratch,
+                        );
                         if !p.changed
                             && let Some(d) = default
                         {
@@ -448,9 +457,7 @@ impl Inspector {
                 }
                 Kind::Bool | Kind::Choice | Kind::Text => {
                     let start = self.text.len();
-                    self.scratch.clear();
-                    show(&mut self.scratch, world, assets, ty, ptr);
-                    self.text.push_str(&self.scratch);
+                    show(&mut self.text, world, assets, ty, ptr, &mut self.scratch);
                     values[0] = (start as u32, self.text.len() as u32);
                     1
                 }
@@ -572,6 +579,7 @@ unsafe fn show(
     assets: &AssetPaths,
     ty: &'static TypeInfo,
     ptr: *const u8,
+    lines: &mut String,
 ) {
     // SAFETY: for the block, as the caller guarantees.
     unsafe {
@@ -614,8 +622,8 @@ unsafe fn show(
                 }
             }
             _ => {
-                let mut lines = String::new();
-                engine_scene::write_lines(ty, ptr, Some(assets), &mut lines);
+                lines.clear();
+                engine_scene::write_lines(ty, ptr, Some(assets), lines);
                 let mut it = lines.lines();
                 if let Some(first) = it.next() {
                     out.push_str(first.split_once(" = ").map_or(first, |(_, v)| v).trim());
@@ -773,6 +781,7 @@ unsafe fn mixed_parts(
     world: &World,
     assets: &AssetPaths,
     scratch: &mut String,
+    lines: &mut String,
 ) -> u8 {
     // SAFETY: the property's offset and size stay inside both values.
     unsafe {
@@ -807,9 +816,9 @@ unsafe fn mixed_parts(
             Kind::Text => {
                 // Containers: by the text shown.
                 scratch.clear();
-                show(scratch, world, assets, p.ty, a);
+                show(scratch, world, assets, p.ty, a, lines);
                 let first = scratch.len();
-                show(scratch, world, assets, p.ty, b);
+                show(scratch, world, assets, p.ty, b, lines);
                 u8::from(scratch[..first] != scratch[first..])
             }
         }
@@ -1017,6 +1026,35 @@ mod tests {
         assert!(!inspector.properties()[3].changed);
         // The name differs from the empty default, but has no reset.
         assert!(!inspector.properties()[0].changed);
+    }
+
+    #[test]
+    fn polygon_lists_keep_their_text_and_mixed_state_between_frames() {
+        use engine_app::Collider2d;
+        use engine_core::math::Vec2;
+        let mut world = World::new();
+        let shape = Collider2d {
+            points: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
+            ..Default::default()
+        };
+        let a = world.spawn((shape.clone(),));
+        let b = world.spawn((shape.clone(),));
+        let paths = AssetPaths::new();
+        let mut inspector = Inspector::new();
+        let mut defaults = Defaults::new();
+        for mixed in [false, true, false] {
+            world.get_mut::<Collider2d>(b).unwrap().points[0] =
+                if mixed { Vec2::NEG_X } else { Vec2::ZERO };
+            inspector.build(&world, a, &paths, &mut defaults, None);
+            inspector.compare(&world, &paths, a, &[b], &mut defaults);
+            let p = inspector
+                .properties()
+                .iter()
+                .find(|p| inspector.name(p) == "points")
+                .unwrap();
+            assert_eq!(inspector.values(p).next(), Some("[(0, 0), (1, 0), (0, 1)]"));
+            assert_eq!(p.mixed, u8::from(mixed));
+        }
     }
 
     #[test]

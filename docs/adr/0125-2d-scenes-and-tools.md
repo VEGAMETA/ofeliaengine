@@ -1334,3 +1334,18 @@ as the fixed tick. The result holds the hull or cap centres and the radius by va
 The caller can inspect a draft without inserting it in the scene or building a physics
 world. Tests cover mirrored and parented shapes, interior points, degenerate input and
 inactive parents. The scene and script formats stay unchanged.
+
+### Editing a collider in the scene
+
+In the orthographic scene view the selection uses direct component lookups. Alt+C
+visits all active colliders instead. Four persistent line buffers group outlines by
+motion type and sensor state. Round caps choose the number of segments from zoom.
+The on-screen handles stay the same size.
+
+A drag owns the starting collider and a preview. Editing the component on every mouse
+move would expose intermediate shapes to other tools and require a rollback on Escape.
+The preview substitutes the candidate for just that entity in the line buffers.
+Releasing commits one history step if the original still matches. Editing an empty
+polygon allows its first two points. Later edits must leave a valid native hull.
+The inspector writes reflected lists into its retained text buffers so an idle polygon
+costs zero allocations per frame on both reference GPUs.
