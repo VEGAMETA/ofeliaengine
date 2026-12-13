@@ -6,7 +6,13 @@ PR that changes the picture updates this file in the same PR.
 
 Last updated: 2026-12-13.
 
-## 0. Now (2026-10-22)
+## 0. Now (2026-12-13)
+
+- **Texture streaming recovery** (ADR 0076). Preparation failures preserve queued
+  copies, uploads and visible images. A level waiting for a deferred enlargement
+  stays queued. The original failures and the recovery were exercised on ref-1.
+- **2D collider authoring** (#535). Tab edits a collider. Trace from Pixels
+  previews a convex outline and commits it in one step.
 
 - **In progress: the editor** (queue item 9). Designed with the owner on 2026-10-17
   (#250: ADR 0107, ADR 0108; research `docs/research/editor-architecture.md`, UX notes in
@@ -1845,8 +1851,9 @@ Left in the core: recording on the job system.
 
 ## 4. In flight
 
-The project settings and 2D scene physics are on main (#534). Current work is the
-2D collider tool in E13-5 (ADR 0125). More tile map work and external AI agent
+The project settings and 2D scene physics (#534) and collider authoring (#535)
+are on main. Next, measure CPU work in render graph execution and continue with
+2D lighting (E13-6, ADR 0125). More tile map work and external AI agent
 integration are deferred at the owner's request. §5 retains the historical queue.
 
 ## 5. Queue (in order)

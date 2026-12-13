@@ -274,3 +274,42 @@ without any more of the OS's memory.
   slower growth (half the pool rather than all of it) would halve the reserve and double
   the new blocks a growing pool makes, each a `vkAllocateMemory` while streaming (733 µs in
   the flight). It waits for a game short of video memory.
+
+## Allocation failures during texture growth and eviction (2026-12-13)
+
+Two tests exposed independent losses. With two requested replacements, failure
+creating the second image left the first without a sampleable index, counted
+1,364 bytes never copied and consumed both requests. With a 2,000 byte frame
+budget, an upload of 4,096 bytes for the second texture disappeared because
+that image still started at level 1.
+
+Reinserting the failed id alone would leave earlier images and staging spans
+inconsistent. Rolling back a published batch would also need to restore
+retired bindless entries, views and counters. Instead `TexturePool::begin_frame`
+prepares the selected prefixes of both queues without consuming them. A batch
+owns new images, views and owned staging until every allocation succeeds.
+The copy pass is declared before publishing the replacement images, views,
+level masks, traffic and retirements. A failed preparation destroys only
+unpublished objects. Requests, ring spans and the previous images survive.
+Uploads awaiting a deferred enlargement wait in FIFO order. Cancellation and
+slot reuse are resolved by the full texture id.
+
+One update per texture tracks the projected image and levels, even with multiple
+uploads. A checked index hint replaces repeated searches. A target level fits in
+one byte (at most 32 levels), keeping `PoolTexture` at 160 bytes on Windows x64.
+Idle frames retain the empty-queue return. A fade of an existing image remains
+independent. Successful changes to sampling indices advance the generation even
+if the next view creation fails. The failed fade keeps its previous level.
+
+The recovery boundary is preparation in `begin_frame`. Device loss, a later
+failure submitting the graph, and bindless capacity limits retain their existing
+handling. This does not retry Vulkan work in a loop or change the memory budget.
+
+- The streaming tests live with the pool so failure injection is compiled only
+  into the unit test binary. Both GPUs passed image, staging, view and fade
+  failures, a retry without reissuing requests, slot reuse and byte-for-byte
+  readback under Vulkan synchronization validation.
+- On ref-1, 64 replacements took a median 75.75 → 67.05 µs on the CPU with the
+  RTX and 93.75 → 86.15 µs with the Radeon in optimized dev. See
+  [measurement history](../perf/history.md). Tracy separates preparation,
+  replacement image creation and publication.

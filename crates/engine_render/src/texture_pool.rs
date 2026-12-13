@@ -287,9 +287,12 @@ struct PoolTexture {
     /// The first level the image holds: its mip `i` is the texture's level `base + i`.
     base: u32,
     /// A first level asked for by [`TexturePool::set_base`], not made yet.
-    target: Option<u32>,
+    // MAX_LEVELS is 32. Keep the queue hint within the old texture size.
+    target: Option<u8>,
     /// Levels uploaded (texture levels, one bit each; only `base..levels` can be).
     uploaded: u32,
+    /// Hint into the active batch. Valid only after matching the full texture id.
+    batch_index: u32,
     /// Levels with an upload in the queue, waiting for a frame's budget.
     pending: u32,
     /// First level of the view: the resident levels are `resident..levels`.
@@ -306,6 +309,51 @@ struct PoolTexture {
 }
 
 impl PoolTexture {
+    fn create_view(
+        &self,
+        device: &engine_rhi::ash::Device,
+        image: vk::Image,
+        base: u32,
+        resident: u32,
+        lod: f32,
+    ) -> Result<vk::ImageView, RhiError> {
+        // The image's mip `i` is the texture's level `base + i`: so is the view's minimum.
+        let mut min_lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(lod - base as f32);
+        let mut info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(self.format.vk())
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: resident - base,
+                level_count: self.levels - resident,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        if lod > resident as f32 {
+            info = info.push_next(&mut min_lod);
+        }
+        // SAFETY: the specified image holds every level of this range. A view
+        // is not published until the graph will initialise any new levels.
+        // Fractional minima are only requested on devices supporting minLod.
+        unsafe { device.create_image_view(&info, None) }.map_err(RhiError::vk("vkCreateImageView"))
+    }
+
+    fn replace_view(
+        &mut self,
+        view: vk::ImageView,
+        lod: f32,
+        bindless: &Bindless,
+        frame_number: u64,
+    ) -> Option<vk::ImageView> {
+        if let Some(old) = self.bindless.take() {
+            bindless.remove_sampled_image(old, frame_number);
+        }
+        self.bindless = bindless.add_sampled_image(view);
+        self.view_lod = lod;
+        self.view.replace(view)
+    }
+
     fn level_size(&self, level: u32) -> (u32, u32) {
         ((self.width >> level).max(1), (self.height >> level).max(1))
     }
@@ -322,7 +370,7 @@ impl PoolTexture {
 
     /// The first level the image will hold once pending changes are made.
     fn planned_base(&self) -> u32 {
-        self.target.unwrap_or(self.base)
+        self.target.map_or(self.base, u32::from)
     }
 
     /// The image's bytes in the GPU's memory.
@@ -440,6 +488,101 @@ struct Move {
     count: u32,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Image(TextureId),
+    Staging,
+    View(TextureId),
+}
+
+#[cfg(test)]
+impl Fault {
+    fn check(self, injected: Option<Self>) -> Result<(), RhiError> {
+        if injected == Some(self) {
+            return Err(RhiError::Vulkan {
+                call: "texture pool test",
+                result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One texture's projected state. Only the replacement, if any, owns a new
+/// allocation. No queued byte or live view is consumed during preparation.
+struct Update {
+    id: TextureId,
+    image: vk::Image,
+    replacement: Option<Allocation>,
+    base: u32,
+    uploaded: u32,
+    resident: u32,
+    shown: f32,
+    view: Option<vk::ImageView>,
+    lod: f32,
+}
+
+#[derive(Default)]
+struct Batch {
+    // Number of requests accounted for, including stale ids and cancellations.
+    move_count: usize,
+    moves: Vec<Move>,
+    // One entry per consumed upload. Zero means stale, evicted or redundant.
+    fresh: Vec<u32>,
+    updates: Vec<Update>,
+    bytes: u64,
+    moved_bytes: u64,
+    owned_bytes: u64,
+    staging: Option<(vk::Buffer, Allocation)>,
+}
+
+impl Batch {
+    fn get(&self, id: TextureId, t: &PoolTexture) -> Option<&Update> {
+        // A hint left by a previous frame (even an aborted one) is harmless.
+        self.updates
+            .get(t.batch_index as usize)
+            .filter(|u| u.id == id)
+    }
+
+    fn edit(&mut self, id: TextureId, t: &mut PoolTexture) -> &mut Update {
+        if self.get(id, t).is_none() {
+            t.batch_index = self.updates.len() as u32;
+            self.updates.push(Update {
+                id,
+                image: t.image,
+                replacement: None,
+                base: t.base,
+                uploaded: t.uploaded,
+                resident: t.resident,
+                shown: t.shown,
+                view: None,
+                lod: t.view_lod,
+            });
+        }
+        &mut self.updates[t.batch_index as usize]
+    }
+
+    /// Discard just the unpublished resources. None were imported into a graph.
+    fn discard(self, device: &engine_rhi::ash::Device, allocator: &mut Allocator) {
+        // SAFETY: every handle here was created by this batch and has never been
+        // submitted. Destroy views before any images they reference.
+        unsafe {
+            for u in self.updates {
+                if let Some(view) = u.view {
+                    device.destroy_image_view(view, None);
+                }
+                if let Some(memory) = u.replacement {
+                    allocator.destroy_image(u.image, memory);
+                }
+            }
+            if let Some((buffer, memory)) = self.staging {
+                allocator.destroy_buffer(buffer, memory);
+            }
+        }
+    }
+}
+
 /// Material textures (see the module documentation).
 pub struct TexturePool {
     device: engine_rhi::ash::Device,
@@ -472,6 +615,8 @@ pub struct TexturePool {
     fade_clock: Option<Instant>,
     /// Views made by fade steps so far.
     fade_views: u64,
+    #[cfg(test)]
+    fail: Option<Fault>,
 }
 
 impl core::fmt::Debug for TexturePool {
@@ -514,6 +659,8 @@ impl TexturePool {
             fading: Vec::new(),
             fade_clock: None,
             fade_views: 0,
+            #[cfg(test)]
+            fail: None,
         }
     }
 
@@ -642,6 +789,7 @@ impl TexturePool {
             base,
             target: None,
             uploaded: 0,
+            batch_index: 0,
             pending: 0,
             resident: levels,
             shown: levels as f32,
@@ -716,7 +864,7 @@ impl TexturePool {
         if base == t.base {
             t.target = None;
         } else {
-            t.target = Some(base);
+            t.target = Some(base as u8);
             if !queued {
                 self.moves.push_back(id);
             }
@@ -949,11 +1097,232 @@ impl TexturePool {
         (self.live_bytes, self.retiring_bytes)
     }
 
+    // Plan the queue prefixes without taking a staging span or retiring a live
+    // image. Queue entries for stale ids are consumed only on success too.
+    fn prepare_batch(
+        &mut self,
+        allocator: &mut Allocator,
+        batch: &mut Batch,
+    ) -> Result<(), RhiError> {
+        engine_profiler::zone!("render::TexturePool::prepare");
+        let budget = self.budget;
+        #[cfg(test)]
+        let fault = self.fail;
+        while let Some(&id) = self.moves.get(batch.move_count) {
+            let Some(t) = self.texture_mut(id) else {
+                batch.move_count += 1;
+                continue;
+            };
+            let Some(base) = t.target.map(u32::from) else {
+                batch.move_count += 1;
+                continue;
+            };
+            // Cancelling and requesting again can leave the id in the queue twice.
+            if batch.get(id, t).is_some() {
+                batch.move_count += 1;
+                continue;
+            }
+            let shared = t.uploaded & !((1u32 << base) - 1);
+            let mut m = Move {
+                old: t.image,
+                new: vk::Image::null(),
+                levels: [(0, 0, 0, 0); MAX_LEVELS as usize],
+                count: 0,
+            };
+            let mut bytes = 0;
+            for k in (base..t.levels).filter(|k| shared & (1 << k) != 0) {
+                let (w, h) = t.level_size(k);
+                bytes += t.format.level_bytes(w, h);
+                m.levels[m.count as usize] = (k - t.base, k - base, w, h);
+                m.count += 1;
+            }
+            if batch.bytes > 0 && batch.bytes + bytes > budget {
+                break;
+            }
+            #[cfg(test)]
+            Fault::Image(id).check(fault)?;
+            let (image, memory) = {
+                engine_profiler::zone!("render::TexturePool::replacement_image");
+                create_image(allocator, t.width, t.height, t.format, t.levels, base)?
+            };
+            let u = batch.edit(id, t);
+            u.image = image;
+            u.replacement = Some(memory);
+            u.base = base;
+            u.uploaded = shared;
+            m.new = image;
+            batch.moves.push(m);
+            batch.move_count += 1;
+            batch.bytes += bytes;
+        }
+        batch.moved_bytes = batch.bytes;
+
+        // A level is written once. This includes copies and earlier uploads in
+        // this batch. An upload for deferred growth must wait for its image.
+        while let Some(upload) = self.queue.get(batch.fresh.len()) {
+            let (id, first, count, bytes, owned) = (
+                upload.id,
+                upload.first,
+                upload.count,
+                upload.bytes,
+                matches!(upload.source, Source::Owned(_)),
+            );
+            let Some(t) = self.texture_mut(id) else {
+                batch.fresh.push(0);
+                continue;
+            };
+            if first < t.planned_base() {
+                batch.fresh.push(0);
+                continue;
+            }
+            let (base, uploaded) = batch
+                .get(id, t)
+                .map_or((t.base, t.uploaded), |u| (u.base, u.uploaded));
+            if first < base {
+                break;
+            }
+            let fresh = level_mask(first, count) & !uploaded;
+            if fresh != 0 {
+                if batch.bytes > 0 && batch.bytes + bytes > budget {
+                    break;
+                }
+                batch.bytes += bytes;
+                if owned {
+                    batch.owned_bytes += bytes;
+                }
+                batch.edit(id, t).uploaded |= fresh;
+            }
+            batch.fresh.push(fresh);
+        }
+        if batch.owned_bytes > 0 {
+            #[cfg(test)]
+            Fault::Staging.check(fault)?;
+            let (buffer, memory) = allocator.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(batch.owned_bytes)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                MemoryLocation::Upload,
+            )?;
+            let (_, memory) = batch.staging.insert((buffer, memory));
+            let target = memory.mapped_slice_mut().ok_or(RhiError::Vulkan {
+                call: "staging buffer not mapped",
+                result: vk::Result::ERROR_MEMORY_MAP_FAILED,
+            })?;
+            let mut offset = 0;
+            for (upload, &fresh) in self.queue.iter().zip(&batch.fresh) {
+                if fresh != 0
+                    && let Source::Owned(levels) = &upload.source
+                {
+                    for level in levels {
+                        target[offset..offset + level.len()].copy_from_slice(level);
+                        offset += (level.len() as u64).next_multiple_of(LEVEL_ALIGN) as usize;
+                    }
+                }
+            }
+        }
+        // View creation can fail as well. Make all views before publishing the
+        // first one or adding any graph imports. Only live ids entered the plan.
+        let fade = self.fade.is_some() && self.min_lod;
+        for u in &mut batch.updates {
+            let Some(t) = self.texture(u.id) else {
+                continue;
+            };
+            let mut resident = t.levels;
+            while resident > u.base && u.uploaded & (1 << (resident - 1)) != 0 {
+                resident -= 1;
+            }
+            if u.replacement.is_none() && resident == t.resident && t.view.is_some() {
+                continue;
+            }
+            let finer = (resident as f32) < t.shown && t.shown < t.levels as f32;
+            u.shown = if fade && finer {
+                t.shown
+            } else {
+                resident as f32
+            };
+            u.lod = fade_step(u.shown).max(resident as f32);
+            u.resident = resident;
+            if resident < t.levels {
+                #[cfg(test)]
+                Fault::View(u.id).check(fault)?;
+                u.view = Some(t.create_view(&self.device, u.image, u.base, resident, u.lod)?);
+            }
+        }
+        Ok(())
+    }
+
+    // Preparation has succeeded. The copy pass is in the graph and no Vulkan
+    // allocations remain, so the queue, views and byte counts can move together.
+    fn publish_batch(&mut self, batch: Batch, bindless: &Bindless, frame_number: u64) {
+        engine_profiler::zone!("render::TexturePool::publish");
+        self.moves.drain(..batch.move_count);
+        for fresh in batch.fresh {
+            let Some(upload) = self.queue.pop_front() else {
+                break;
+            };
+            if let Some(t) = self.texture_mut(upload.id) {
+                t.pending &= !level_mask(upload.first, upload.count);
+            }
+            if let Source::Span(span) = upload.source {
+                if fresh == 0 {
+                    self.cancel_staging(span);
+                } else {
+                    self.retired.push((frame_number, Retired::Span(span.start)));
+                }
+            }
+        }
+        if batch.updates.is_empty() {
+            return;
+        }
+        self.frame_bytes = batch.bytes;
+        self.uploaded_bytes += batch.bytes - batch.moved_bytes;
+        self.moved_bytes += batch.moved_bytes;
+        for u in batch.updates {
+            // The pool is exclusively borrowed from planning through publication.
+            let Some(t) = self.slots[u.id.index as usize].texture.as_mut() else {
+                continue;
+            };
+            t.uploaded = u.uploaded;
+            t.shown = u.shown;
+            t.resident = u.resident;
+            if let Some(memory) = u.replacement {
+                let size = memory.size();
+                if let Some(old) = t.allocation.replace(memory) {
+                    self.live_bytes = self.live_bytes - old.size() + size;
+                    self.retiring_bytes += old.size();
+                    self.retired
+                        .push((frame_number, Retired::Image(t.image, old, t.view.take())));
+                }
+                t.image = u.image;
+                t.base = u.base;
+                t.target = None;
+                if let Some(index) = t.bindless.take() {
+                    bindless.remove_sampled_image(index, frame_number);
+                }
+            }
+            if let Some(view) = u.view {
+                if let Some(old) = t.replace_view(view, u.lod, bindless, frame_number) {
+                    self.retired.push((frame_number, Retired::View(old)));
+                }
+                if u.lod > u.resident as f32 && !self.fading.contains(&u.id) {
+                    self.fading.push(u.id);
+                }
+            }
+        }
+        if let Some((buffer, memory)) = batch.staging {
+            self.retired
+                .push((frame_number, Retired::Staging(buffer, memory)));
+        }
+        self.generation += 1;
+    }
+
     /// Frees what finished frames no longer use, makes pending reallocations and records
     /// queued uploads, oldest first, up to the budget (reallocations first: their copies
     /// count as their bytes). Uploaded levels are readable (and textures have bindless
-    /// indices) in every pass declared after this call. Fades of levels that arrived move
-    /// on ([`MipFade`]). Allocates only on frames that upload, reallocate or step a fade.
+    /// indices) in every pass declared after this call. If preparing an image, staging
+    /// buffer or view fails, the live images and both queues remain available for retry.
+    /// Fades progress independently ([`MipFade`]). Allocates only on frames that upload,
+    /// reallocate or step a fade.
     pub fn begin_frame(
         &mut self,
         fg: &mut FrameGraph<'_>,
@@ -963,166 +1332,27 @@ impl TexturePool {
     ) -> Result<(), RhiError> {
         engine_profiler::zone!("render::TexturePool::begin_frame");
         self.collect_retired(allocator, frame_number);
-        self.advance_fades(bindless, frame_number)?;
         self.frame_bytes = 0;
+        self.advance_fades(bindless, frame_number)?;
         if self.moves.is_empty() && self.queue.is_empty() {
             return Ok(());
         }
-        let mut total = 0u64;
-        // Reallocations: new images, the shared uploaded levels copied over.
-        let mut moves: Vec<Move> = Vec::new();
-        let mut changed: Vec<TextureId> = Vec::new();
-        while let Some(&id) = self.moves.front() {
-            let Some(t) = self.texture(id) else {
-                self.moves.pop_front();
-                continue;
-            };
-            let Some(base) = t.target else {
-                self.moves.pop_front();
-                continue;
-            };
-            let (width, height, format, levels, old_base, old_image) =
-                (t.width, t.height, t.format, t.levels, t.base, t.image);
-            let shared = t.uploaded & !((1u32 << base) - 1);
-            let level_size = |k: u32| ((width >> k).max(1), (height >> k).max(1));
-            let bytes: u64 = (0..levels)
-                .filter(|k| shared & (1 << k) != 0)
-                .map(|k| {
-                    let (w, h) = level_size(k);
-                    format.level_bytes(w, h)
-                })
-                .sum();
-            if total > 0 && total + bytes > self.budget {
-                break;
-            }
-            self.moves.pop_front();
-            let (image, allocation) = create_image(allocator, width, height, format, levels, base)?;
-            let mut m = Move {
-                old: old_image,
-                new: image,
-                levels: [(0, 0, 0, 0); MAX_LEVELS as usize],
-                count: 0,
-            };
-            for k in (0..levels).filter(|k| shared & (1 << k) != 0) {
-                let (w, h) = level_size(k);
-                m.levels[m.count as usize] = (k - old_base, k - base, w, h);
-                m.count += 1;
-            }
-            total += bytes;
-            self.moved_bytes += bytes;
-            moves.push(m);
-            let size = allocation.size();
-            let Some(t) = self.texture_mut(id) else {
-                unreachable!("looked up above");
-            };
-            let old_image = core::mem::replace(&mut t.image, image);
-            let old_allocation = t.allocation.replace(allocation);
-            let old_view = t.view.take();
-            if let Some(index) = t.bindless.take() {
-                bindless.remove_sampled_image(index, frame_number);
-            }
-            t.base = base;
-            t.target = None;
-            t.uploaded = shared;
-            // Resident again once the view is made below (`levels` until then).
-            t.resident = t.levels;
-            changed.push(id);
-            if let Some(old_allocation) = old_allocation {
-                self.live_bytes = self.live_bytes - old_allocation.size() + size;
-                self.retiring_bytes += old_allocation.size();
-                self.retired.push((
-                    frame_number,
-                    Retired::Image(old_image, old_allocation, old_view),
-                ));
-            }
+        let mut batch = Batch::default();
+        if let Err(error) = self.prepare_batch(allocator, &mut batch) {
+            batch.discard(&self.device, allocator);
+            return Err(error);
         }
-        // This frame's uploads: the oldest within the budget, each with the levels it brings
-        // (`fresh`): a level is copied into an image once. Another upload of a level the
-        // image has, or that this frame copies already, would overwrite it while earlier
-        // frames may still sample it (and transition it twice in one barrier batch).
-        let mut batch: Vec<(Upload, u32)> = Vec::new();
-        let mut batched: Vec<(TextureId, u32)> = Vec::new();
-        let mut owned_bytes = 0u64;
-        while let Some(upload) = self.queue.front() {
-            let mask = level_mask(upload.first, upload.count);
-            let fresh = self
-                .texture(upload.id)
-                .filter(|t| upload.first >= t.base)
-                .map(|t| {
-                    let in_batch = batched
-                        .iter()
-                        .find(|(id, _)| *id == upload.id)
-                        .map_or(0, |(_, m)| *m);
-                    mask & !t.uploaded & !in_batch
-                });
-            if fresh.unwrap_or(0) == 0 {
-                // Removed before its upload, its levels evicted since it was queued, or
-                // nothing it brings is missing.
-                if let Some(upload) = self.queue.pop_front() {
-                    if let Some(t) = self.texture_mut(upload.id) {
-                        t.pending &= !mask;
-                    }
-                    if let Source::Span(span) = upload.source {
-                        self.cancel_staging(span);
-                    }
-                }
-                continue;
-            }
-            if total > 0 && total + upload.bytes > self.budget {
-                break;
-            }
-            total += upload.bytes;
-            if matches!(upload.source, Source::Owned(_)) {
-                owned_bytes += upload.bytes;
-            }
-            let fresh = fresh.unwrap_or(0);
-            match batched.iter_mut().find(|(id, _)| *id == upload.id) {
-                Some((_, m)) => *m |= fresh,
-                None => batched.push((upload.id, fresh)),
-            }
-            if let Some(upload) = self.queue.pop_front() {
-                batch.push((upload, fresh));
-            }
-        }
-        self.frame_bytes = total;
-        if batch.is_empty() && moves.is_empty() {
+        if batch.updates.is_empty() {
+            self.publish_batch(batch, bindless, frame_number);
             return Ok(());
         }
-        // In-memory levels go through a staging buffer of this frame's.
-        let owned_staging = if owned_bytes > 0 {
-            let (buffer, mut memory) = allocator.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(owned_bytes)
-                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
-                MemoryLocation::Upload,
-            )?;
-            let Some(target) = memory.mapped_slice_mut() else {
-                // SAFETY: never used.
-                unsafe { allocator.destroy_buffer(buffer, memory) };
-                return Err(RhiError::Vulkan {
-                    call: "staging buffer not mapped",
-                    result: vk::Result::ERROR_MEMORY_MAP_FAILED,
-                });
-            };
-            let mut offset = 0usize;
-            for (upload, _) in &batch {
-                if let Source::Owned(levels) = &upload.source {
-                    for level in levels {
-                        target[offset..offset + level.len()].copy_from_slice(level);
-                        offset += (level.len() as u64).next_multiple_of(LEVEL_ALIGN) as usize;
-                    }
-                }
-            }
-            Some((buffer, memory))
-        } else {
-            None
-        };
-        let owned_handle = owned_staging.as_ref().map(|(buffer, _)| {
+        let moves = core::mem::take(&mut batch.moves);
+        let owned_handle = batch.staging.as_ref().map(|(buffer, _)| {
             fg.import_buffer(
                 "texture staging",
                 ImportedBuffer {
                     buffer: *buffer,
-                    size: owned_bytes,
+                    size: batch.owned_bytes,
                     address: 0,
                     initial: BufferState::idle(),
                     final_state: None,
@@ -1130,9 +1360,10 @@ impl TexturePool {
             )
         });
         let ring_handle = self.ring.as_ref().and_then(|ring| {
-            batch
+            self.queue
                 .iter()
-                .any(|(u, _)| matches!(u.source, Source::Span(_)))
+                .zip(&batch.fresh)
+                .any(|(u, &mask)| mask != 0 && matches!(u.source, Source::Span(_)))
                 .then(|| {
                     fg.import_buffer(
                         "texture streaming ring",
@@ -1149,12 +1380,16 @@ impl TexturePool {
         // Copies per upload: (image, its mips written (one bit each), from the ring?,
         // regions).
         let mut copies: Vec<(vk::Image, u32, bool, Vec<vk::BufferImageCopy>)> =
-            Vec::with_capacity(batch.len());
+            Vec::with_capacity(batch.fresh.len());
         let mut owned_offset = 0u64;
-        for (upload, fresh) in &batch {
+        for (upload, &fresh) in self.queue.iter().zip(&batch.fresh) {
+            if fresh == 0 {
+                continue;
+            }
             let Some(t) = self.texture(upload.id) else {
                 continue;
             };
+            let u = &batch.updates[t.batch_index as usize];
             let (mut offset, ring) = match &upload.source {
                 Source::Owned(_) => (owned_offset, false),
                 Source::Span(span) => (span.offset, true),
@@ -1168,12 +1403,12 @@ impl TexturePool {
                 if fresh & (1 << k) == 0 {
                     continue;
                 }
-                mips |= 1 << (k - t.base);
+                mips |= 1 << (k - u.base);
                 regions.push(vk::BufferImageCopy {
                     buffer_offset: level_offset,
                     image_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: k - t.base,
+                        mip_level: k - u.base,
                         base_array_layer: 0,
                         layer_count: 1,
                     },
@@ -1188,7 +1423,7 @@ impl TexturePool {
             if !ring {
                 owned_offset = offset;
             }
-            copies.push((t.image, mips, ring, regions));
+            copies.push((u.image, mips, ring, regions));
         }
         // A fence: shaders reach the textures through bindless indices, undeclared, so
         // the passes declared after this one must not run before it.
@@ -1324,112 +1559,7 @@ impl TexturePool {
                 }
             }
         });
-        // Residency: views over the resident levels, a new bindless index when it grows.
-        for (upload, fresh) in batch {
-            if let Source::Span(span) = upload.source {
-                self.retired.push((frame_number, Retired::Span(span.start)));
-            }
-            self.uploaded_bytes += upload.bytes;
-            if let Some(t) = self.texture_mut(upload.id) {
-                t.uploaded |= fresh;
-                t.pending &= !level_mask(upload.first, upload.count);
-                changed.push(upload.id);
-            }
-        }
-        for id in changed {
-            self.refresh_view(id, bindless, frame_number)?;
-        }
-        self.generation += 1;
-        if let Some(staging) = owned_staging {
-            self.retired
-                .push((frame_number, Retired::Staging(staging.0, staging.1)));
-        }
-        Ok(())
-    }
-
-    /// Gives a texture a view over its resident levels (the uploaded run from its smallest
-    /// level up) and a new bindless index when they changed. Levels joining a picture
-    /// already shown fade in ([`MipFade`]): the view starts at the level shown.
-    fn refresh_view(
-        &mut self,
-        id: TextureId,
-        bindless: &Bindless,
-        frame_number: u64,
-    ) -> Result<(), RhiError> {
-        let fade = self.fade.is_some() && self.min_lod;
-        let Some(t) = self.texture_mut(id) else {
-            return Ok(());
-        };
-        let mut resident = t.levels;
-        while resident > t.base && t.uploaded & (1 << (resident - 1)) != 0 {
-            resident -= 1;
-        }
-        if resident == t.resident && t.view.is_some() {
-            return Ok(());
-        }
-        let finer = (resident as f32) < t.shown && t.shown < t.levels as f32;
-        t.shown = if fade && finer {
-            t.shown
-        } else {
-            resident as f32
-        };
-        let lod = fade_step(t.shown).max(resident as f32);
-        t.resident = resident;
-        if resident < t.levels {
-            self.install_view(id, lod, bindless, frame_number)?;
-        }
-        if lod > resident as f32 && !self.fading.contains(&id) {
-            self.fading.push(id);
-        }
-        Ok(())
-    }
-
-    /// Gives a texture a new view over its resident levels that lets the sampler read from
-    /// `lod` on (its first resident level, or a coarser fractional one while a level fades
-    /// in) and a new bindless index; the old view is freed once the frames that used it
-    /// have finished.
-    fn install_view(
-        &mut self,
-        id: TextureId,
-        lod: f32,
-        bindless: &Bindless,
-        frame_number: u64,
-    ) -> Result<(), RhiError> {
-        let device = self.device.clone();
-        let Some(t) = self.texture_mut(id) else {
-            return Ok(());
-        };
-        let resident = t.resident;
-        // The image's mip `i` is the texture's level `base + i`: so is the view's minimum.
-        let mut min_lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(lod - t.base as f32);
-        let mut info = vk::ImageViewCreateInfo::default()
-            .image(t.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(t.format.vk())
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: resident - t.base,
-                level_count: t.levels - resident,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
-        if lod > resident as f32 {
-            info = info.push_next(&mut min_lod);
-        }
-        // SAFETY: a view of the pool's image over levels it holds and has uploaded; a
-        // minimum level above the first one only while fading, which `refresh_view` and
-        // `advance_fades` start only on a device with the `minLod` feature.
-        let view = unsafe { device.create_image_view(&info, None) }
-            .map_err(RhiError::vk("vkCreateImageView"))?;
-        if let Some(old) = t.bindless.take() {
-            bindless.remove_sampled_image(old, frame_number);
-        }
-        let retired_view = t.view.replace(view);
-        t.bindless = bindless.add_sampled_image(view);
-        t.view_lod = lod;
-        if let Some(old) = retired_view {
-            self.retired.push((frame_number, Retired::View(old)));
-        }
+        self.publish_batch(batch, bindless, frame_number);
         Ok(())
     }
 
@@ -1459,29 +1589,42 @@ impl TexturePool {
         let mut i = 0;
         while i < self.fading.len() {
             let id = self.fading[i];
-            let Some(t) = self.texture_mut(id) else {
+            let Some(t) = self
+                .slots
+                .get_mut(id.index as usize)
+                .filter(|s| s.generation == id.generation)
+                .and_then(|s| s.texture.as_mut())
+            else {
                 self.fading.swap_remove(i);
                 continue;
             };
             let resident = t.resident as f32;
-            t.shown = (t.shown - step).max(resident);
-            let lod = fade_step(t.shown).max(resident);
+            let shown = (t.shown - step).max(resident);
+            let lod = fade_step(shown).max(resident);
             // A reallocated texture gets its view (from `shown`) once its copy is made.
             let refresh = lod < t.view_lod && t.view.is_some();
-            let done = t.shown <= resident;
+            let done = shown <= resident;
             if refresh {
-                self.install_view(id, lod, bindless, frame_number)?;
+                #[cfg(test)]
+                Fault::View(id).check(self.fail)?;
+                let view = t.create_view(&self.device, t.image, t.base, t.resident, lod)?;
+                if let Some(old) = t.replace_view(view, lod, bindless, frame_number) {
+                    self.retired.push((frame_number, Retired::View(old)));
+                }
                 self.fade_views += 1;
-                changed = true;
+                // A later view can fail. The successful index change must
+                // already be visible to the next material table refresh.
+                if !changed {
+                    self.generation += 1;
+                    changed = true;
+                }
             }
+            t.shown = shown;
             if done {
                 self.fading.swap_remove(i);
             } else {
                 i += 1;
             }
-        }
-        if changed {
-            self.generation += 1;
         }
         Ok(())
     }
@@ -1631,6 +1774,9 @@ fn create_image(
         MemoryLocation::Device,
     )
 }
+
+#[cfg(test)]
+mod streaming;
 
 #[cfg(test)]
 mod tests {
