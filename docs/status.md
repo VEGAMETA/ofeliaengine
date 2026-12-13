@@ -8,6 +8,11 @@ Last updated: 2026-12-13.
 
 ## 0. Now (2026-12-13)
 
+- **Player and render graph profiling** (ADRs 0003 and 0011). A normal Tracy
+  recording now includes player frame boundaries and GPU passes on both GPUs.
+  On ref-1, command recording accounted for 63–65% of graph CPU time in the
+  Sponza flight. Measure the Radeon query readback separately in release.
+
 - **Texture streaming recovery** (ADR 0076). Preparation failures preserve queued
   copies, uploads and visible images. A level waiting for a deferred enlargement
   stays queued. The original failures and the recovery were exercised on ref-1.

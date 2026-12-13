@@ -4737,6 +4737,9 @@ impl Player {
         if self.first_present_ms.is_none() {
             self.first_present_ms = Some(ms(self.started));
         }
+        // One application frame, whether presented or offscreen. A skipped
+        // redraw and a generated intermediate image are not new game frames.
+        engine_profiler::frame_mark();
         Ok(Some(report))
     }
 
