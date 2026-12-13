@@ -1349,3 +1349,20 @@ Releasing commits one history step if the original still matches. Editing an emp
 polygon allows its first two points. Later edits must leave a valid native hull.
 The inspector writes reflected lists into its retained text buffers so an idle polygon
 costs zero allocations per frame on both reference GPUs.
+
+### Tracing a sprite
+
+`Sprite::trace_collider` maps visible pixel edges to local metres. The source is
+the decoded image and the effective sprite import settings. A named part takes
+precedence over the frame index. Placement uses the renderer's quad and piece
+functions, including pivots, flips, nine-slice borders and the cut last tile.
+For the hull, only the outer copies and the clipped copy on each axis are needed.
+The renderer keeps visiting every piece. The choice is a compile-time constant.
+
+The [algorithm comparison](../research/2d-collider-tools.md) covers contour tracing,
+enclosing polygons and the choice of a convex subset. The collision fitter's
+`hull_2d` is shared. Matching spans in consecutive rows are merged before sorting.
+Each of the 512 binary 3 × 3 images gives the same result as all pixel corners.
+For the 2048 × 2048 disc on ref-1 the median was 613.4 µs on decoded pixels
+(optimized dev, 51 runs). This is an authoring operation. There is no per-tick work,
+asset format change or dependency.

@@ -29,6 +29,8 @@
 //! Sprite.layer = 1
 //! ```
 
+mod trace;
+
 use crate::assets::{Assets, SpriteImage};
 use engine_core::math::{Affine2, Affine3A, Mat2, Vec2};
 use engine_ecs::{
@@ -748,7 +750,19 @@ const MAX_TILES: f32 = 4096.0;
 /// stretched one way and its middle both; when tiled, its frame repeated at its own size
 /// over the quad from its bottom left, the last row and column cut. Each piece goes to
 /// `out`; nothing is allocated.
-fn pieces(sprite: &Sprite, image: &SpriteImage, whole: &Quad, mut out: impl FnMut(Quad)) {
+fn pieces(sprite: &Sprite, image: &SpriteImage, whole: &Quad, out: impl FnMut(Quad)) {
+    visit_pieces::<false>(sprite, image, whole, out);
+}
+
+// For a convex hull, interior repetitions lie between the first and last full
+// copies. Include the last, possibly clipped, copy separately. The renderer
+// instantiates the ordinary range, with no runtime mode check.
+fn visit_pieces<const HULL: bool>(
+    sprite: &Sprite,
+    image: &SpriteImage,
+    whole: &Quad,
+    mut out: impl FnMut(Quad),
+) {
     let own = image.size / image.pixels_per_unit;
     let size = Vec2::new(
         if sprite.size.x == 0.0 {
@@ -834,12 +848,16 @@ fn pieces(sprite: &Sprite, image: &SpriteImage, whole: &Quad, mut out: impl FnMu
                 (size.y / tile.y).ceil() as u32,
             );
             let (sx, sy) = (tile.x / size.x, tile.y / size.y);
-            for j in 0..ny {
+            let copies = |n: u32| {
+                let count = if HULL { n.min(3) } else { n };
+                (0..count).map(move |i| if HULL && i != 0 { n - count + i } else { i })
+            };
+            for j in copies(ny) {
                 // From the bottom: the cut row at the top.
                 let b0 = -0.5 + j as f32 * sy;
                 let b1 = (b0 + sy).min(0.5);
                 let shown_y = (b1 - b0) / sy;
-                for i in 0..nx {
+                for i in copies(nx) {
                     let a0 = -0.5 + i as f32 * sx;
                     let a1 = (a0 + sx).min(0.5);
                     let shown_x = (a1 - a0) / sx;

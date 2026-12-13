@@ -234,8 +234,16 @@ fn box_along(axes: DMat3, points: &[DVec3]) -> (f64, DVec3, DVec3) {
     )
 }
 
-/// The convex hull of 2D points (Andrew's monotone chain), counter-clockwise.
-fn hull_2d(points: &mut Vec<DVec2>) -> Vec<DVec2> {
+/// The convex hull of finite 2D points (Andrew's monotone chain), counter-clockwise.
+/// Sorts and deduplicates the input. A line gives its two endpoints.
+///
+/// ```
+/// use engine_collision::fit::hull_2d;
+/// use engine_core::math::DVec2;
+/// let mut points = vec![DVec2::Y, DVec2::ZERO, DVec2::X, DVec2::splat(0.25)];
+/// assert_eq!(hull_2d(&mut points), [DVec2::ZERO, DVec2::X, DVec2::Y]);
+/// ```
+pub fn hull_2d(points: &mut Vec<DVec2>) -> Vec<DVec2> {
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     points.dedup();
     if points.len() < 3 {
