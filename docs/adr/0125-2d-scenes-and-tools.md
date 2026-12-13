@@ -1320,3 +1320,68 @@ skip. Shape queries take a box, circle or capsule and a rotation in radians.
 The player prepares the authored colliders before the first script tick. Later
 queries see the last completed fixed step. The Box2D borrow is scoped to the
 Luau stage or debugger evaluation, and reopened each time a stage resumes.
+
+## As built in E13-5 on 2026-12-13 — collider outlines
+
+A preview needs the shape that will actually collide. Connecting a polygon's authored
+points in order can draw a self-intersection. Even a separate convex hull in local space
+can disagree with Box2D's welding threshold after a scale or a shear. The C shim now
+uses the same Box2D hull operation when creating a shape and when inspecting it. Rust's
+`engine_physics2d::polygon_hull` takes up to eight points in caller storage.
+
+`Collider2d::world_outline` reads the same body pose, dimensions, offset and validation
+as the fixed tick. The result holds the hull or cap centres and the radius by value.
+The caller can inspect a draft without inserting it in the scene or building a physics
+world. Tests cover mirrored and parented shapes, interior points, degenerate input and
+inactive parents. The scene and script formats stay unchanged.
+
+### Editing a collider in the scene
+
+In the orthographic scene view the selection uses direct component lookups. Alt+C
+visits all active colliders instead. Four persistent line buffers group outlines by
+motion type and sensor state. Round caps choose the number of segments from zoom.
+The on-screen handles stay the same size.
+
+A drag owns the starting collider and a preview. Editing the component on every mouse
+move would expose intermediate shapes to other tools and require a rollback on Escape.
+The preview substitutes the candidate for just that entity in the line buffers.
+Releasing commits one history step if the original still matches. Editing an empty
+polygon allows its first two points. Later edits must leave a valid native hull.
+The inspector writes reflected lists into its retained text buffers so an idle polygon
+costs zero allocations per frame on both reference GPUs.
+
+### Tracing a sprite
+
+`Sprite::trace_collider` maps visible pixel edges to local metres. The source is
+the decoded image and the effective sprite import settings. A named part takes
+precedence over the frame index. Placement uses the renderer's quad and piece
+functions, including pivots, flips, nine-slice borders and the cut last tile.
+For the hull, only the outer copies and the clipped copy on each axis are needed.
+The renderer keeps visiting every piece. The choice is a compile-time constant.
+
+The [algorithm comparison](../research/2d-collider-tools.md) covers contour tracing,
+enclosing polygons and the choice of a convex subset. The collision fitter's
+`hull_2d` is shared. Matching spans in consecutive rows are merged before sorting.
+Each of the 512 binary 3 × 3 images gives the same result as all pixel corners.
+For the 2048 × 2048 disc on ref-1 the median was 613.4 µs on decoded pixels
+(optimized dev, 51 runs). This is an authoring operation. There is no per-tick work,
+asset format change or dependency.
+
+### Trace from Pixels in the editor
+
+A synchronous command would read and decode the image on the UI thread. Spawning
+a new decode on every arrow key could leave several copies of a large sheet alive.
+Instead a single worker owns one decoded sheet for the lifetime of the preview.
+It coalesces queued settings and returns points through a channel. The editor keeps
+the original component until Enter. It accepts a result only for the current alpha
+and budget, validates the world-space hull, and draws the actual retained vertices.
+The editor thread neither reads files nor waits on a worker. With a settled preview
+it skips channel polling. Dropping the sender ends the worker.
+
+Enter asks the worker to check the size and modification time of the source and its
+metadata again. The editor also checks the entity, sprite, collider and asset entry.
+File stamps cannot detect a same-size in-place edit with a deliberately restored
+timestamp. Escape, losing focus, leaving the view or changing selection discards
+the draft. Applying subtracts the old offset from the new local points to preserve
+the offset and every surface property. Tests cover new and existing components,
+undo and redo, stale results and a GPU capture through a half-transparent sprite.

@@ -110,13 +110,32 @@ uint64_t e2d_body_add_capsule(uint64_t body, float x, float y, float half_length
 	return b2StoreShapeId(b2CreateCapsuleShape(body_from_u64(body), &def, &capsule));
 }
 
-uint64_t e2d_body_add_polygon(uint64_t body, const float* xy, int count, float density, float friction, float restitution, int layer, int sensor)
+static b2Hull polygon_hull(const float* xy, int count)
 {
 	_Static_assert(B2_MAX_POLYGON_VERTICES == 8, "Rust uses the same polygon point limit");
+	if (count < 3 || count > B2_MAX_POLYGON_VERTICES)
+		return (b2Hull){0};
 	b2Vec2 points[B2_MAX_POLYGON_VERTICES];
 	for (int i = 0; i < count; ++i)
 		points[i] = (b2Vec2){xy[2 * i], xy[2 * i + 1]};
-	b2Hull hull = b2ComputeHull(points, count);
+	return b2ComputeHull(points, count);
+}
+
+// The editor needs the same winding and point welding as a real shape.
+int e2d_polygon_hull(float* xy, int count)
+{
+	b2Hull hull = polygon_hull(xy, count);
+	for (int i = 0; i < hull.count; ++i)
+	{
+		xy[2 * i] = hull.points[i].x;
+		xy[2 * i + 1] = hull.points[i].y;
+	}
+	return hull.count;
+}
+
+uint64_t e2d_body_add_polygon(uint64_t body, const float* xy, int count, float density, float friction, float restitution, int layer, int sensor)
+{
+	b2Hull hull = polygon_hull(xy, count);
 	if (hull.count < 3)
 		return 0;
 	b2ShapeDef def = shape_def(density, friction, restitution, layer, sensor);

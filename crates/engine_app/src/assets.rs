@@ -1012,7 +1012,32 @@ pub(crate) struct SpriteFrame {
     pub(crate) border: [f32; 4],
 }
 
+impl From<&engine_scene::SliceImport> for SpriteFrame {
+    fn from(slice: &engine_scene::SliceImport) -> Self {
+        Self {
+            rect: slice.rect.map(|v| v as f32),
+            pivot: Vec2::from_array(slice.pivot),
+            border: slice.border.map(|v| v as f32),
+        }
+    }
+}
+
 impl SpriteImage {
+    pub(crate) fn import(meta: &engine_scene::SpriteImport) -> Self {
+        Self {
+            index: u32::MAX,
+            size: Vec2::ZERO,
+            pixels_per_unit: meta.applied_pixels_per_unit(),
+            pivot: Vec2::from_array(meta.pivot),
+            sampler: match meta.filter {
+                SpriteFilter::Nearest => SamplerKind::NearestClamp,
+                SpriteFilter::Linear => SamplerKind::LinearClamp,
+            },
+            uv: SpriteImage::ALL,
+            border: [0.0; 4],
+        }
+    }
+
     /// The whole image's texture coordinates.
     pub(crate) const ALL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
@@ -1079,16 +1104,11 @@ impl Assets {
                 })
             })
             .unwrap_or_default();
-        let frame = |s: &engine_scene::SliceImport| SpriteFrame {
-            rect: s.rect.map(|v| v as f32),
-            pivot: Vec2::from_array(s.pivot),
-            border: s.border.map(|v| v as f32),
-        };
         let frames = if asset.part == 0 {
-            meta.slices.iter().map(frame).collect()
+            meta.slices.iter().map(SpriteFrame::from).collect()
         } else {
             match meta.slice_of_part(asset.part) {
-                Some(k) => vec![frame(&meta.slices[k])],
+                Some(k) => vec![SpriteFrame::from(&meta.slices[k])],
                 None => {
                     log::warn!(
                         target: "engine_app::assets",
@@ -1099,18 +1119,7 @@ impl Assets {
                 }
             }
         };
-        let settings = SpriteImage {
-            index: u32::MAX,
-            size: Vec2::ZERO,
-            pixels_per_unit: meta.applied_pixels_per_unit(),
-            pivot: Vec2::from_array(meta.pivot),
-            sampler: match meta.filter {
-                SpriteFilter::Nearest => SamplerKind::NearestClamp,
-                SpriteFilter::Linear => SamplerKind::LinearClamp,
-            },
-            uv: SpriteImage::ALL,
-            border: [0.0; 4],
-        };
+        let settings = SpriteImage::import(&meta);
         // A part is one slice: no clips.
         let clips = if asset.part == 0 {
             meta.clips.iter().map(SpriteClip::new).collect()

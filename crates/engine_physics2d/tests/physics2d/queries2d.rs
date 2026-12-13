@@ -80,6 +80,31 @@ fn the_capsule_mover_passes_through_a_polygon_sensor() {
 }
 
 #[test]
+fn preview_hull_welds_duplicates_and_rejects_bad_inputs() {
+    use engine_physics2d::polygon_hull;
+    let mut points = [
+        Vec2::Y,
+        Vec2::X,
+        Vec2::ZERO,
+        Vec2::splat(0.2),
+        Vec2::X,
+        Vec2::ONE,
+    ];
+    let boundary = polygon_hull(&mut points);
+    assert_eq!(boundary.len(), 4);
+    for i in 0..4 {
+        let a = boundary[i];
+        let b = boundary[(i + 1) % 4];
+        let c = boundary[(i + 2) % 4];
+        assert!((b - a).perp_dot(c - b) > 0.0);
+    }
+    assert!(polygon_hull(&mut [Vec2::ZERO, Vec2::X, Vec2::X * 2.0]).is_empty());
+    assert!(polygon_hull(&mut [Vec2::ZERO, Vec2::X, Vec2::NAN]).is_empty());
+    assert!(polygon_hull(&mut [Vec2::ZERO; 9]).is_empty());
+    assert!(polygon_hull(&mut []).is_empty());
+}
+
+#[test]
 fn polygon_points_form_a_collider_on_the_requested_layer() {
     let mut world = World2d::new(Vec2::ZERO);
     let body = world.create_body(BodyKind::Static, Vec2::new(3.0, 2.0), 0.0);

@@ -578,6 +578,43 @@ shape relative to the entity's pivot and follows the entity's rotation and scale
 It works for sensors too. Luau scripts can read or change the offset and query the
 world through `physics2d`. See [Scripting](scripting.md#the-libraries).
 
+### Edit a collider in the 2D view
+
+Select an entity with a `Collider2d` to see its outline. **Alt+C** also shows other
+active colliders. With the pointer over the 2D view press **Tab** or run **2D Physics →
+Edit Collider**. Drag the orange centre to move the shape relative to its entity.
+
+- Drag a box corner to resize it. The opposite corner stays put.
+- Drag a side handle to change the radius of a circle or capsule. Drag the top or
+  bottom of a capsule to change its length.
+- For a polygon, **Alt+click** adds a point. Drag to move it. Hover a point and
+  press **Delete** to remove it. Box2D uses the convex hull of 3 to 8 points.
+  Moving an interior point may leave the outline unchanged.
+
+Release to commit one undo step. **Esc** during a drag cancels that change. Press
+**Tab** again to finish. Choose a different entity to leave the tool.
+
+### Trace a collider from a sprite
+
+1. Select the sprite in the 2D scene view. Run **2D Physics → Trace from Pixels**
+   in the command palette. A sprite without a collider can use this too.
+2. Check the mint outline and its vertices. **Up** and **Down** change the minimum
+   alpha in steps of 1, or 10 with **Shift**. The initial value is 26 out of 255.
+   **Left** and **Right** set a limit of 3 to 8 vertices. Box2D can keep fewer.
+3. **Enter** applies the preview in one undo step. **Esc** cancels. Use **Tab**
+   afterwards to adjust the points.
+
+Only the current source frame is traced. The tool uses the pixel edges, the frame's
+pivot and the sprite's flips and size, including nine-slice borders and repeated
+images. A single convex hull fills holes and spans transparent gaps between separate
+parts. Reducing the vertex count may cut corners. Check the preview before applying.
+The existing offset, material, collision layer and sensor setting are preserved.
+
+The result is a normal polygon. It stays fixed when the animation advances. If the
+image or its import settings change during preview, run the command again.
+
+### Rust API
+
 Rust games can use `engine_physics2d`, a small layer over Box2D v3.
 
 ```rust
