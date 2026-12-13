@@ -268,6 +268,7 @@ const FLAG_ADDITIVE: u32 = 0x10;
 /// A tile chunk: `texture` is its record's byte offset in the canvas's tile data, made an
 /// address (low 32 bits there, high 16 in the flags' top) when the canvas is staged.
 pub(crate) const FLAG_TILES: u32 = 0x20;
+const FLAG_NORMAL: u32 = 0x40;
 
 /// Pipeline selector in a batch's state: 0 premultiplied (alpha and additive), 1 multiply,
 /// 2 tile chunks.
@@ -409,6 +410,21 @@ impl Canvas {
             index,
             state: self.current_state | pipeline,
         });
+    }
+
+    /// A sprite with a linear tangent-space normal map at the same UVs.
+    /// Positive Y points towards the top of the image. An unlit view draws
+    /// the ordinary sprite. Shapes and multiply quads keep their own shading.
+    pub fn draw_with_normal(&mut self, quad: &Quad, normal_texture: u32) {
+        self.draw(quad);
+        // Bindless holds at most 2^16 sampled images. Non-SDF sprites have
+        // no outline thickness, leaving the high bits free for this index.
+        if quad.shape.is_none()
+            && normal_texture <= u32::from(u16::MAX)
+            && let Some(instance) = self.instances.last_mut()
+        {
+            instance.flags |= FLAG_NORMAL | (normal_texture << 8);
+        }
     }
 
     /// Records a table of tiles for the chunks drawn after it ([`Self::draw_tiles`]):

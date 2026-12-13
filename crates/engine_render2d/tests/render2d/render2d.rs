@@ -15,7 +15,7 @@ use engine_rhi::{
     SamplerKind,
 };
 
-fn gpu() -> Option<(Instance, Device)> {
+pub(super) fn gpu() -> Option<(Instance, Device)> {
     let required = std::env::var("ENGINE_REQUIRE_GPU").is_ok_and(|v| v == "1");
     let attempt = || -> Result<(Instance, Device), engine_rhi::RhiError> {
         let instance = Instance::new(&InstanceDesc {

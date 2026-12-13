@@ -1385,3 +1385,26 @@ timestamp. Escape, losing focus, leaving the view or changing selection discards
 the draft. Applying subtracts the old offset from the new local points to preserve
 the offset and every surface property. Tests cover new and existing components,
 undo and redo, stale results and a GPU capture through a half-transparent sprite.
+
+## E13-6 renderer prototype (2026-12-14)
+
+The two candidates share the same 32-pixel light grid. Each group of 32 sources
+adds one plane of words. Point and spot sources project each edge onto a square
+around the source. Directional sources use parallel rays across the view. A
+compute pass stores the nearest blocker in a 1,024-texel R32F row per source.
+Hard shadows compare one sample. Filtered shadows average five comparisons.
+
+`LightPath2d::Direct` evaluates lights at each sprite fragment. `Texture` evaluates
+flat surfaces first at half the width and height in RGBA16F. A normal-mapped
+sprite still evaluates lights per fragment, so overlapping sprites retain their
+own normals. The six unlit shader binaries are unchanged. Lighting is opt-in.
+
+On the Radeon 2-CU (26.8.1), a bare `uint*` for the grid returned zero even for
+the first occupied cell. Wrapping the word in `LightMask` keeps the four-byte
+stride and passed the same pixel tests on both adapters with Slang 2026.18.3.
+The tests also cover the 33rd source, a shadow across the wrap seam, mirrored UVs
+and frame allocations after warm-up.
+
+This is a renderer experiment. The choice of path awaits measurements of GPU
+time and image quality on both adapters. Scene components, tools and scripting
+are separate work.

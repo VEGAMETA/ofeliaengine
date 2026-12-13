@@ -1,6 +1,8 @@
 //! Drawing a [`Canvas`] into a render graph target.
 
+use crate::Lighting2d;
 use crate::canvas::{Canvas, FLAG_TILES, Instance, PIPELINE_MULTIPLY, PIPELINE_TILES};
+use crate::light_pass::{LightInputs, LightPipelines};
 use crate::view::View2d;
 use engine_render::graph::{Access, FrameGraph, LoadOp, ShaderStages, StoreOp, Texture};
 use engine_render::upload::UploadRing;
@@ -81,6 +83,20 @@ impl Push {
         }
     }
 }
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct LitPush {
+    sprite: Push,
+    inputs: LightInputs,
+}
+const _: () = assert!(size_of::<LitPush>() == 128);
+
+impl LitPush {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: Push followed by LightInputs, both repr(C) without padding.
+        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(self).cast(), size_of::<Self>()) }
+    }
+}
 const VIEW_Y_DOWN: u32 = 1;
 const VIEW_INDIRECT: u32 = 2;
 
@@ -94,6 +110,10 @@ pub enum Render2dError {
     },
     /// The canvas changed after its last [`Canvas::prepare`].
     NotPrepared,
+    /// The lighting view must be orthographic and fit the device's shadow rows.
+    InvalidLightView,
+    /// Lighting was not enabled, or the requested pipeline could not be created.
+    LightingUnavailable,
 }
 
 impl core::fmt::Display for Render2dError {
@@ -103,6 +123,10 @@ impl core::fmt::Display for Render2dError {
                 write!(f, "upload ring has no room for {needed} bytes of quads")
             }
             Self::NotPrepared => write!(f, "canvas changed after Canvas::prepare"),
+            Self::InvalidLightView => {
+                write!(f, "invalid orthographic light view or shadow row count")
+            }
+            Self::LightingUnavailable => write!(f, "2D lighting pipelines unavailable"),
         }
     }
 }
@@ -127,6 +151,8 @@ pub struct SceneDepth {
 pub struct Renderer2d {
     /// Indexed by the batch pipeline selector.
     pipelines: [Pipeline; 3],
+    color_format: vk::Format,
+    lighting: Option<Box<LightPipelines>>,
     /// The same, testing against the scene's depth ([`Renderer2d::with_depth_test`]);
     /// tile chunks are not tested.
     depth_tested: Option<[Pipeline; 3]>,
@@ -142,6 +168,14 @@ impl core::fmt::Debug for Renderer2d {
             .field("mode", &self.mode)
             .field("white", &self.white)
             .finish_non_exhaustive()
+    }
+}
+
+fn vertex_shader(mode: QuadMode) -> (&'static [u8], &'static core::ffi::CStr) {
+    match mode {
+        QuadMode::Indexed => (VERTEX_INDEXED, c"vertexIndexed"),
+        QuadMode::List => (VERTEX_LIST, c"vertexList"),
+        QuadMode::Instanced => (VERTEX_INSTANCED, c"vertexInstanced"),
     }
 }
 
@@ -182,11 +216,7 @@ impl Renderer2d {
             call: "embedded SPIR-V",
             result: vk::Result::ERROR_INVALID_SHADER_NV,
         };
-        let (vertex_spirv, vertex_entry) = match mode {
-            QuadMode::Indexed => (VERTEX_INDEXED, c"vertexIndexed"),
-            QuadMode::List => (VERTEX_LIST, c"vertexList"),
-            QuadMode::Instanced => (VERTEX_INSTANCED, c"vertexInstanced"),
-        };
+        let (vertex_spirv, vertex_entry) = vertex_shader(mode);
         let vertex = spirv_words(vertex_spirv).ok_or_else(invalid)?;
         let fragment = spirv_words(FRAGMENT).ok_or_else(invalid)?;
         let formats = [color_format];
@@ -256,12 +286,34 @@ impl Renderer2d {
         };
         Ok(Self {
             pipelines,
+            color_format,
+            lighting: None,
             depth_tested,
             mode,
             index_buffer,
             index_allocation,
             white: 1.0,
         })
+    }
+
+    /// Describe the optional lighting pipelines for a view that uses lights
+    /// (ADR 0125). Repeated calls reuse them. Unlit renderers never need this.
+    pub fn enable_lighting(
+        &mut self,
+        device: &Device,
+        bindless: &Bindless,
+    ) -> Result<(), RhiError> {
+        if self.lighting.is_none() {
+            let (vertex, entry) = vertex_shader(self.mode);
+            self.lighting = Some(Box::new(LightPipelines::new(
+                device,
+                bindless,
+                self.color_format,
+                vertex,
+                entry,
+            )?));
+        }
+        Ok(())
     }
 
     /// The vertex generation mode.
@@ -297,7 +349,7 @@ impl Renderer2d {
         target: Texture,
         clear: Option<[f32; 4]>,
     ) -> Result<(), Render2dError> {
-        self.declare(fg, ring, bindless, canvas, view, target, clear, None)
+        self.declare(fg, ring, bindless, canvas, view, target, clear, None, None)
     }
 
     /// [`Self::add_pass`] for a canvas placed in the scene (a panel in the world, a
@@ -315,7 +367,47 @@ impl Renderer2d {
         target: Texture,
         depth: SceneDepth,
     ) -> Result<(), Render2dError> {
-        self.declare(fg, ring, bindless, canvas, view, target, None, Some(depth))
+        self.declare(
+            fg,
+            ring,
+            bindless,
+            canvas,
+            view,
+            target,
+            None,
+            Some(depth),
+            None,
+        )
+    }
+
+    /// Draws a canvas with world-space lights and optional shadow casters.
+    /// Call [`Self::enable_lighting`] before drawing a lit view. An empty set
+    /// of lights is the ordinary [`Self::add_pass`] and needs no extra setup.
+    /// The lighting data is uploaded here and may be reused for another view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_lit_pass<'g>(
+        &'g self,
+        fg: &mut FrameGraph<'g>,
+        ring: &mut UploadRing,
+        bindless: &'g Bindless,
+        canvas: &'g Canvas,
+        view: &View2d,
+        target: Texture,
+        clear: Option<[f32; 4]>,
+        lighting: &mut Lighting2d,
+    ) -> Result<(), Render2dError> {
+        let lit = lighting.is_lit() && !canvas.is_empty();
+        self.declare(
+            fg,
+            ring,
+            bindless,
+            canvas,
+            view,
+            target,
+            clear,
+            None,
+            lit.then_some(lighting),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -329,6 +421,7 @@ impl Renderer2d {
         target: Texture,
         clear: Option<[f32; 4]>,
         depth: Option<SceneDepth>,
+        lighting: Option<&mut Lighting2d>,
     ) -> Result<(), Render2dError> {
         engine_profiler::zone!("render2d::add_pass");
         if !canvas.is_prepared() {
@@ -393,10 +486,26 @@ impl Renderer2d {
             (Some(_), Some(tested)) => tested,
             _ => &self.pipelines,
         };
+        let lit = if let Some(scene) = lighting {
+            let shaders = self
+                .lighting
+                .as_ref()
+                .ok_or(Render2dError::LightingUnavailable)?;
+            let desc = fg.texture_desc(target);
+            let prepared = scene.stage(view, [desc.width, desc.height], ring, shaders.max_rows)?;
+            Some(shaders.declare(fg, bindless, prepared)?)
+        } else {
+            None
+        };
         let (mode, index_buffer) = (self.mode, self.index_buffer);
         let mut pass = fg.add_pass(if depth.is_some() { "2d in scene" } else { "2d" });
         if let Some(depth) = depth {
             pass = pass.read(depth.texture, Access::Sampled(ShaderStages::FRAGMENT));
+        }
+        if let Some(draw) = lit {
+            for texture in [draw.strips, draw.surface].into_iter().flatten() {
+                pass = pass.read(texture, Access::Sampled(ShaderStages::FRAGMENT));
+            }
         }
         pass.color(target, load, StoreOp::Store)
             .execute(move |ctx| {
@@ -408,6 +517,20 @@ impl Renderer2d {
                 }
                 // Multiplied quads scale what is below them: factors, not light.
                 let multiply_push = Push { white: 1.0, ..push };
+                let lit = lit.map(|d| {
+                    let inputs = LightInputs {
+                        frame: d.frame,
+                        strips: d.strips.and_then(|s| ctx.sampled_index(s)).unwrap_or(0),
+                        surface: d.surface.and_then(|s| ctx.sampled_index(s)).unwrap_or(0),
+                    };
+                    (
+                        d.pipeline,
+                        LitPush {
+                            sprite: push,
+                            inputs,
+                        },
+                    )
+                });
                 let area = ctx.render_area();
                 let device = ctx.device;
                 let cmd = ctx.cmd;
@@ -435,13 +558,20 @@ impl Renderer2d {
                     for batch in canvas.batches() {
                         if batch.pipeline() != bound_pipeline {
                             bound_pipeline = batch.pipeline();
-                            pipelines[usize::from(bound_pipeline)].bind(cmd);
-                            let constants = if bound_pipeline == PIPELINE_MULTIPLY {
-                                &multiply_push
+                            if bound_pipeline == 0
+                                && let Some((pipeline, constants)) = &lit
+                            {
+                                pipeline.bind(cmd);
+                                bindless.push_constants(cmd, constants.bytes());
                             } else {
-                                &push
-                            };
-                            bindless.push_constants(cmd, constants.bytes());
+                                pipelines[usize::from(bound_pipeline)].bind(cmd);
+                                let constants = if bound_pipeline == PIPELINE_MULTIPLY {
+                                    &multiply_push
+                                } else {
+                                    &push
+                                };
+                                bindless.push_constants(cmd, constants.bytes());
+                            }
                         }
                         if batch.clip() != bound_clip {
                             bound_clip = batch.clip();
