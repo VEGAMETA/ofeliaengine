@@ -191,6 +191,9 @@ fn render_pack(shot: &Shot, options: RenderOptions, pack: &Path) -> Result<Rende
         Err(e) => panic!("{}: the player: {e}", shot.name),
     };
     player.set_frame_time(Some(1.0 / 60.0));
+    // As in the test bed (ADR 0078). A quiet streamer does not imply a settled
+    // picture: the game clock is fixed here, but mip fades use wall time.
+    player.setup().textures.set_mip_fade(None);
 
     // The world: the sky's environment, the sun, the lights, the probes, the volume.
     let (min, max) = player.scene_info().bounds;
@@ -341,6 +344,12 @@ fn render_pack(shot: &Shot, options: RenderOptions, pack: &Path) -> Result<Rende
             }
         }
         if since_cut == Some(accumulate) {
+            assert_eq!(
+                player.setup().textures.fading(),
+                0,
+                "{}: texture fade at capture",
+                shot.name
+            );
             rgba8 = player.capture(&mut game).expect("frame");
             break;
         }
