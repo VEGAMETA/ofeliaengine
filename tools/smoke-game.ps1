@@ -1,4 +1,4 @@
-﻿# End-to-end smoke check of creating, building, rebuilding, running and negatively testing
+# End-to-end smoke check of creating, building, rebuilding, running and negatively testing
 # a standalone game from a fresh `ofeliaengine new` project on Windows.
 #
 #   powershell -NoProfile -File tools/smoke-game.ps1
@@ -12,6 +12,7 @@
 # and removes only its own verified temporary directory on exit.
 
 param(
+    [ValidateRange(1, 2147483)]
     [int]$RunTimeoutSeconds = 60,
     [switch]$FreshCargoBuild,
     [switch]$KeepTemp
@@ -26,16 +27,10 @@ $logDir = Join-Path $repoRoot 'target\smoke-game'
 $logFile = Join-Path $logDir 'smoke-game.log'
 $gpuLockName = 'Local\ofeliaengine-gpu-steps'
 
-# Applied only to the temporary generated game's `src/main.rs` (kept inline because the
-# workspace `Cargo.toml` matches `tools/*` as crate members). Preserves the quick start's
-# `settings`, `start`, simulation, presentation and `engine_app::main!`, adding a verifiable
-# scene-load/frame/tick marker and clean `WM_CLOSE` exit when `OFELIA_SMOKE_MARKER` is set.
+# Wrap only the entry point of the temporary project. Compile and exercise
+# the generated game's own settings, start, tick and present implementations.
 $smokeMainSource = @'
-#![deny(unsafe_op_in_unsafe_fn)]
-
-use engine_app::prelude::*;
 use std::path::PathBuf;
-use std::time::Instant;
 
 const WM_CLOSE: u32 = 0x0010;
 
@@ -45,7 +40,9 @@ unsafe extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
 }
 
-struct SmokeState {
+struct SmokeGame {
+    game: MyGame,
+    cube: Entity,
     marker_path: PathBuf,
     target_frames: u32,
     hwnd: isize,
@@ -53,15 +50,6 @@ struct SmokeState {
     frames: u32,
     ticks: u32,
     close_requested: bool,
-}
-
-struct MyGame {
-    cube: Entity,
-    camera: Entity,
-    yaw: f32,
-    pitch: f32,
-    last_frame: Option<Instant>,
-    smoke: Option<SmokeState>,
 }
 
 fn json_escape(text: &str) -> String {
@@ -82,42 +70,21 @@ fn json_escape(text: &str) -> String {
     out
 }
 
-impl Game for MyGame {
+impl Game for SmokeGame {
     fn tick(&mut self, world: &mut World, dt: f32) {
-        if let Some(cube) = world.get_mut::<Transform>(self.cube) {
-            cube.rotation *= Quat::from_rotation_y(dt);
-        }
-        if let Some(smoke) = &mut self.smoke {
-            smoke.ticks = smoke.ticks.saturating_add(1);
-        }
+        self.game.tick(world, dt);
+        self.ticks = self.ticks.saturating_add(1);
     }
 
-    fn present(&mut self, world: &mut World, _alpha: f32) {
-        if let Some(input) = world.resource::<Input>() {
-            let [look_x, look_y] = input.frame().vector("look");
-            let [walk_x, walk_y] = input.frame().vector("move");
-            let now = Instant::now();
-            let dt = self.last_frame.map_or(0.0, |t| (now - t).as_secs_f32());
-            self.last_frame = Some(now);
-            self.yaw -= look_x;
-            self.pitch = (self.pitch + look_y).clamp(-1.5, 1.5);
-            let rotation = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch);
-            if let Some(camera) = world.get_mut::<Transform>(self.camera) {
-                camera.rotation = rotation;
-                camera.translation += rotation * Vec3::new(walk_x, 0.0, -walk_y) * 3.0 * dt;
-            }
-        }
-
-        let Some(smoke) = &mut self.smoke else {
-            return;
-        };
-        smoke.frames = smoke.frames.saturating_add(1);
-        if smoke.close_requested || smoke.frames < smoke.target_frames || smoke.ticks < 1 {
+    fn present(&mut self, world: &mut World, alpha: f32) {
+        self.game.present(world, alpha);
+        self.frames = self.frames.saturating_add(1);
+        if self.close_requested || self.frames < self.target_frames || self.ticks < 1 {
             return;
         }
 
         let cube_rotated = world.get::<Transform>(self.cube).is_some_and(|t| {
-            let dot = t.rotation.dot(smoke.initial_cube_rotation).abs();
+            let dot = t.rotation.dot(self.initial_cube_rotation).abs();
             dot < 0.999_999
         });
         let cwd = std::env::current_dir()
@@ -127,107 +94,61 @@ impl Game for MyGame {
             "{{\"ok\":true,\"scene\":\"scenes/main.scene\",\
              \"entities\":[\"Floor\",\"Cube\",\"Camera\",\"Sun\"],\
              \"frames\":{},\"ticks\":{},\"cube_rotated\":{},\"cwd\":{}}}\n",
-            smoke.frames,
-            smoke.ticks,
+            self.frames,
+            self.ticks,
             cube_rotated,
             json_escape(&cwd),
         );
-        if let Some(parent) = smoke.marker_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(err) = std::fs::write(&smoke.marker_path, payload) {
+        if let Err(err) = std::fs::write(&self.marker_path, payload) {
             eprintln!("smoke marker write failed: {err}");
         } else {
             println!(
                 "OFELIA_SMOKE_READY frames={} ticks={} cube_rotated={}",
-                smoke.frames, smoke.ticks, cube_rotated
+                self.frames, self.ticks, cube_rotated
             );
         }
-        smoke.close_requested = true;
+        self.close_requested = true;
         #[cfg(windows)]
         {
-            // SAFETY: `smoke.hwnd` is the live Win32 window handle returned by `Player::window`
+            // SAFETY: `self.hwnd` is the live Win32 window handle returned by `Player::window`
             // for this running player, and `PostMessageW(hwnd, WM_CLOSE, 0, 0)` is thread-safe.
             unsafe {
-                let _ = PostMessageW(smoke.hwnd, WM_CLOSE, 0, 0);
+                let _ = PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             }
         }
     }
 }
 
-fn settings() -> Result<PlayerSettings, Box<dyn std::error::Error>> {
-    let mut controls = InputMap::new();
-    let walk = controls.add_axis2d("move")?;
-    controls.bind(walk, Binding::wasd())?;
-    let look = controls.add_axis2d("look")?;
-    controls.bind(look, Binding::mouse_motion(0.003))?;
-    Ok(PlayerSettings {
-        title: String::from("My game"),
-        window: Window::Windowed {
-            width: 1280,
-            height: 720,
-        },
-        input: Some(controls),
-        scene: Some("scenes/main.scene".into()),
-        ..PlayerSettings::default()
-    })
-}
-
-fn start(player: &mut Player) -> Result<MyGame, Box<dyn std::error::Error>> {
-    let smoke_marker = std::env::var_os("OFELIA_SMOKE_MARKER").map(PathBuf::from);
-    let target_frames = std::env::var("OFELIA_SMOKE_FRAMES")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(5);
-    let hwnd = player.window().map(|w| w.hwnd);
-
+fn smoke_start(player: &mut Player) -> Result<SmokeGame, Box<dyn std::error::Error>> {
+    let game = start(player)?;
+    let marker_path = std::env::var_os("OFELIA_SMOKE_MARKER")
+        .map(PathBuf::from)
+        .ok_or("smoke check needs a marker path")?;
+    let target_frames = std::env::var("OFELIA_SMOKE_FRAMES")?.parse::<u32>()?;
+    let hwnd = player.window().ok_or("smoke check needs a window")?.hwnd;
     let world = player.world_mut();
-    let cube = find_named(world, "Cube").ok_or("the scene has no `Cube`")?;
-    let camera = find_named(world, "Camera").ok_or("the scene has no `Camera`")?;
-    if smoke_marker.is_some() {
-        let _floor = find_named(world, "Floor").ok_or("the scene has no `Floor`")?;
-        let _sun = find_named(world, "Sun").ok_or("the scene has no `Sun`")?;
-    }
+    let cube = find_named(world, "Cube").ok_or("the scene has no Cube")?;
+    find_named(world, "Floor").ok_or("the scene has no Floor")?;
+    find_named(world, "Sun").ok_or("the scene has no Sun")?;
+    find_named(world, "Camera").ok_or("the scene has no Camera")?;
     let initial_cube_rotation = world
         .get::<Transform>(cube)
-        .map_or(Quat::IDENTITY, |t| t.rotation);
-    let lens = *world
-        .get::<Camera>(camera)
-        .ok_or("the scene's `Camera` has no camera")?;
-    let forward = world
-        .get::<Transform>(camera)
-        .map_or(Vec3::NEG_Z, |t| t.rotation * Vec3::NEG_Z);
-    let lens = player.camera(lens.fov_y, lens.near, lens.far);
-    player.world_mut().insert(camera, lens);
-
-    let smoke = match smoke_marker {
-        Some(marker_path) => {
-            let hwnd = hwnd.ok_or("smoke check needs a windowed player handle")?;
-            Some(SmokeState {
-                marker_path,
-                target_frames,
-                hwnd,
-                initial_cube_rotation,
-                frames: 0,
-                ticks: 0,
-                close_requested: false,
-            })
-        }
-        None => None,
-    };
-
-    Ok(MyGame {
+        .ok_or("the cube has no transform")?
+        .rotation;
+    Ok(SmokeGame {
+        game,
         cube,
-        camera,
-        yaw: (-forward.x).atan2(-forward.z),
-        pitch: forward.y.asin(),
-        last_frame: None,
-        smoke,
+        marker_path,
+        target_frames,
+        hwnd,
+        initial_cube_rotation,
+        frames: 0,
+        ticks: 0,
+        close_requested: false,
     })
 }
 
-engine_app::main!(settings, start);
+engine_app::main!(settings, smoke_start);
 '@
 
 $logLines = New-Object System.Collections.Generic.List[string]
@@ -435,9 +356,7 @@ function Assert-BuildArtifacts($json, [string]$expectedOutDir, [string]$expected
     if (-not (Test-Path -LiteralPath $startScene -PathType Leaf)) {
         throw "$label`: start scene missing ($startScene)"
     }
-    $expectedSceneText = Get-Content -Raw -LiteralPath $expectedSceneFile
-    $builtSceneText = Get-Content -Raw -LiteralPath $startScene
-    if ($builtSceneText -ne $expectedSceneText) {
+    if ((Get-FileHash -LiteralPath $startScene).Hash -ne (Get-FileHash -LiteralPath $expectedSceneFile).Hash) {
         throw "$label`: built start scene does not match project scenes/main.scene"
     }
     foreach ($rel in @('materials\floor.material', 'materials\paint.material', 'derived.pack', 'sounds.pack')) {
@@ -471,7 +390,7 @@ function Remove-VerifiedTempDir([string]$path, [string]$expectedParent, [string]
     }
     $fullPath = [System.IO.Path]::GetFullPath($path).TrimEnd('\')
     $parentFull = [System.IO.Path]::GetFullPath($expectedParent).TrimEnd('\')
-    if (-not $fullPath.StartsWith($parentFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (-not ([IO.Path]::GetDirectoryName($fullPath)).Equals($parentFull, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to remove path outside temp root: '$fullPath'"
     }
     $leaf = Split-Path -Leaf $fullPath
@@ -479,6 +398,11 @@ function Remove-VerifiedTempDir([string]$path, [string]$expectedParent, [string]
         throw "Refusing to remove path without expected prefix '$requiredPrefix': '$fullPath'"
     }
     if (-not (Test-Path -LiteralPath $fullPath)) { return $true }
+    $dir = Get-Item -LiteralPath $fullPath -Force
+    if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (Resolve-Path -LiteralPath $fullPath).Path -ne $fullPath) {
+        throw "Refusing to remove unexpected temporary directory '$fullPath'"
+    }
 
     for ($attempt = 1; $attempt -le 5; $attempt++) {
         try {
@@ -499,6 +423,7 @@ $tempRoot = [System.IO.Path]::GetFullPath((Join-Path $tempBase ($tempPrefix + $r
 
 $failed = $false
 $cleanupNote = 'not run'
+$ownsTempRoot = $false
 
 try {
     (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
@@ -524,6 +449,8 @@ try {
     if (Test-Path -LiteralPath $tempRoot) {
         throw "Unique temporary root already exists: $tempRoot"
     }
+    New-Item -ItemType Directory -Path $tempRoot -ErrorAction Stop | Out-Null
+    $ownsTempRoot = $true
     $projectDir = Join-Path $tempRoot 'My Smoke Game'
     $outDir = Join-Path $tempRoot 'Build Output'
     $negOutDir = Join-Path $tempRoot 'Negative Output'
@@ -531,7 +458,7 @@ try {
     $localAppData = Join-Path $tempRoot 'Local AppData'
     $roamingAppData = Join-Path $tempRoot 'Roaming AppData'
     $markerFile = Join-Path $tempRoot 'smoke marker.json'
-    New-Item -ItemType Directory -Force -Path $tempRoot, $outDir, $negOutDir, $runCwd, $localAppData, $roamingAppData | Out-Null
+    New-Item -ItemType Directory -Force -Path $outDir, $negOutDir, $runCwd, $localAppData, $roamingAppData | Out-Null
 
     # Isolate nested Cargo build artifacts from %USERPROFILE%\.cargo\ofeliaengine\build.
     $cargoBuildDir = if ($FreshCargoBuild) {
@@ -588,13 +515,14 @@ try {
             throw "new-project missing expected file: $p"
         }
     }
-    $generatedMain = Get-Content -Raw -LiteralPath (Join-Path $projectDir 'src\main.rs')
-    if ($generatedMain -notmatch 'engine_app::main!\(settings,\s*start\);') {
-        throw 'new-project generated unexpected src/main.rs (missing engine_app::main!)'
+    $mainPath = Join-Path $projectDir 'src\main.rs'
+    $generatedMain = [IO.File]::ReadAllText($mainPath)
+    $entry = [regex]'(?m)^engine_app::main!\(settings,\s*start\);(?=\r?$)'
+    if ($entry.Matches($generatedMain).Count -ne 1) {
+        throw 'new-project generated unexpected src/main.rs (expected one engine_app::main! entry)'
     }
-    # Apply the smoke-verification hook only to the generated project instance.
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText((Join-Path $projectDir 'src\main.rs'), ($smokeMainSource -replace "`r`n", "`n"), $utf8NoBom)
+    $instrumented = $entry.Replace($generatedMain, [System.Text.RegularExpressions.MatchEvaluator]{param($match) $smokeMainSource})
+    [IO.File]::WriteAllText($mainPath, $instrumented, [Text.UTF8Encoding]::new($false))
     Write-LogLine ('ok    {0,6:N1} s  new-project ({1})' -f $newRes.Seconds, $projectDir)
 
     # Step 3: First build via `ofeliaengine build <project> --out <outDir> --json`.
@@ -777,7 +705,9 @@ try {
     $failed = $true
     Write-LogLine "FAILED: $($_.Exception.Message)"
 } finally {
-    if ($KeepTemp) {
+    if (-not $ownsTempRoot) {
+        $cleanupNote = 'no directory created'
+    } elseif ($KeepTemp) {
         $cleanupNote = "kept ($tempRoot)"
     } else {
         try {
