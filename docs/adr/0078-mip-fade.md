@@ -86,3 +86,18 @@ ref-1, 2026-10-10:
   pops: fading it needs the shader (option 2 or 3), left out.
 - More views and bindless indices pass through the retire lists while fading; the
   bindless set's capacity is unaffected in steady state.
+
+## Addendum (2026-12-13). Offscreen player captures
+
+The player path in `tests/golden` fixed game time but left wall-clock fades
+enabled. Seventy quiet streaming frames did not guarantee sharp textures. The
+`video_player` capture on ref-1 still had 34 fades on the RTX and 25 on the
+Radeon. The video itself matched. The environment around it changed.
+
+The offscreen player test now disables fades before the first frame, as the
+test bed already did, and checks for no outstanding fades at capture. This
+keeps the existing image comparison, streamer checks and camera warm-up. Two
+runs per mode and GPU gave byte-identical images on each GPU for three choices, namely
+disabling fades, using four frames per level, or waiting until all fades ended.
+The last choice took 423–424 frames on the RTX versus 84–85 without fades.
+Shipping players still fade by wall time. The streaming tests cover the steps.

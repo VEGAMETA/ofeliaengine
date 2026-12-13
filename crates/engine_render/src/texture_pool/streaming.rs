@@ -6,8 +6,8 @@
 
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 
-use engine_render::graph::{Access, BufferState, ImportedBuffer, RenderGraph};
-use engine_render::texture_pool::{
+use crate::graph::{Access, BufferState, ImportedBuffer, RenderGraph};
+use crate::texture_pool::{
     LEVEL_ALIGN, MipFade, STAGING_ALIGN, StagingSpan, TextureError, TextureFormat, TextureId,
     TexturePool,
 };
@@ -22,15 +22,19 @@ const SIZE: u32 = 32;
 const LEVELS: u32 = 6;
 
 fn gpu() -> Option<(Instance, Device)> {
+    gpu_with_validation(true)
+}
+
+fn gpu_with_validation(validation: bool) -> Option<(Instance, Device)> {
     let required = std::env::var("ENGINE_REQUIRE_GPU").is_ok_and(|v| v == "1");
     let attempt = || -> Result<(Instance, Device), engine_rhi::RhiError> {
         let instance = Instance::new(&InstanceDesc {
             app_name: String::from("engine_render streaming test"),
-            validation: true,
+            validation,
             debug_utils: true,
             surface: false,
             headless_surface: false,
-            sync_validation: true,
+            sync_validation: validation,
         })?;
         let preference =
             AdapterPreference::from_env().unwrap_or(AdapterPreference::HighPerformance);
@@ -82,6 +86,7 @@ struct Harness {
     readback: vk::Buffer,
     readback_memory: Option<Allocation>,
     frame_number: u64,
+    cpu: std::time::Duration,
 }
 
 /// Bytes of every level, back to back (for the readback).
@@ -141,6 +146,7 @@ impl Harness {
             readback,
             readback_memory: Some(readback_memory),
             frame_number: 0,
+            cpu: std::time::Duration::ZERO,
         }
     }
 
@@ -190,8 +196,10 @@ impl Harness {
         {
             // SAFETY: nothing is in flight.
             let mut fg = unsafe { graph.begin_slot(0, cmd) };
+            let started = std::time::Instant::now();
             pool.begin_frame(&mut fg, allocator, bindless, *frame_number)
                 .unwrap();
+            self.cpu = started.elapsed();
             if let Some((id, base)) = read {
                 let image = pool.image(id).unwrap();
                 let out = fg.import_buffer(
@@ -725,5 +733,300 @@ fn a_new_level_fades_in_a_quarter_level_at_a_time() {
     h.pool.upload_levels(id, 1, 1, one).unwrap();
     h.frame(None);
     assert_eq!(h.pool.shown_level(id), Some(1.0));
+    h.finish();
+}
+
+fn two_growing_textures(h: &mut Harness) -> [TextureId; 2] {
+    let ids = std::array::from_fn(|_| {
+        h.pool
+            .add_streamed(
+                &mut h.allocator,
+                SIZE,
+                SIZE,
+                TextureFormat::Rgba8Unorm,
+                LEVELS,
+                1,
+            )
+            .unwrap()
+    });
+    for id in ids {
+        let span = h.filled(&packed(1, 5));
+        h.pool.upload_levels(id, 1, 5, span).unwrap();
+    }
+    h.frame(None);
+    h.frame(None);
+    for id in ids {
+        h.pool.set_base(id, 0).unwrap();
+    }
+    ids
+}
+
+#[test]
+fn an_upload_waits_for_the_growth_that_makes_room_for_it() {
+    let Some((instance, device)) = gpu() else {
+        return;
+    };
+    let mut h = Harness::new(instance, device, 16 * STAGING_ALIGN);
+    let [first, second] = two_growing_textures(&mut h);
+    let level_zero = h.filled(&packed(0, 1));
+    h.pool.upload_levels(second, 0, 1, level_zero).unwrap();
+    h.pool.set_frame_budget(2000);
+    // One 1,364 byte copy fits. The upload for the second texture is
+    // valid for its planned base, although its current image starts at 1.
+    h.frame(None);
+    assert_eq!(h.pool.info(first).unwrap().base, 0);
+    assert_eq!(h.pool.info(second).unwrap().base, 1);
+    assert_eq!(h.pool.pending(), (1, 4096));
+    assert_eq!(h.pool.info(second).unwrap().pending, 1);
+    h.frame(None);
+    assert_eq!(h.pool.info(second).unwrap().base, 0);
+    assert_eq!(h.pool.pending(), (1, 4096));
+    let bytes = h.frame(Some(second)).unwrap();
+    assert_eq!(bytes, (0..LEVELS).flat_map(level).collect::<Vec<_>>());
+    assert_eq!(h.pool.pending(), (0, 0));
+    h.finish();
+}
+
+impl Harness {
+    // All previous submissions were waited for. End this recording without
+    // submitting any work, exactly as callers do when begin_frame fails.
+    fn fail_frame(&mut self, point: super::Fault) {
+        let d = self.device.raw();
+        // SAFETY: this command buffer is idle and its pool permits resets.
+        unsafe {
+            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default())
+                .unwrap();
+        }
+        self.frame_number += 1;
+        self.pool.fail = Some(point);
+        {
+            // SAFETY: no frame is in flight.
+            let mut fg = unsafe { self.graph.begin_slot(0, self.cmd) };
+            let err = self
+                .pool
+                .begin_frame(
+                    &mut fg,
+                    &mut self.allocator,
+                    &self.bindless,
+                    self.frame_number,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                engine_rhi::RhiError::Vulkan {
+                    result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                    ..
+                }
+            ));
+        }
+        self.pool.fail = None;
+        // SAFETY: recording ended without entering a render pass.
+        unsafe { d.end_command_buffer(self.cmd).unwrap() };
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        self.allocator
+            .heap_stats()
+            .iter()
+            .map(|heap| heap.allocated_bytes + heap.dedicated_bytes)
+            .sum()
+    }
+}
+
+#[test]
+fn failed_batch_keeps_the_old_views_and_retries_the_original_requests() {
+    let Some((instance, device)) = gpu() else {
+        return;
+    };
+    let mut h = Harness::new(instance, device, 16 * STAGING_ALIGN);
+    let [a, b] = two_growing_textures(&mut h);
+    // Mix a ring upload with an owned upload. Both must survive a failed frame.
+    for id in [a, b] {
+        let span = h.filled(&packed(0, 1));
+        h.pool.upload_levels(id, 0, 1, span).unwrap();
+    }
+    let owned = h
+        .pool
+        .add(
+            &h.device,
+            &mut h.allocator,
+            super::TextureLevels {
+                width: SIZE,
+                height: SIZE,
+                format: TextureFormat::Rgba8Unorm,
+                levels: (0..LEVELS).map(level).collect(),
+            },
+        )
+        .unwrap();
+    let snapshot = |h: &Harness| {
+        (
+            [a, b, owned].map(|id| (h.pool.info(id), h.pool.image(id), h.pool.index(id))),
+            h.pool.pending_moves(),
+            h.pool.pending(),
+            h.pool.generation(),
+            h.pool.memory(),
+            h.pool.moved_bytes(),
+            h.pool.uploaded_bytes(),
+            h.allocated_bytes(),
+        )
+    };
+    let before = snapshot(&h);
+    for failure in [
+        super::Fault::Image(b),
+        super::Fault::Staging,
+        super::Fault::View(b),
+        super::Fault::View(owned),
+    ] {
+        h.fail_frame(failure);
+        assert_eq!(snapshot(&h), before, "{failure:?}");
+        assert_eq!(h.pool.last_frame_bytes(), 0);
+    }
+    // No set_base or upload is reissued. One healthy frame must recover all
+    // levels, including the coarse levels copied from the original images.
+    let expected = (0..LEVELS).flat_map(level).collect::<Vec<_>>();
+    for id in [a, b, owned] {
+        let data = h.frame(Some(id)).unwrap();
+        assert_eq!(data, expected);
+        assert_eq!(h.pool.resident_level(id), Some(0));
+        assert_eq!(h.pool.info(id).unwrap().pending, 0);
+    }
+    assert_eq!(h.pool.pending_moves(), 0);
+    assert_eq!(h.pool.pending(), (0, 0));
+    assert_eq!(h.pool.moved_bytes(), 2 * 1364);
+    h.finish();
+}
+
+#[test]
+#[ignore = "manual CPU timings of TexturePool::begin_frame without validation"]
+fn time_texture_migrations() {
+    let Some((instance, device)) = gpu_with_validation(false) else {
+        return;
+    };
+    let n = 64;
+    let mut h = Harness::new(instance, device, (n + 1) * STAGING_ALIGN);
+    let ids: Vec<_> = (0..n)
+        .map(|_| {
+            h.pool
+                .add_streamed(
+                    &mut h.allocator,
+                    SIZE,
+                    SIZE,
+                    TextureFormat::Rgba8Unorm,
+                    LEVELS,
+                    1,
+                )
+                .unwrap()
+        })
+        .collect();
+    for &id in &ids {
+        let span = h.filled(&packed(1, 5));
+        h.pool.upload_levels(id, 1, 5, span).unwrap();
+    }
+    h.frame(None);
+    let mut elapsed = Vec::new();
+    let mut idle = Vec::new();
+    for i in 0..220 {
+        for &id in &ids {
+            h.pool.set_base(id, i % 2).unwrap();
+        }
+        h.bindless.collect(h.frame_number);
+        h.frame(None);
+        assert!(ids.iter().all(|&id| h.pool.index(id).is_some()));
+        if i >= 20 {
+            elapsed.push(h.cpu);
+        }
+    }
+    for i in 0..220 {
+        h.frame(None);
+        if i >= 20 {
+            idle.push(h.cpu);
+        }
+    }
+    elapsed.sort_unstable();
+    idle.sort_unstable();
+    println!(
+        "{n} replacements 32x32, 200 samples, median {:?}, p95 {:?}, idle median {:?}, PoolTexture {} bytes",
+        elapsed[100],
+        elapsed[190],
+        idle[100],
+        core::mem::size_of::<super::PoolTexture>()
+    );
+    h.finish();
+}
+
+#[test]
+fn a_failed_batch_can_be_cancelled_retargeted_or_removed() {
+    let Some((instance, device)) = gpu() else {
+        return;
+    };
+    let mut h = Harness::new(instance, device, 16 * STAGING_ALIGN);
+    let [a, b] = two_growing_textures(&mut h);
+    for id in [a, b] {
+        let span = h.filled(&packed(0, 1));
+        h.pool.upload_levels(id, 0, 1, span).unwrap();
+    }
+    h.fail_frame(super::Fault::View(b));
+    // The first id now occurs twice in the move queue. The second's slot
+    // will be reused before the next upload. Neither can be copied twice.
+    h.pool.set_base(a, 1).unwrap();
+    h.pool.set_base(a, 0).unwrap();
+    h.pool.remove(b, h.frame_number, &h.bindless);
+    let next = h
+        .pool
+        .add_empty(
+            &mut h.allocator,
+            SIZE,
+            SIZE,
+            TextureFormat::Rgba8Unorm,
+            LEVELS,
+        )
+        .unwrap();
+    assert_eq!(next.slot(), b.slot());
+    assert_ne!(next, b);
+    let span = h.filled(&packed(0, LEVELS));
+    h.pool.upload_levels(next, 0, LEVELS, span).unwrap();
+    let expected = (0..LEVELS).flat_map(level).collect::<Vec<_>>();
+    assert_eq!(h.frame(Some(a)).unwrap(), expected);
+    assert_eq!(h.pool.moved_bytes(), 1364);
+    assert!(h.pool.info(b).is_none());
+    assert_eq!(h.frame(Some(next)).unwrap(), expected);
+    assert_eq!(h.pool.pending_moves(), 0);
+    assert_eq!(h.pool.pending(), (0, 0));
+    // The failed frame and the discarded upload returned all ring spans.
+    let all = h.span(16 * STAGING_ALIGN).unwrap();
+    h.pool.cancel_staging(all);
+    h.finish();
+}
+
+#[test]
+fn a_failed_fade_keeps_the_old_lod_and_exposes_earlier_view_changes() {
+    let Some((instance, device)) = gpu() else {
+        return;
+    };
+    if !device.image_view_min_lod() {
+        return;
+    }
+    let mut h = Harness::new(instance, device, 16 * STAGING_ALIGN);
+    let [a, b] = two_growing_textures(&mut h);
+    h.pool.set_mip_fade(Some(MipFade::Frames(4)));
+    for id in [a, b] {
+        let span = h.filled(&packed(0, 1));
+        h.pool.upload_levels(id, 0, 1, span).unwrap();
+    }
+    h.frame(None);
+    let [ia, ib] = [a, b].map(|id| h.pool.index(id).unwrap());
+    let generation = h.pool.generation();
+    h.fail_frame(super::Fault::View(b));
+    assert_ne!(h.pool.index(a), Some(ia));
+    assert_eq!(h.pool.index(b), Some(ib));
+    assert_eq!(h.pool.generation(), generation + 1);
+    assert_eq!(h.pool.last_frame_bytes(), 0);
+    assert_eq!(h.pool.shown_level(a), Some(0.75));
+    assert_eq!(h.pool.shown_level(b), Some(1.));
+    h.frame(None);
+    assert_ne!(h.pool.index(b), Some(ib));
+    assert_eq!(h.pool.shown_level(b), Some(0.75));
     h.finish();
 }

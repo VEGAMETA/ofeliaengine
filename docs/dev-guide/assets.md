@@ -204,6 +204,11 @@ feedback.add_pass(&mut fg, &device, &mut allocator, &bindless, &geo, &mats, &pas
 - **No hitches by design:** reads and decompression run on the streaming thread (mesh
   levels are decoded there too); the GPU copies at most the texture pool's frame budget
   (`TexturePool::set_frame_budget`) per frame.
+- **Retrying texture uploads.** If `TexturePool::begin_frame` fails while preparing
+  replacement images, staging or views, the pool keeps the old images and queued
+  work. After addressing the memory pressure, use the next frame to retry. There
+  is no need to issue the same uploads again. A level waiting for its image to
+  grow can span several frames when the copy budget is tight.
 - **Levels fade in** (ADR 0078): a finer level that arrives for a texture already on
   screen sharpens over 100 ms instead of popping (`MipFade::DEFAULT`; the view's first
   level steps finer a quarter of a level at a time). `textures.set_mip_fade(None)` shows
