@@ -4,15 +4,22 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-12-13.
+Last updated: 2026-12-14.
 
-## 0. Now (2026-12-13)
+## 0. Now (2026-12-14)
 
+- **2D lighting — renderer stage (ADR 0125, E13-6).** Opt-in 2D lights (point, spot,
+  directional, ambient), 1,024-texel 1D polygon shadow strips (hard and 5-tap filtered) and
+  tangent-space normal maps in `engine_render2d`. Both `LightPath2d::Direct` (default: crisp
+  pixel art, hard shadows, normal maps) and `LightPath2d::Texture` (half-resolution
+  irradiance, 3.4–7.3× faster at 1080p on heavy flat multi-light scenes, with a lean
+  `fragmentLightTextureFlat` shader for flat canvases and unsplit batches for mixed scenes)
+  are kept. Zero allocations in steady state on both GPUs; the six unlit `.spv` binaries are
+  unchanged. Scene components, editor gizmos and Luau API follow in the next stage.
 - **Player and render graph profiling** (ADRs 0003 and 0011). A normal Tracy
   recording now includes player frame boundaries and GPU passes on both GPUs.
   On ref-1, command recording accounted for 63–65% of graph CPU time in the
   Sponza flight. Measure the Radeon query readback separately in release.
-
 - **Texture streaming recovery** (ADR 0076). Preparation failures preserve queued
   copies, uploads and visible images. A level waiting for a deferred enlargement
   stays queued. The original failures and the recovery were exercised on ref-1.

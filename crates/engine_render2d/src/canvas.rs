@@ -268,6 +268,7 @@ const FLAG_ADDITIVE: u32 = 0x10;
 /// A tile chunk: `texture` is its record's byte offset in the canvas's tile data, made an
 /// address (low 32 bits there, high 16 in the flags' top) when the canvas is staged.
 pub(crate) const FLAG_TILES: u32 = 0x20;
+const FLAG_NORMAL: u32 = 0x40;
 
 /// Pipeline selector in a batch's state: 0 premultiplied (alpha and additive), 1 multiply,
 /// 2 tile chunks.
@@ -356,6 +357,8 @@ pub struct Canvas {
     batches: Vec<Batch>,
     stats: CanvasStats,
     prepared: bool,
+    /// At least one sprite in this canvas carries a normal map (`FLAG_NORMAL`).
+    has_normals: bool,
     /// Tile tables and chunk records ([`Self::draw_tiles`]), staged with the instances.
     tile_data: Vec<u32>,
 }
@@ -378,6 +381,7 @@ impl Canvas {
         self.batches.clear();
         self.tile_data.clear();
         self.prepared = false;
+        self.has_normals = false;
     }
 
     /// Clips later draws to `clip` (target pixels), or stops clipping with `None`.
@@ -409,6 +413,27 @@ impl Canvas {
             index,
             state: self.current_state | pipeline,
         });
+    }
+
+    /// A sprite with a linear tangent-space normal map at the same UVs.
+    /// Positive Y points towards the top of the image. An unlit view draws
+    /// the ordinary sprite. Shapes and multiply quads keep their own shading.
+    pub fn draw_with_normal(&mut self, quad: &Quad, normal_texture: u32) {
+        self.draw(quad);
+        // Bindless holds at most 2^16 sampled images. Non-SDF sprites have
+        // no outline thickness, leaving the high bits free for this index.
+        if quad.shape.is_none()
+            && normal_texture <= u32::from(u16::MAX)
+            && let Some(instance) = self.instances.last_mut()
+        {
+            instance.flags |= FLAG_NORMAL | (normal_texture << 8);
+            self.has_normals = true;
+        }
+    }
+
+    /// Whether any sprite recorded since [`Self::clear`] carries a normal map.
+    pub(crate) fn has_normals(&self) -> bool {
+        self.has_normals
     }
 
     /// Records a table of tiles for the chunks drawn after it ([`Self::draw_tiles`]):
@@ -644,5 +669,23 @@ mod tests {
         // Radii are clamped to half the shorter side.
         let big = Instance::new(&Quad::rounded_rect(Vec2::ZERO, Vec2::new(4.0, 2.0), 5.0));
         assert_eq!(big.radii, half::pack4([1.0; 4]));
+    }
+
+    #[test]
+    fn normal_flag_tracks_sprites_and_resets_on_clear() {
+        let mut canvas = Canvas::new();
+        assert!(!canvas.has_normals());
+        // SDF shapes ignore normal maps and do not trigger the mixed-normal shader.
+        canvas.draw_with_normal(&Quad::circle(Vec2::ZERO, 1.0), 3);
+        assert!(!canvas.has_normals());
+        // A plain sprite with a valid bindless normal index marks the canvas.
+        canvas.draw_with_normal(&Quad::sprite(1, Vec2::ZERO, Vec2::ONE), 3);
+        assert!(canvas.has_normals());
+        // Does not split batches from an adjacent flat sprite.
+        canvas.draw(&Quad::sprite(2, Vec2::ONE, Vec2::ONE));
+        canvas.prepare();
+        assert_eq!(canvas.batches().len(), 1);
+        canvas.clear();
+        assert!(!canvas.has_normals());
     }
 }

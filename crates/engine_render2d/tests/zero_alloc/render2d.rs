@@ -8,10 +8,11 @@
 
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 
-use engine_core::math::{Vec2, Vec4};
+use engine_core::math::{Vec2, Vec3, Vec4};
 use engine_render::graph::{RenderGraph, TextureDesc};
 use engine_render::upload::UploadRing;
 use engine_render2d::{Blend2d, Camera2d, Canvas, ClipRect, Order, Quad, QuadMode, Renderer2d};
+use engine_render2d::{Light2d, LightPath2d, Lighting2d, Shadow2d};
 use engine_rhi::ash::vk;
 use engine_rhi::{AdapterPreference, Allocator, Bindless, Device, Instance, InstanceDesc};
 use std::sync::atomic::Ordering;
@@ -21,6 +22,11 @@ use crate::ALLOCATIONS;
 #[test]
 fn steady_state_frames_do_not_allocate() {
     let _alone = crate::alone();
+    measure(false);
+    measure(true);
+}
+
+fn measure(lit: bool) {
     let required = std::env::var("ENGINE_REQUIRE_GPU").is_ok_and(|v| v == "1");
     let setup = || -> Result<(Instance, Device), engine_rhi::RhiError> {
         let instance = Instance::new(&InstanceDesc {
@@ -31,7 +37,9 @@ fn steady_state_frames_do_not_allocate() {
             headless_surface: false,
             sync_validation: false,
         })?;
-        let adapter = instance.select_adapter(&AdapterPreference::HighPerformance)?;
+        let adapter = instance.select_adapter(
+            &AdapterPreference::from_env().unwrap_or(AdapterPreference::HighPerformance),
+        )?;
         let device = Device::new(&instance, &adapter)?;
         Ok((instance, device))
     };
@@ -55,6 +63,11 @@ fn steady_state_frames_do_not_allocate() {
         QuadMode::Indexed,
     )
     .unwrap();
+    let mut lighting = Lighting2d::default();
+    if lit {
+        renderer.enable_lighting(&device, &bindless).unwrap();
+    }
+    device.wait_for_pipeline_warm_up();
     let mut ring = UploadRing::new(&device, &mut allocator, 2, 4 << 20).unwrap();
     let mut graph = RenderGraph::new(&device, 2);
     let mut canvas = Canvas::new();
@@ -85,10 +98,13 @@ fn steady_state_frames_do_not_allocate() {
         for i in 0..5000 {
             let x = (i % 100) as f32;
             let y = (i / 100) as f32 + (t + x).sin();
-            canvas.draw(
-                &Quad::sprite((i % 7) as u32, Vec2::new(x, y), Vec2::ONE)
-                    .order(Order::y_sorted(0, y)),
-            );
+            let quad = Quad::sprite((i % 7) as u32, Vec2::new(x, y), Vec2::ONE)
+                .order(Order::y_sorted(0, y));
+            if lit && i == 0 && frame_index % 4 == 3 {
+                canvas.draw_with_normal(&quad, 1);
+            } else {
+                canvas.draw(&quad);
+            }
         }
         canvas.set_clip(Some(ClipRect {
             x: 10,
@@ -132,17 +148,55 @@ fn steady_state_frames_do_not_allocate() {
                 rotation: t,
             }
             .view(320, 180);
-            renderer
-                .add_pass(
-                    &mut fg,
-                    &mut ring,
-                    &bindless,
-                    &canvas,
-                    &view,
-                    target,
-                    Some([0.0; 4]),
-                )
-                .unwrap();
+            if lit {
+                lighting.clear();
+                lighting.path = if slot == 0 {
+                    LightPath2d::Direct
+                } else {
+                    LightPath2d::Texture
+                };
+                for i in 0..64 {
+                    let mut light = Light2d::point(
+                        Vec2::new(
+                            32.0 + (i % 8) as f32 * 4.0 + t.sin(),
+                            15.0 + (i / 8) as f32 * 3.0,
+                        ),
+                        7.0,
+                        Vec3::splat(0.5),
+                    );
+                    light.shadow = Shadow2d::Filtered;
+                    lighting.lights.push(light);
+                }
+                lighting.polygon(&[
+                    Vec2::new(50.0, 20.0),
+                    Vec2::new(53.0, 21.0),
+                    Vec2::new(52.0, 24.0),
+                ]);
+                renderer
+                    .add_lit_pass(
+                        &mut fg,
+                        &mut ring,
+                        &bindless,
+                        &canvas,
+                        &view,
+                        target,
+                        Some([0.0; 4]),
+                        &mut lighting,
+                    )
+                    .unwrap();
+            } else {
+                renderer
+                    .add_pass(
+                        &mut fg,
+                        &mut ring,
+                        &bindless,
+                        &canvas,
+                        &view,
+                        target,
+                        Some([0.0; 4]),
+                    )
+                    .unwrap();
+            }
             fg.add_pass("consume")
                 .read(target, engine_render::graph::Access::TransferRead)
                 .side_effects()
@@ -163,7 +217,7 @@ fn steady_state_frames_do_not_allocate() {
     }
     let allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
     println!(
-        "100 frames of 6500 quads: {allocations} heap allocations; last canvas {:?}",
+        "100 frames of 6500 quads, lit={lit}, {allocations} heap allocations, last canvas {:?}",
         canvas.stats()
     );
     assert_eq!(allocations, 0);

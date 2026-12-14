@@ -31,6 +31,8 @@
 //! ```
 
 mod canvas;
+mod light_pass;
+mod lighting;
 mod renderer;
 mod sort;
 mod text;
@@ -40,6 +42,7 @@ pub use canvas::{
     Blend2d, Canvas, CanvasStats, ClipRect, MAX_CLIPS, Order, Quad, Shape, TILE_CHUNK, TileEntry,
     TileTable,
 };
+pub use lighting::{Light2d, LightPath2d, LightShape2d, Lighting2d, Shadow2d};
 pub use renderer::{QuadMode, Render2dError, Renderer2d, SceneDepth};
 pub use text::{GlyphTexture, TextColor, draw_glyphs, draw_text};
 pub use view::{Camera2d, View2d};
