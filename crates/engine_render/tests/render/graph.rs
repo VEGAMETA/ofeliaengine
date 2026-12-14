@@ -5,7 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::too_many_lines)]
 
 use engine_render::graph::{
-    Access, BufferDesc, BufferState, ImportedBuffer, LoadOp, RenderGraph, StoreOp, TextureDesc,
+    Access, BufferDesc, BufferState, ImportedBuffer, LoadOp, QueueKind, RenderGraph, StoreOp,
+    TextureDesc,
 };
 use engine_rhi::ash::vk;
 use engine_rhi::{
@@ -678,6 +679,190 @@ fn a_pass_after_a_long_one_is_timed_alone() {
         graph.destroy(&mut allocator, None);
         allocator.destroy_buffer(long, long_mem);
         allocator.destroy_buffer(short, short_mem);
+        d.destroy_command_pool(pool, None);
+    }
+    drop(allocator);
+    let report = instance.validation_report();
+    assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
+}
+
+/// GPU timestamp readback (`vkCmdCopyQueryPoolResults` to mapped host-coherent buffers)
+/// across 3 frames in flight, query pool growth beyond the initial 64-query pool, shrink
+/// back to a small frame, and async compute when available — under Khronos synchronization
+/// validation.
+#[test]
+fn timestamps_survive_multi_slot_pool_growth_and_async_compute() {
+    let Some((instance, device)) = gpu() else {
+        return;
+    };
+    let d = device.raw();
+    let mut allocator = Allocator::new(&device);
+    const SLOTS: usize = 3;
+    let mut graph = RenderGraph::new(&device, SLOTS);
+    let use_async = device.async_compute.is_some();
+    graph.set_async_compute(use_async);
+    // SAFETY: plain object creation on a live device.
+    let (pool, cmds, fences) = unsafe {
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                    .queue_family_index(device.graphics.family),
+                None,
+            )
+            .unwrap();
+        let cmds = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(SLOTS as u32),
+            )
+            .unwrap();
+        let fences: Vec<vk::Fence> = (0..SLOTS)
+            .map(|_| {
+                d.create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        (pool, cmds, fences)
+    };
+
+    // Frames 0..3: 4 graphics passes (+1 async pass) -> fits in initial 64-query pool.
+    // Frames 3..6: 40 graphics passes (+1 async pass) -> forces 64 -> 128 growth on every slot.
+    // Frames 6..9: 4 graphics passes (+1 async pass) -> exercises reading back the 40-pass frames
+    //              and writing fewer queries than capacity afterwards.
+    let pass_count_for = |frame: usize| {
+        if (3..6).contains(&frame) {
+            40usize
+        } else {
+            4usize
+        }
+    };
+    let mut expected_prev = [0usize; SLOTS];
+
+    for frame in 0..12usize {
+        let slot = frame % SLOTS;
+        let cmd = cmds[slot];
+        // SAFETY: wait for this slot's previous submission before reusing its cmd/queries.
+        unsafe {
+            d.wait_for_fences(&[fences[slot]], true, u64::MAX).unwrap();
+            d.reset_fences(&[fences[slot]]).unwrap();
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .unwrap();
+        }
+        let gfx_passes = pass_count_for(frame);
+        {
+            // SAFETY: slot fence waited above.
+            let mut fg = unsafe { graph.begin_slot(slot, cmd) };
+            let buf = fg.create_buffer("work", BufferDesc { size: 4096 });
+            let async_buf = fg.create_buffer("async_work", BufferDesc { size: 4096 });
+            fg.add_pass("seed")
+                .write(buf, Access::TransferWrite)
+                .execute(move |ctx| {
+                    // SAFETY: recording; 4096-byte buffer.
+                    unsafe {
+                        ctx.device
+                            .cmd_fill_buffer(ctx.cmd, ctx.buffer(buf), 0, 4096, frame as u32);
+                    }
+                });
+            if use_async {
+                fg.add_pass("async fill")
+                    .async_compute()
+                    .write(async_buf, Access::TransferWrite)
+                    .execute(move |ctx| {
+                        // SAFETY: recording; 4096-byte buffer.
+                        unsafe {
+                            ctx.device.cmd_fill_buffer(
+                                ctx.cmd,
+                                ctx.buffer(async_buf),
+                                0,
+                                4096,
+                                frame as u32,
+                            );
+                        }
+                    });
+            }
+            for _ in 1..gfx_passes {
+                fg.add_pass("step")
+                    .write(buf, Access::TransferWrite)
+                    .execute(move |ctx| {
+                        // SAFETY: recording; 4096-byte buffer.
+                        unsafe {
+                            ctx.device.cmd_fill_buffer(
+                                ctx.cmd,
+                                ctx.buffer(buf),
+                                0,
+                                4096,
+                                frame as u32,
+                            );
+                        }
+                    });
+            }
+            fg.add_pass("sink")
+                .read(buf, Access::TransferRead)
+                .maybe_read(use_async.then_some(async_buf), Access::TransferRead)
+                .side_effects()
+                .execute(|_| {});
+            fg.execute(&mut allocator).unwrap();
+        }
+        // SAFETY: submit slot's command buffer and signal slot fence.
+        unsafe {
+            d.end_command_buffer(cmd).unwrap();
+            let infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            d.queue_submit2(
+                device.graphics.raw,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&infos)],
+                fences[slot],
+            )
+            .unwrap();
+        }
+        if frame >= SLOTS {
+            let prev_gfx = expected_prev[slot];
+            let times = graph.gpu_pass_times();
+            let expected_total = prev_gfx + 1 + usize::from(use_async);
+            assert_eq!(
+                times.len(),
+                expected_total,
+                "frame {frame} slot {slot}: wrong pass count"
+            );
+            assert!(
+                graph
+                    .gpu_frame_time()
+                    .is_some_and(|us| us.is_finite() && us >= 0.0),
+                "frame {frame}: missing or non-finite gpu_frame_time"
+            );
+            assert!(
+                times
+                    .iter()
+                    .all(|t| t.gpu_us.is_finite() && t.gpu_us >= 0.0 && t.span_us.is_finite()),
+                "frame {frame}: invalid pass timings: {times:?}"
+            );
+            if use_async {
+                assert!(
+                    times
+                        .iter()
+                        .any(|t| t.queue == QueueKind::AsyncCompute && t.name == "async fill"),
+                    "frame {frame}: missing async compute pass timing"
+                );
+            }
+        }
+        expected_prev[slot] = gfx_passes;
+    }
+
+    device.wait_idle().unwrap();
+    // SAFETY: device is idle.
+    unsafe {
+        graph.destroy(&mut allocator, None);
+        for fence in fences {
+            d.destroy_fence(fence, None);
+        }
         d.destroy_command_pool(pool, None);
     }
     drop(allocator);
