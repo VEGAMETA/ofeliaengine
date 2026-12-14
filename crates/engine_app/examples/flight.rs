@@ -965,8 +965,12 @@ mod windowed {
             .spawn(move || {
                 let phase = Instant::now();
                 let jobs = ThreadPool::builder().build().unwrap();
-                let cooked = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../test-assets/Fox/Fox.gltf")
+                let assets = std::env::var_os("ENGINE_TEST_ASSETS").map_or_else(
+                    || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets"),
+                    PathBuf::from,
+                );
+                let cooked = assets
+                    .join("Fox/Fox.gltf")
                     .canonicalize()
                     .ok()
                     .filter(|_| character_count > 0)

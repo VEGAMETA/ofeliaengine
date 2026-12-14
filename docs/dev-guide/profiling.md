@@ -31,6 +31,20 @@ and Tracy enabled. Normal `dev`, `release` and `shipping` builds contain no prof
 Scripts' hooks have a zone each, named after the component and the hook:
 `script Door.on_tick` ([scripting.md](scripting.md#measuring-your-scripts)).
 
+### Read a player frame
+
+The frame bar counts completed game frames, including offscreen frames. A generated
+intermediate image does not advance it. In `render::graph::execute`, compare
+`compile`, `realize`, `build_barriers`, `collect_times`, `record` and, on multiple
+queues, `submit_segments`. The time in `callback` and `emit_barriers` is part of
+`record`. Select the graphics and async compute GPU timelines to see actual
+pass durations. Work on those queues can overlap.
+
+For a reproducible flight, point `ENGINE_TEST_ASSETS` at the directory containing
+`Fox/Fox.gltf` and use a cooked Sponza pack. Check that the flight reports the
+requested number of animated characters. In on-demand mode the first GPU events
+are from slots recorded after attachment.
+
 ## 4. Instrument your own code
 
 ```rust
@@ -92,6 +106,14 @@ static ALLOCATOR: engine_core::alloc::EngineAllocator =
   `TRACY_SYMBOL_OFFLINE_RESOLVE=1`: start drops to ~0.3 s. `tools\check.ps1` and CI do this
   for the tests with Tracy. Leave it unset when profiling, or call stacks show addresses
   instead of function names.
+
+- **Windows prints `SymInitialize FAILED with code 87`.** On ref-1 this affected
+  symbol initialization even on completed captures with valid named CPU and GPU
+  zones. Check the exported zones before discarding a trace. If you only need
+  zone timing, the offline option above skips the client's call to
+  [DbgHelp](https://github.com/wolfpld/tracy/blob/v0.14.1/public/client/TracyCallstack.cpp#L596-L636).
+  [Microsoft documents the handle requirements](https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-syminitialize).
+  The source of the conflict on ref-1 remains unconfirmed.
 
 ## Shader registers and occupancy
 

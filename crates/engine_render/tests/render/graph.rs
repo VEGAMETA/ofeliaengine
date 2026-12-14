@@ -8,7 +8,10 @@ use engine_render::graph::{
     Access, BufferDesc, BufferState, ImportedBuffer, LoadOp, RenderGraph, StoreOp, TextureDesc,
 };
 use engine_rhi::ash::vk;
-use engine_rhi::{AdapterPreference, Allocator, Device, Instance, InstanceDesc, MemoryLocation};
+use engine_rhi::{
+    AdapterPreference, AllocationRequest, Allocator, Device, Instance, InstanceDesc,
+    MemoryLocation, ResourceKind,
+};
 use std::cell::Cell;
 
 fn gpu() -> Option<(Instance, Device)> {
@@ -342,11 +345,38 @@ fn passes_culling_aliasing_and_barriers_are_hazard_free() {
 /// frame's first batch waits for the previous frame on the queue).
 #[test]
 fn frames_in_flight_share_transient_heaps_without_hazards() {
+    shared_heaps(false);
+}
+
+#[test]
+fn shared_heaps_follow_image_alignment_across_resizes() {
+    shared_heaps(true);
+}
+
+fn shared_heaps(resize: bool) {
     let Some((instance, device)) = gpu() else {
         return;
     };
     let d = device.raw();
     let mut allocator = Allocator::new(&device);
+    // Start the image pool partway into a block. On the Radeon 2-CU a
+    // 129x65 RGBA8 target can use offset 768, a 128x128 one needs 64 KiB.
+    let prefix = resize.then(|| {
+        allocator
+            .allocate(&AllocationRequest {
+                requirements: vk::MemoryRequirements {
+                    size: 768,
+                    alignment: 256,
+                    memory_type_bits: u32::MAX,
+                },
+                location: MemoryLocation::Device,
+                kind: ResourceKind::Image,
+                prefers_dedicated: false,
+                requires_dedicated: false,
+                dedicated_to: None,
+            })
+            .unwrap()
+    });
     let mut graph = RenderGraph::new(&device, 2);
     // SAFETY: plain object creation on a live device.
     let (pool, cmds, fences) = unsafe {
@@ -377,7 +407,7 @@ fn frames_in_flight_share_transient_heaps_without_hazards() {
         (pool, cmds, fences)
     };
     let rgba = vk::Format::R8G8B8A8_UNORM;
-    for frame in 0..8u32 {
+    for frame in 0..12u32 {
         let slot = (frame % 2) as usize;
         let cmd = cmds[slot];
         // SAFETY: the slot's previous submission is waited for; the other slot's frame
@@ -397,8 +427,13 @@ fn frames_in_flight_share_transient_heaps_without_hazards() {
             let mut fg = unsafe { graph.begin_slot(slot, cmd) };
             // Every frame writes its transients first: the previous frame (the other slot)
             // may still be reading or writing the same memory.
-            let a = fg.create_texture("a", TextureDesc::new_2d(rgba, SIZE, SIZE));
-            let b = fg.create_texture("b", TextureDesc::new_2d(rgba, SIZE, SIZE));
+            let (w, h) = match (resize, frame / 2 % 2) {
+                (false, _) => (SIZE, SIZE),
+                (true, 0) => (129, 65),
+                (true, _) => (128, 128),
+            };
+            let a = fg.create_texture("a", TextureDesc::new_2d(rgba, w, h));
+            let b = fg.create_texture("b", TextureDesc::new_2d(rgba, w, h));
             let data = fg.create_buffer("data", BufferDesc { size: 4096 });
             let shade = frame as f32 / 8.0;
             fg.add_pass("clear a")
@@ -482,7 +517,7 @@ fn frames_in_flight_share_transient_heaps_without_hazards() {
             stats.transient_shared_bytes, stats.transient_heap_bytes,
             "{stats:?}"
         );
-        if frame >= 2 {
+        if frame >= if resize { 6 } else { 2 } {
             assert_eq!(stats.created_objects, 0, "slot {slot} reuses its objects");
         }
     }
@@ -494,6 +529,9 @@ fn frames_in_flight_share_transient_heaps_without_hazards() {
             d.destroy_fence(fence, None);
         }
         d.destroy_command_pool(pool, None);
+    }
+    if let Some(prefix) = prefix {
+        allocator.free(prefix);
     }
     drop(allocator);
     let report = instance.validation_report();

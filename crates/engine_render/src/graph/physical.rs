@@ -87,6 +87,14 @@ struct Heap {
     id: u64,
 }
 
+impl Heap {
+    /// Whether this heap can hold `size` bytes and starts at a multiple of `align`
+    /// (every item offset inside the heap is already aligned to its own requirement).
+    fn fits(&self, size: u64, align: u64) -> bool {
+        self.size >= size && self.allocation.offset().is_multiple_of(align)
+    }
+}
+
 struct CachedImage {
     desc: TextureDesc,
     usage: vk::ImageUsageFlags,
@@ -605,21 +613,27 @@ impl PhysicalResources {
                 }
             }
 
-            // The heap: reuse, or replace when too small.
+            // The heap: reuse, or replace when too small or under-aligned for a resource in
+            // this group.
             let heap = if key.shared {
                 let existing = self.shared.iter().position(|h| h.key == key);
                 let index = match existing {
-                    Some(i) if self.shared[i].size >= heap_size => i,
+                    Some(i) if self.shared[i].fits(heap_size, align) => i,
                     _ => {
-                        if let Some(i) = existing {
+                        let previous_size = if let Some(i) = existing {
                             // The other slots' frames in flight may still use it.
                             let old = self.shared.swap_remove(i);
+                            let old_size = old.size;
                             self.retired.push((old, self.realizations));
-                        }
+                            old_size
+                        } else {
+                            0
+                        };
                         let heap = allocate_heap(
                             allocator,
                             key,
                             heap_size,
+                            previous_size,
                             align,
                             &mut self.next_heap_id,
                         )?;
@@ -633,18 +647,23 @@ impl PhysicalResources {
                 let slot = &mut self.slots[slot_index];
                 let existing = slot.heaps.iter().position(|h| h.key == key);
                 let index = match existing {
-                    Some(i) if slot.heaps[i].size >= heap_size => i,
+                    Some(i) if slot.heaps[i].fits(heap_size, align) => i,
                     _ => {
-                        if let Some(i) = existing {
+                        let previous_size = if let Some(i) = existing {
                             let old = slot.heaps.swap_remove(i);
+                            let old_size = old.size;
                             // SAFETY: the slot's previous work is done (caller).
                             unsafe { destroy_heap_objects(device, bindless, slot, old.id) };
                             allocator.free(old.allocation);
-                        }
+                            old_size
+                        } else {
+                            0
+                        };
                         let heap = allocate_heap(
                             allocator,
                             key,
                             heap_size,
+                            previous_size,
                             align,
                             &mut self.next_heap_id,
                         )?;
@@ -654,14 +673,25 @@ impl PhysicalResources {
                 };
                 &self.slots[slot_index].heaps[index]
             };
-            let (heap_id, memory, base) =
-                (heap.id, heap.allocation.memory(), heap.allocation.offset());
-            realized.heap_bytes += heap.size;
+            let (heap_id, memory, base, allocated_size) = (
+                heap.id,
+                heap.allocation.memory(),
+                heap.allocation.offset(),
+                heap.size,
+            );
+            realized.heap_bytes += allocated_size;
             let slot = &mut self.slots[slot_index];
 
             for (item, &r) in self.items.iter().zip(&self.item_resources) {
                 let r = r as usize;
                 let resource = &records.resources[r];
+                debug_assert!(
+                    (base + item.offset).is_multiple_of(item.align),
+                    "heap binding @{base} + {} needs alignment {} for {} (heap {allocated_size}, placed {heap_size})",
+                    item.offset,
+                    item.align,
+                    resource.name,
+                );
                 match key.kind {
                     Kind::Texture => {
                         let desc = &textures[r];
@@ -846,16 +876,26 @@ impl PhysicalResources {
     }
 }
 
+/// Rounds a transient heap request up with headroom while never shrinking below a replaced
+/// heap's size (an alignment-only replacement must not force another growth on the next
+/// frame).
+fn heap_target_size(size: u64, previous_size: u64) -> u64 {
+    (size + size / 4)
+        .next_multiple_of(1 << 20)
+        .max(previous_size)
+}
+
 /// A transient heap for `key`'s resources of `size` bytes and more (a quarter of headroom,
 /// so that a slowly growing frame does not reallocate often).
 fn allocate_heap(
     allocator: &mut Allocator,
     key: GroupKey,
     size: u64,
+    previous_size: u64,
     align: u64,
     next_id: &mut u64,
 ) -> Result<Heap, RhiError> {
-    let size = (size + size / 4).next_multiple_of(1 << 20);
+    let size = heap_target_size(size, previous_size);
     let allocation = allocator.allocate(&AllocationRequest {
         requirements: vk::MemoryRequirements {
             size,
@@ -1055,4 +1095,21 @@ unsafe fn create_buffer(
         device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
     };
     Ok((buffer, address))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alignment_replacement_keeps_previous_heap_size_without_overgrowing() {
+        assert_eq!(heap_target_size(512 << 10, 0), 1 << 20);
+        // Replacing a 1 MiB heap for stricter alignment keeps 1 MiB rather than growing to 2 MiB.
+        assert_eq!(heap_target_size(512 << 10, 1 << 20), 1 << 20);
+        // Replacing a 4 MiB heap for stricter alignment keeps 4 MiB so returning to the larger
+        // frame does not reallocate.
+        assert_eq!(heap_target_size(512 << 10, 4 << 20), 4 << 20);
+        // Growing past the previous heap adds the usual headroom.
+        assert_eq!(heap_target_size(2 << 20, 1 << 20), 3 << 20);
+    }
 }

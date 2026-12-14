@@ -8,7 +8,7 @@ Last updated: 2026-12-14.
 
 ## 0. Now (2026-12-14)
 
-- **2D lighting — scenes, editor, build and Luau (ADR 0125, E13-6 Stage 1 + Stage 2).**
+- **2D lighting — scenes, editor, build and Luau (#539, #541, ADR 0125, E13-6 Stage 1 + Stage 2).**
   Opt-in 2D lights (`Light2d` `Pod` component: point, spot, directional, ambient; hard and
   5-tap filtered 1,024-texel polygon shadow strips; `Occluder2d` boxes, concave polygons and
   open chains; `Sprite.unlit`; `Camera.light_path_2d` choosing `Direct` default or
@@ -20,6 +20,14 @@ Last updated: 2026-12-14.
   Add menu entries, filtered inspector dropdowns, texture normal-map import setting, viewport
   gizmos/outlines and visual parity with `Player`. Zero steady-state allocations on both
   GPUs; the six unlit `.spv` binaries remain unchanged. Tile-set occluders remain deferred.
+- **Render graph transient heap alignment (#540, ADR 0011).** Transient heap reuse checks
+  the heap base offset's alignment against resource requirements (such as 64 KiB image
+  alignments on AMD RADV/AMDVLK) before binding, preventing Vulkan validation errors on
+  transient size changes with zero regression on Radeon or RTX.
+- **Player and render graph profiling (#538, ADRs 0003 and 0011).** A normal Tracy
+  recording now includes player frame boundaries and GPU passes on both GPUs.
+  On ref-1, command recording accounted for 63–65% of graph CPU time in the
+  Sponza flight. Measure the Radeon query readback separately in release.
 - **Texture streaming recovery** (ADR 0076). Preparation failures preserve queued
   copies, uploads and visible images. A level waiting for a deferred enlargement
   stays queued. The original failures and the recovery were exercised on ref-1.
@@ -1863,10 +1871,14 @@ Left in the core: recording on the job system.
 
 ## 4. In flight
 
-The project settings and 2D scene physics (#534) and collider authoring (#535)
-are on main. Next, measure CPU work in render graph execution and continue with
-2D lighting (E13-6, ADR 0125). More tile map work and external AI agent
-integration are deferred at the owner's request. §5 retains the historical queue.
+2D lighting (E13-6 Stage 1 `#539` and Stage 2 `#541`, ADR 0125), render graph
+transient heap base alignment (`#540`), and Tracy player/graph GPU profiling
+(`#538`) are on main alongside project settings, 2D scene physics (`#534`) and
+collider authoring (`#535`). Next priority: render graph core performance
+(command recording cost, release-build Radeon GPU timestamp readback without
+Tracy, pass execution and barrier CPU overhead, and concrete optimizations).
+More tile map work and external AI agent integration remain deferred at the
+owner's request. §5 retains the historical queue.
 
 ## 5. Queue (in order)
 
