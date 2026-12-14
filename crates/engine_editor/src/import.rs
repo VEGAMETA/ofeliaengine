@@ -7,7 +7,7 @@
 //! setting back.
 
 use engine_ecs::Entity;
-use engine_scene::{AssetId, AssetKind, AssetMeta, TextureCompression};
+use engine_scene::{AssetId, AssetKind, AssetMeta, AssetPaths, AssetRef, TextureCompression};
 
 /// The smallest and largest import scale.
 pub(crate) const SCALES: (f32, f32) = (0.0001, 10000.0);
@@ -22,6 +22,8 @@ pub(crate) enum Setting {
     Scale,
     /// An image's compression, or a model's for the images inside it.
     Compression,
+    /// Optional tangent-space normal map companion for a 2D sprite image (ADR 0125 E13-6).
+    NormalMap,
 }
 
 impl Setting {
@@ -31,6 +33,7 @@ impl Setting {
             (Self::Scale, _) => "scale",
             (Self::Compression, AssetKind::Model) => "texture compression",
             (Self::Compression, _) => "compression",
+            (Self::NormalMap, _) => "normal map",
         }
     }
 }
@@ -39,7 +42,7 @@ impl Setting {
 pub(crate) fn settings(kind: AssetKind) -> &'static [Setting] {
     match kind {
         AssetKind::Model => &[Setting::Scale, Setting::Compression],
-        AssetKind::Texture => &[Setting::Compression],
+        AssetKind::Texture => &[Setting::Compression, Setting::NormalMap],
         _ => &[],
     }
 }
@@ -70,6 +73,8 @@ pub(crate) struct Inspected {
     pub(crate) open: Option<Setting>,
     /// The scale's text, as shown.
     pub(crate) scale_text: String,
+    /// The normal map's project path text, as shown (empty for none).
+    pub(crate) normal_map_text: String,
 }
 
 impl Inspected {
@@ -93,6 +98,7 @@ impl Inspected {
             typing: false,
             open: None,
             scale_text: String::new(),
+            normal_map_text: String::new(),
         };
         inspected.refresh();
         inspected
@@ -107,11 +113,32 @@ impl Inspected {
         );
     }
 
+    /// Updates [`Self::scale_text`] and [`Self::normal_map_text`] from the settings and
+    /// known asset paths.
+    pub(crate) fn refresh_with(&mut self, assets: &AssetPaths) {
+        self.refresh();
+        self.normal_map_text.clear();
+        let normal = self.meta.sprite.normal_map;
+        if !normal.is_none() {
+            if let Some(path) = assets
+                .get(normal)
+                .or_else(|| assets.get(AssetRef::file(normal.file)))
+            {
+                self.normal_map_text.push_str(path);
+            } else {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut self.normal_map_text,
+                    format_args!("{}", normal.file),
+                );
+            }
+        }
+    }
+
     /// The current choice of setting `s` (a choice).
     pub(crate) fn choice(&self, s: Setting) -> &'static str {
         match s {
             Setting::Compression => COMPRESSIONS[self.meta.texture.compression as usize],
-            Setting::Scale => "",
+            Setting::Scale | Setting::NormalMap => "",
         }
     }
 
@@ -121,6 +148,7 @@ impl Inspected {
         match s {
             Setting::Scale => self.meta.model.scale != defaults.model.scale,
             Setting::Compression => self.meta.texture.compression != defaults.texture.compression,
+            Setting::NormalMap => self.meta.sprite.normal_map != defaults.sprite.normal_map,
         }
     }
 }
@@ -137,6 +165,11 @@ pub(crate) fn reset(meta: AssetMeta, s: Setting) -> AssetMeta {
             texture: defaults.texture,
             ..meta
         },
+        Setting::NormalMap => {
+            let mut sprite = meta.sprite;
+            sprite.normal_map = AssetRef::NONE;
+            AssetMeta { sprite, ..meta }
+        }
     }
 }
 

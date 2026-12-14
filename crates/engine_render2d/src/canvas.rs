@@ -114,6 +114,8 @@ pub struct Quad {
     pub blend: Blend2d,
     /// Draw order.
     pub order: Order,
+    /// Ignore 2D lights and shadows in lit views (drawn as painted).
+    pub unlit: bool,
 }
 
 impl Default for Quad {
@@ -127,6 +129,7 @@ impl Default for Quad {
             shape: None,
             blend: Blend2d::Alpha,
             order: Order::default(),
+            unlit: false,
         }
     }
 }
@@ -224,6 +227,12 @@ impl Quad {
         self
     }
 
+    /// Ignores 2D lights and shadows in lit views when `unlit` is true.
+    pub fn unlit(mut self, unlit: bool) -> Self {
+        self.unlit = unlit;
+        self
+    }
+
     /// Rotates by `angle` radians (counter-clockwise in a y-up view) about the quad's
     /// center.
     pub fn rotated(mut self, angle: f32) -> Self {
@@ -269,6 +278,7 @@ const FLAG_ADDITIVE: u32 = 0x10;
 /// address (low 32 bits there, high 16 in the flags' top) when the canvas is staged.
 pub(crate) const FLAG_TILES: u32 = 0x20;
 const FLAG_NORMAL: u32 = 0x40;
+const FLAG_UNLIT: u32 = 0x80;
 
 /// Pipeline selector in a batch's state: 0 premultiplied (alpha and additive), 1 multiply,
 /// 2 tile chunks.
@@ -292,6 +302,9 @@ impl Instance {
         let mut flags = Bindless::sampler(quad.sampler) & 0x7;
         if quad.blend == Blend2d::Additive {
             flags |= FLAG_ADDITIVE;
+        }
+        if quad.unlit {
+            flags |= FLAG_UNLIT;
         }
         let mut radii = [0; 2];
         if let Some(shape) = quad.shape {
@@ -422,7 +435,8 @@ impl Canvas {
         self.draw(quad);
         // Bindless holds at most 2^16 sampled images. Non-SDF sprites have
         // no outline thickness, leaving the high bits free for this index.
-        if quad.shape.is_none()
+        if !quad.unlit
+            && quad.shape.is_none()
             && normal_texture <= u32::from(u16::MAX)
             && let Some(instance) = self.instances.last_mut()
         {

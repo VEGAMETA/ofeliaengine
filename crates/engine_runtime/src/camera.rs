@@ -76,6 +76,11 @@ pub struct Camera {
     /// view settings (bloom, the tone curve, grading), for glows. Zero (the default): its
     /// colours reach the screen as they were painted (no curve, no bloom, no grading).
     pub post_effects: u32,
+    /// How an orthographic camera accumulates 2D lights (ADR 0125 E13-6):
+    /// [`Self::LIGHT_PATH_DIRECT`] (0, default: sharp shadows, pixel art, normal maps) or
+    /// [`Self::LIGHT_PATH_TEXTURE`] (1: half-resolution irradiance for scenes with many
+    /// overlapping lights).
+    pub light_path_2d: u32,
 }
 
 reflect_component!(pod Camera);
@@ -85,6 +90,10 @@ impl Camera {
     pub const PERSPECTIVE: u32 = 0;
     /// [`Self::projection`]'s orthographic: a 2D view (ADR 0125).
     pub const ORTHOGRAPHIC: u32 = 1;
+    /// [`Self::light_path_2d`]: shade lights per sprite fragment (default).
+    pub const LIGHT_PATH_DIRECT: u32 = 0;
+    /// [`Self::light_path_2d`]: accumulate diffuse lights into a half-resolution texture.
+    pub const LIGHT_PATH_TEXTURE: u32 = 1;
 
     /// An active perspective camera: `fov_y` radians, planes at `near` and `far`, fixed
     /// exposure 1, the engine's TAAU at the output size.
@@ -106,6 +115,7 @@ impl Camera {
             height: 0.0,
             reference: [0, 0],
             post_effects: 0,
+            light_path_2d: Self::LIGHT_PATH_DIRECT,
         }
     }
 
@@ -138,6 +148,18 @@ impl Camera {
     /// Whether it is orthographic: a 2D view (ADR 0125).
     pub fn is_orthographic(&self) -> bool {
         self.projection == Self::ORTHOGRAPHIC
+    }
+
+    /// Whether an orthographic view uses the half-resolution 2D light texture path.
+    pub fn uses_light_texture_2d(&self) -> bool {
+        self.light_path_2d == Self::LIGHT_PATH_TEXTURE
+    }
+
+    /// This camera with [`Self::light_path_2d`] set (`LIGHT_PATH_DIRECT` or
+    /// `LIGHT_PATH_TEXTURE`).
+    pub const fn with_light_path_2d(mut self, path: u32) -> Self {
+        self.light_path_2d = path;
+        self
     }
 
     /// Its pixel-art resolution, if it has one ([`Self::reference`]).
@@ -255,6 +277,8 @@ pub struct MainCamera {
     pub camera: ViewCamera,
     /// Its settings for `FrameRenderer::prepare`.
     pub settings: ViewSettings,
+    /// Its [`Camera::light_path_2d`] (`LIGHT_PATH_DIRECT` or `LIGHT_PATH_TEXTURE`).
+    pub light_path_2d: u32,
 }
 
 type Cameras = QueryState<(
@@ -370,6 +394,7 @@ impl CameraView {
             } else {
                 settings
             },
+            light_path_2d: camera.light_path_2d,
         })
     }
 }

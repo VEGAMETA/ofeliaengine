@@ -319,8 +319,14 @@ pub fn plan(root: &Path, file: &BuildFile) -> Plan {
         }
         plan.files.insert(path.clone());
         let meta = format!("{path}.meta");
-        if root.join(&meta).is_file() {
-            plan.files.insert(meta);
+        let meta_full = root.join(&meta);
+        if meta_full.is_file() {
+            plan.files.insert(meta.clone());
+            if let Ok(text) = std::fs::read_to_string(&meta_full) {
+                for named in asset_paths(&text) {
+                    queue.push_back((named, meta.clone()));
+                }
+            }
         }
         let ext = extension(&path);
         if ext == "scene" {

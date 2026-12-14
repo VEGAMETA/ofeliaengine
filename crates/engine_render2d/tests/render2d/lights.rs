@@ -731,3 +731,336 @@ fn lights_corners_overlaps_rotated_camera_odd_size_and_uv_flips() {
     let report = instance.validation_report();
     assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
 }
+
+#[test]
+fn bc5_normal_decoding_and_unlit_quads_in_both_paths() {
+    let Some((instance, device)) = gpu() else {
+        return;
+    };
+    println!("adapter: {}", device.adapter().summary());
+    let d = device.raw();
+    let mut allocator = Allocator::new(&device);
+    let bindless = Bindless::new(&device).unwrap();
+    let color_format = vk::Format::R8G8B8A8_UNORM;
+    let mut ring = UploadRing::new(&device, &mut allocator, 1, 2 << 20).unwrap();
+    let mut graph = RenderGraph::new(&device, 1);
+
+    // Two-channel R8G8_UNORM normal maps (matching BC5's RG-only layout where Vulkan reads B = 0).
+    // Flat normal [128, 128] -> xy ~ (0, 0), reconstructed z ~ 1.0.
+    // Right-facing [255, 128] -> xy ~ (+1, 0), reconstructed z ~ 0.0.
+    let rg_flat_bytes: [u8; 32] = [128, 128].repeat(16).try_into().unwrap();
+    let rg_right_bytes: [u8; 32] = [255, 128].repeat(16).try_into().unwrap();
+    let rgba_flat_bytes: [u8; 64] = [128, 128, 255, 255].repeat(16).try_into().unwrap();
+
+    let mut bc5_flat = GpuTexture::new(
+        &device,
+        &mut allocator,
+        &bindless,
+        vk::Format::R8G8_UNORM,
+        4,
+        4,
+    )
+    .unwrap();
+    let mut bc5_right = GpuTexture::new(
+        &device,
+        &mut allocator,
+        &bindless,
+        vk::Format::R8G8_UNORM,
+        4,
+        4,
+    )
+    .unwrap();
+    let mut rgba_flat = GpuTexture::new(
+        &device,
+        &mut allocator,
+        &bindless,
+        vk::Format::R8G8B8A8_UNORM,
+        4,
+        4,
+    )
+    .unwrap();
+
+    let w = SIZE;
+    let h = SIZE;
+    let readback_size = u64::from(w * h * 4);
+    let (readback, readback_mem) = allocator
+        .create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(readback_size)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST),
+            MemoryLocation::Readback,
+        )
+        .unwrap();
+    // SAFETY: plain object creation.
+    let (pool, cmd) = unsafe {
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                    .queue_family_index(device.graphics.family),
+                None,
+            )
+            .unwrap();
+        let cmd = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0];
+        (pool, cmd)
+    };
+    let mut renderer = Renderer2d::new(
+        &device,
+        &mut allocator,
+        &bindless,
+        color_format,
+        QuadMode::for_device(&device),
+    )
+    .unwrap();
+    renderer.enable_lighting(&device, &bindless).unwrap();
+
+    let mut uploaded = false;
+    let mut capture = |lighting: &mut Lighting2d, mut canvas: Canvas, view: View2d| -> Vec<u8> {
+        canvas.prepare();
+        // SAFETY: one-shot recording and submission, waited on below.
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .unwrap();
+        }
+        ring.begin_slot(0);
+        {
+            // SAFETY: nothing is in flight.
+            let mut fg = unsafe { graph.begin_slot(0, cmd) };
+            if !uploaded {
+                uploaded = true;
+                bc5_flat.upload(&mut fg, &mut ring, &rg_flat_bytes).unwrap();
+                bc5_right
+                    .upload(&mut fg, &mut ring, &rg_right_bytes)
+                    .unwrap();
+                rgba_flat
+                    .upload(&mut fg, &mut ring, &rgba_flat_bytes)
+                    .unwrap();
+            }
+            let color = fg.create_texture("color", TextureDesc::new_2d(color_format, w, h));
+            let out = fg.import_buffer(
+                "readback",
+                ImportedBuffer {
+                    buffer: readback,
+                    size: readback_size,
+                    address: 0,
+                    initial: BufferState::idle(),
+                    final_state: Some(BufferState::host_read()),
+                },
+            );
+            renderer
+                .add_lit_pass(
+                    &mut fg,
+                    &mut ring,
+                    &bindless,
+                    &canvas,
+                    &view,
+                    color,
+                    Some([0.0; 4]),
+                    lighting,
+                )
+                .unwrap();
+            fg.add_pass("read back")
+                .read(color, Access::TransferRead)
+                .write(out, Access::TransferWrite)
+                .execute(move |ctx| {
+                    let region = vk::BufferImageCopy {
+                        image_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                        image_extent: vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        },
+                        ..Default::default()
+                    };
+                    // SAFETY: recording; graph manages layouts.
+                    unsafe {
+                        ctx.device.cmd_copy_image_to_buffer(
+                            ctx.cmd,
+                            ctx.image(color),
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            ctx.buffer(out),
+                            &[region],
+                        );
+                    }
+                });
+            fg.execute_with_bindless(&mut allocator, Some(&bindless))
+                .unwrap();
+        }
+        // SAFETY: command buffer recorded and submitted to graphics queue; wait idle below.
+        unsafe {
+            d.end_command_buffer(cmd).unwrap();
+            let infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            d.queue_submit2(
+                device.graphics.raw,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&infos)],
+                vk::Fence::null(),
+            )
+            .unwrap();
+            device.wait_idle().unwrap();
+        }
+        let ptr = readback_mem.mapped_ptr().unwrap();
+        let byte_len = (w * h * 4) as usize;
+        // SAFETY: GPU is idle; mapping covers `byte_len`.
+        unsafe { core::slice::from_raw_parts(ptr.as_ptr(), byte_len) }.to_vec()
+    };
+
+    let view = Camera2d {
+        center: Vec2::ZERO,
+        pixels_per_unit: 1.0,
+        rotation: 0.0,
+    }
+    .view(w, h);
+    let px = |img: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [img[i], img[i + 1], img[i + 2], img[i + 3]]
+    };
+
+    // 1. BC5 flat normal must reconstruct z ~ 1.0 and match RGBA8 flat normal in both paths.
+    //    BC5 +X normal must light from +X and stay dark from -X.
+    for path in [LightPath2d::Direct, LightPath2d::Texture] {
+        let mut scene = Lighting2d::default();
+        scene.path = path;
+        scene
+            .lights
+            .push(Light2d::directional(-Vec2::X, Vec3::splat(1.0)));
+        let mut canvas = Canvas::new();
+        canvas.draw_with_normal(
+            &Quad::solid(Vec2::new(-32.0, 32.0), Vec2::splat(40.0)),
+            bc5_flat.sampled_index(),
+        );
+        canvas.draw_with_normal(
+            &Quad::solid(Vec2::new(32.0, 32.0), Vec2::splat(40.0)),
+            rgba_flat.sampled_index(),
+        );
+        canvas.draw_with_normal(
+            &Quad::solid(Vec2::new(-32.0, -32.0), Vec2::splat(40.0)).uv([0., 0., 1., 1.]),
+            bc5_right.sampled_index(),
+        );
+        canvas.draw_with_normal(
+            &Quad::solid(Vec2::new(32.0, -32.0), Vec2::splat(40.0)).uv([1., 0., 0., 1.]),
+            bc5_right.sampled_index(),
+        );
+        let img = capture(&mut scene, canvas, view);
+        let flat_bc5 = px(&img, 32, 32)[0];
+        let flat_rgba = px(&img, 96, 32)[0];
+        assert!(
+            flat_bc5 > 150 && (i32::from(flat_bc5) - i32::from(flat_rgba)).abs() <= 2,
+            "{path:?} BC5 flat normal must reconstruct Z: bc5={flat_bc5} rgba={flat_rgba}"
+        );
+        let right_lit = px(&img, 32, 96)[0];
+        let right_flipped_dark = px(&img, 96, 96)[0];
+        assert!(
+            right_lit > 170 && right_flipped_dark < 4,
+            "{path:?} BC5 +X normal: lit={right_lit} flipped={right_flipped_dark}"
+        );
+    }
+
+    // 2. Unlit quads ignore lights & shadows in Direct, Texture-flat, and Texture-mixed,
+    //    preserving draw order and alpha blending.
+    for path in [LightPath2d::Direct, LightPath2d::Texture] {
+        for mixed in [false, true] {
+            let mut scene = Lighting2d::default();
+            scene.ambient = Some(Vec3::ZERO);
+            scene.path = path;
+            // Dark scene: a single zero-intensity light + occluder; lit sprites are black,
+            // unlit sprites must retain exact painted color and alpha blending order.
+            scene
+                .lights
+                .push(Light2d::point(Vec2::ZERO, 100.0, Vec3::ZERO));
+            let mut canvas = Canvas::new();
+            // Layer 0: lit background (renders black).
+            let bg = Quad::solid(Vec2::ZERO, Vec2::splat(128.0))
+                .color(Vec4::new(1.0, 1.0, 1.0, 1.0))
+                .order(engine_render2d::Order::layer(0));
+            if mixed {
+                canvas.draw_with_normal(&bg, bc5_flat.sampled_index());
+            } else {
+                canvas.draw(&bg);
+            }
+            // Layer 1: unlit opaque green quad on the left.
+            canvas.draw(
+                &Quad::solid(Vec2::new(-32.0, 0.0), Vec2::splat(40.0))
+                    .color(Vec4::new(0.2, 0.8, 0.4, 1.0))
+                    .order(engine_render2d::Order::layer(1))
+                    .unlit(true),
+            );
+            // Layer 2: semi-transparent unlit red over the left quad's lower half,
+            // and lit opaque white quad covering the right side (black, proves draw order).
+            canvas.draw(
+                &Quad::solid(Vec2::new(-32.0, -10.0), Vec2::splat(20.0))
+                    .color(Vec4::new(1.0, 0.0, 0.0, 0.5))
+                    .order(engine_render2d::Order::layer(2))
+                    .unlit(true),
+            );
+            canvas.draw(
+                &Quad::solid(Vec2::new(32.0, 0.0), Vec2::splat(40.0))
+                    .color(Vec4::new(0.0, 0.0, 1.0, 1.0))
+                    .order(engine_render2d::Order::layer(1))
+                    .unlit(true),
+            );
+            canvas.draw(
+                &Quad::solid(Vec2::new(32.0, 0.0), Vec2::splat(20.0))
+                    .color(Vec4::new(1.0, 1.0, 1.0, 1.0))
+                    .order(engine_render2d::Order::layer(2)),
+            );
+            let img = capture(&mut scene, canvas, view);
+            // Unlit green on top-left of left quad (y=52 -> world y=+12).
+            let green = px(&img, 32, 52);
+            assert!(
+                (i32::from(green[0]) - 51).abs() <= 2
+                    && (i32::from(green[1]) - 204).abs() <= 2
+                    && (i32::from(green[2]) - 102).abs() <= 2,
+                "{path:?} mixed={mixed} unlit exact color: {green:?}"
+            );
+            // Semi-transparent unlit red (0.5) over unlit green (y=74 -> world y=-10):
+            // r ~ 0.5*1.0 + 0.5*0.2 = 0.6 (~153), g ~ 0.5*0.8 = 0.4 (~102).
+            let blended = px(&img, 32, 74);
+            assert!(
+                (i32::from(blended[0]) - 153).abs() <= 3
+                    && (i32::from(blended[1]) - 102).abs() <= 3,
+                "{path:?} mixed={mixed} unlit alpha blend: {blended:?}"
+            );
+            // Layer 2 lit black quad drawn OVER layer 1 unlit blue quad at center (96, 64),
+            // while outer edge of layer 1 unlit blue quad (80, 64) remains bright blue!
+            let covered_by_lit = px(&img, 96, 64);
+            let blue_border = px(&img, 80, 64);
+            assert!(
+                covered_by_lit[2] < 3 && blue_border[2] > 250,
+                "{path:?} mixed={mixed} unlit draw order: covered={covered_by_lit:?} border={blue_border:?}"
+            );
+        }
+    }
+
+    // SAFETY: GPU is idle.
+    unsafe {
+        renderer.destroy(&mut allocator);
+        graph.destroy(&mut allocator, Some(&bindless));
+        ring.destroy(&mut allocator);
+        bc5_flat.destroy(&device, &mut allocator, &bindless, 0);
+        bc5_right.destroy(&device, &mut allocator, &bindless, 0);
+        rgba_flat.destroy(&device, &mut allocator, &bindless, 0);
+        allocator.destroy_buffer(readback, readback_mem);
+        d.destroy_command_pool(pool, None);
+    }
+    drop(bindless);
+    drop(allocator);
+    let report = instance.validation_report();
+    assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
+}

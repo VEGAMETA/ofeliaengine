@@ -95,8 +95,9 @@ use engine_app::project_settings::{InputSettings, SETTINGS_FOLDER};
 use engine_app::scripts::{ErrorStops, Place, Resume};
 use engine_app::{
     AppError, AssetMeta, AudioListener, AudioSource, AudioSource3D, Brush, BrushGroup, BrushOp,
-    BrushShape, ColliderState, Game, MaterialFile, Model, ModelCollider, Overlay, OverlayOutput,
-    OverlayPass, Player, PlayerSettings, ReverbZone, Setup, Window, builtin,
+    BrushShape, ColliderState, Game, Light2d, LightKind2d, MaterialFile, Model, ModelCollider,
+    Occluder2d, Overlay, OverlayOutput, OverlayPass, Player, PlayerSettings, ReverbZone, Setup,
+    Window, builtin,
 };
 use engine_core::math::{Affine3A, Quat, Vec2, Vec3, Vec4, look_at, vulkan_orthographic};
 use engine_ecs::{ComponentId, Entity, GlobalTransform, QueryState, Transform, World};
@@ -134,7 +135,7 @@ pub type Start<G> = fn(&mut Player) -> Result<G, Error>;
 /// entity's name), its label in its group, and its icon, the same in the menu, the tree and
 /// the palette. The menu groups them ([`ADD_MESHES`], [`ADD_BLOCKOUT`], [`ADD_LIGHTS`],
 /// [`ADD_SOUND`]).
-const ADD: [(&str, &str, &str); 21] = [
+const ADD: [(&str, &str, &str); 26] = [
     ("Point", "Point", icons::NODE_3D),
     ("Cube", "Cube", icons::CUBE),
     ("Sphere", "Sphere", icons::SPHERE),
@@ -156,6 +157,11 @@ const ADD: [(&str, &str, &str); 21] = [
     ("Sound 3D", "Sound 3D", icons::SPEAKER),
     ("Listener", "Listener", icons::LISTENER),
     ("Reverb Zone", "Reverb Zone", icons::REVERB),
+    ("Point Light 2D", "Point Light 2D", icons::LIGHT),
+    ("Spot Light 2D", "Spot Light 2D", icons::SPOT_LIGHT),
+    ("Directional Light 2D", "Directional Light 2D", icons::SUN),
+    ("Ambient Light 2D", "Ambient Light 2D", icons::LIGHT),
+    ("Occluder 2D", "Occluder 2D", icons::CUBE),
 ];
 
 /// The add menu's groups: its meshes, its blockout brushes, its lights (the owner,
@@ -163,6 +169,7 @@ const ADD: [(&str, &str, &str); 21] = [
 const ADD_MESHES: [usize; 4] = [1, 2, 3, 4];
 const ADD_BLOCKOUT: [usize; 8] = [9, 10, 11, 12, 13, 14, 15, 16];
 const ADD_LIGHTS: [usize; 3] = [5, 6, 7];
+const ADD_2D_LIGHTING: [usize; 5] = [21, 22, 23, 24, 25];
 /// Its sounds (ADR 0107 E11, `docs/research/ux/sound.md`): one heard as it is, one in the
 /// world, the listener, a reverb zone.
 const ADD_SOUND: [usize; 4] = [17, 18, 19, 20];
@@ -4090,6 +4097,8 @@ struct Editor {
     /// active one's.
     sprite_outline: [Vec<[Vec3; 2]>; 2],
     collider_outlines: crate::collider2d::Outlines,
+    /// Scratch buffer for selected `Occluder2d` world edges drawn in viewport overlays.
+    occluder_edges: Vec<[Vec2; 2]>,
     /// The entities [`Self::sprite_outline`] walks, kept between frames.
     sprite_stack: Vec<Entity>,
     cameras_q: Option<QueryState<(Entity, &'static Camera, &'static GlobalTransform)>>,
@@ -4411,6 +4420,15 @@ fn kind_of(world: &World, e: Entity) -> (&'static str, &'static str) {
         (icons::SPOT_LIGHT, "Light")
     } else if world.get::<PointLight>(e).is_some() {
         (icons::LIGHT, "Light")
+    } else if let Some(light) = world.get::<Light2d>(e) {
+        let icon = match light.kind() {
+            LightKind2d::Spot => icons::SPOT_LIGHT,
+            LightKind2d::Directional => icons::SUN,
+            LightKind2d::Point | LightKind2d::Ambient => icons::LIGHT,
+        };
+        (icon, "Light")
+    } else if world.get::<Occluder2d>(e).is_some() {
+        (icons::CUBE, "Occluder 2D")
     } else if let Some(model) = world.get::<Model>(e) {
         (model_icon(model), "Model")
     } else if let Some(brush) = world.get::<Brush>(e) {
@@ -4606,6 +4624,21 @@ fn spawn(world: &mut World, what: usize, name: &str, at: Vec3) -> Entity {
         }
         20 => {
             world.insert(e, ReverbZone::default());
+        }
+        21 => {
+            world.insert(e, Light2d::point(Vec3::ONE, 1.0, 4.0));
+        }
+        22 => {
+            world.insert(e, Light2d::spot(Vec3::ONE, 1.5, 6.0, 0.35, 0.6));
+        }
+        23 => {
+            world.insert(e, Light2d::directional(Vec3::ONE, 1.0));
+        }
+        24 => {
+            world.insert(e, Light2d::ambient(Vec3::splat(0.2), 1.0));
+        }
+        25 => {
+            world.insert(e, Occluder2d::default());
         }
         9..=16 => {
             let brush = match what {
@@ -5070,6 +5103,7 @@ impl Editor {
             camera_frame: Vec::new(),
             sprite_outline: Default::default(),
             collider_outlines: Default::default(),
+            occluder_edges: Vec::new(),
             sprite_stack: Vec::new(),
             cameras_q: None,
             nav_settings,
@@ -6386,6 +6420,7 @@ impl Editor {
                             .then_some(crate::import::COMPRESSIONS.as_slice()),
                         missing: false,
                     },
+                    crate::import::Setting::NormalMap => Widget::Edit(&asset.normal_map_text),
                 };
                 list.push(Field {
                     name: s.name(asset.kind),
@@ -6663,6 +6698,7 @@ impl Editor {
         let meshes = ADD_MESHES.map(leaf);
         let blockout = ADD_BLOCKOUT.map(leaf);
         let lights = ADD_LIGHTS.map(leaf);
+        let lights_2d = ADD_2D_LIGHTING.map(leaf);
         let sound = ADD_SOUND.map(leaf);
         let group = |icon, label, children| MenuEntry {
             icon,
@@ -6675,6 +6711,7 @@ impl Editor {
             group(icons::MODEL, "Mesh", &meshes[..]),
             group(icons::BLOCKOUT, "Blockout", &blockout[..]),
             group(icons::LIGHT, "Light", &lights[..]),
+            group(icons::LIGHT, "2D Lighting", &lights_2d[..]),
             group(icons::SPEAKER, "Sound", &sound[..]),
             leaf(8),
         ];
@@ -9195,6 +9232,26 @@ impl Editor {
         self.collider_outlines
             .frame(world, &self.selection, self.show_colliders, flat, preview);
         let eye = self.orbit.eye();
+        // Match the scene's active orthographic camera's 2D lighting path so the editor's
+        // 2D viewport renders identically to Player (ADR 0125 E13-6).
+        let scene_light_path_2d = if self.orbit.flat.is_some() {
+            let mut best: Option<(Entity, i32, u32)> = None;
+            let q = self.cameras_q.get_or_insert_with(|| QueryState::new(world));
+            for (e, cam, _) in q.iter_readonly(world) {
+                if Some(e) == camera || !cam.is_active() || !cam.is_orthographic() {
+                    continue;
+                }
+                let better = best.is_none_or(|(be, bp, _)| {
+                    cam.priority > bp || (cam.priority == bp && e.index() < be.index())
+                });
+                if better {
+                    best = Some((e, cam.priority, cam.light_path_2d));
+                }
+            }
+            best.map_or(Camera::LIGHT_PATH_DIRECT, |(_, _, path)| path)
+        } else {
+            Camera::LIGHT_PATH_DIRECT
+        };
         if let Some(camera) = camera
             && let Some(c) = world.get_mut::<Camera>(camera)
         {
@@ -9205,6 +9262,7 @@ impl Editor {
                     c.height = height;
                     c.near = -crate::camera::FLAT_DEPTH;
                     c.far = crate::camera::FLAT_DEPTH;
+                    c.light_path_2d = scene_light_path_2d;
                 }
                 None => {
                     c.projection = Camera::PERSPECTIVE;
@@ -9212,6 +9270,7 @@ impl Editor {
                     c.fov_y = self.orbit.fov_y;
                     c.near = self.orbit.near;
                     c.far = self.orbit.far;
+                    c.light_path_2d = Camera::LIGHT_PATH_DIRECT;
                 }
             }
         }
@@ -9626,6 +9685,35 @@ impl Editor {
                     }
                 }
             }
+            (Setting::NormalMap, FieldAction::Typed { commit, .. }) => {
+                if !commit {
+                    return;
+                }
+                let text = self.ui.edited_text().trim().replace('\\', "/");
+                let mut meta = asset.meta.clone();
+                if text.is_empty() {
+                    meta.sprite.normal_map = AssetRef::NONE;
+                } else {
+                    let found = self
+                        .asset_db
+                        .entries()
+                        .iter()
+                        .find(|e| e.kind == engine_scene::AssetKind::Texture && e.path == text)
+                        .map(|e| (e.id, e.path.clone()));
+                    match found {
+                        Some((id, path)) => {
+                            let asset_ref = AssetRef::file(id);
+                            self.assets.insert(asset_ref, path);
+                            meta.sprite.normal_map = asset_ref;
+                        }
+                        None => {
+                            self.say(format!("Normal map: texture `{text}` not found"));
+                            return;
+                        }
+                    }
+                }
+                meta
+            }
             (_, FieldAction::Reset) => reset(asset.meta.clone(), setting),
             _ => return,
         };
@@ -9639,7 +9727,7 @@ impl Editor {
             return;
         };
         asset.meta = meta.clone();
-        asset.refresh();
+        asset.refresh_with(&self.assets);
         if meta == asset.saved {
             return;
         }
@@ -9650,7 +9738,7 @@ impl Editor {
             .next()
             .unwrap_or(&asset.path)
             .to_owned();
-        match meta.write(&file, asset.id) {
+        match meta.write_with(&file, asset.id, Some(&self.assets)) {
             Ok(()) => {
                 asset.saved = meta;
                 self.changed_assets.push(asset.id);
@@ -9658,7 +9746,7 @@ impl Editor {
             }
             Err(e) => {
                 asset.meta = asset.saved.clone();
-                asset.refresh();
+                asset.refresh_with(&self.assets);
                 self.say(format!("Import settings not saved: {e}"));
             }
         }
@@ -10842,6 +10930,70 @@ impl Editor {
                 }
             } else if world.get::<engine_runtime::Sun>(e).is_some() {
                 line(at, at - back * SUN_REACH, Reach::Light);
+            } else if let Some(light) = world.get::<Light2d>(e) {
+                let dir2 = Vec2::new(g.0.matrix3.x_axis.x, g.0.matrix3.x_axis.y)
+                    .try_normalize()
+                    .unwrap_or(Vec2::X);
+                let dir = Vec3::new(dir2.x, dir2.y, 0.0);
+                let perp = Vec3::new(-dir2.y, dir2.x, 0.0);
+                match light.kind() {
+                    LightKind2d::Point => {
+                        if light.radius > 0.0 {
+                            circle(at, Vec3::X, Vec3::Y, light.radius, Reach::Light, &mut line);
+                        }
+                    }
+                    LightKind2d::Spot => {
+                        if light.radius > 0.0 {
+                            let outer = light.outer.clamp(0.0, core::f32::consts::PI);
+                            let inner = light.inner.clamp(0.0, outer);
+                            let (so, co) = outer.sin_cos();
+                            let p_pos = at + (dir * co + perp * so) * light.radius;
+                            let p_neg = at + (dir * co - perp * so) * light.radius;
+                            line(at, p_pos, Reach::Light);
+                            line(at, p_neg, Reach::Light);
+                            let steps = 24u32;
+                            for s in 0..steps {
+                                let a0 = -outer + (2.0 * outer) * (s as f32 / steps as f32);
+                                let a1 = -outer + (2.0 * outer) * ((s + 1) as f32 / steps as f32);
+                                let (s0, c0) = a0.sin_cos();
+                                let (s1, c1) = a1.sin_cos();
+                                line(
+                                    at + (dir * c0 + perp * s0) * light.radius,
+                                    at + (dir * c1 + perp * s1) * light.radius,
+                                    Reach::Light,
+                                );
+                            }
+                            if inner > 0.0 && inner < outer {
+                                let (si, ci) = inner.sin_cos();
+                                for sign in [-1.0f32, 1.0] {
+                                    let tip = at + (dir * ci + perp * (si * sign)) * light.radius;
+                                    for p in (0..8).step_by(2) {
+                                        line(
+                                            at.lerp(tip, p as f32 / 8.0),
+                                            at.lerp(tip, (p + 1) as f32 / 8.0),
+                                            Reach::Light,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LightKind2d::Directional => {
+                        let tip = at + dir * SUN_REACH;
+                        line(at, tip, Reach::Light);
+                        line(tip, tip - dir * 0.35 + perp * 0.2, Reach::Light);
+                        line(tip, tip - dir * 0.35 - perp * 0.2, Reach::Light);
+                    }
+                    LightKind2d::Ambient => {}
+                }
+            }
+            if let Some(occluder) = world.get::<Occluder2d>(e) {
+                self.occluder_edges.clear();
+                occluder.push_edges(&g.0, &mut self.occluder_edges);
+                let z = at.z;
+                for &[a, b] in &self.occluder_edges {
+                    line(a.extend(z), b.extend(z), Reach::Zone);
+                }
             }
         }
     }
@@ -10966,7 +11118,7 @@ impl Editor {
             .iter()
             .filter(|s| old.iter().any(|o| o.name == s.name))
             .count();
-        let after = meta.to_text(id);
+        let after = meta.to_text_with(id, Some(&self.assets));
         if after == before {
             self.say(format!("{path}: sliced as it was"));
             return;
@@ -15675,7 +15827,7 @@ impl Editor {
             return;
         };
         slice.name = name.to_owned();
-        let after = meta.to_text(id);
+        let after = meta.to_text_with(id, Some(&self.assets));
         if let Err(e) = std::fs::write(AssetMeta::path(&file), &after) {
             self.say(format!("{path}: not saved ({e})"));
             return;
@@ -16016,7 +16168,7 @@ impl Editor {
         } else {
             edit(&mut meta);
         }
-        let after = meta.to_text(id);
+        let after = meta.to_text_with(id, Some(&self.assets));
         if after == before {
             return;
         }
@@ -21890,14 +22042,16 @@ impl Editor {
         self.open_folder(&folder);
         self.browser.selected = Some(id);
         // The inspector shows it, its import settings read from its `.meta`.
-        let meta = AssetMeta::read(&self.root.join(&path));
-        self.inspected = Some(crate::import::Inspected::new(
-            id,
-            path.clone(),
-            kind,
-            meta,
-            self.selection.clone(),
-        ));
+        let (meta, meta_paths) = AssetMeta::read_with_assets(&self.root.join(&path));
+        for (a, p) in meta_paths.iter() {
+            if self.assets.get(a).is_none() {
+                self.assets.insert(a, p);
+            }
+        }
+        let mut inspected =
+            crate::import::Inspected::new(id, path.clone(), kind, meta, self.selection.clone());
+        inspected.refresh_with(&self.assets);
+        self.inspected = Some(inspected);
         self.material_drag = None;
         self.material_typing = None;
         self.material_choice = None;

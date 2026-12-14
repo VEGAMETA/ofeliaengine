@@ -8,14 +8,18 @@ Last updated: 2026-12-14.
 
 ## 0. Now (2026-12-14)
 
-- **2D lighting — renderer stage (ADR 0125, E13-6).** Opt-in 2D lights (point, spot,
-  directional, ambient), 1,024-texel 1D polygon shadow strips (hard and 5-tap filtered) and
-  tangent-space normal maps in `engine_render2d`. Both `LightPath2d::Direct` (default: crisp
-  pixel art, hard shadows, normal maps) and `LightPath2d::Texture` (half-resolution
-  irradiance, 3.4–7.3× faster at 1080p on heavy flat multi-light scenes, with a lean
-  `fragmentLightTextureFlat` shader for flat canvases and unsplit batches for mixed scenes)
-  are kept. Zero allocations in steady state on both GPUs; the six unlit `.spv` binaries are
-  unchanged. Scene components, editor gizmos and Luau API follow in the next stage.
+- **2D lighting — scenes, editor, build and Luau (ADR 0125, E13-6 Stage 1 + Stage 2).**
+  Opt-in 2D lights (`Light2d` `Pod` component: point, spot, directional, ambient; hard and
+  5-tap filtered 1,024-texel polygon shadow strips; `Occluder2d` boxes, concave polygons and
+  open chains; `Sprite.unlit`; `Camera.light_path_2d` choosing `Direct` default or
+  half-resolution `Texture` with lean `fragmentLightTextureFlat` and unsplit mixed batches).
+  Sprite companion normal maps live in `<image>.meta` (`sprite.normal_map`), are discovered
+  by `engine_build::plan`, cooked as BC5 in `derived.pack` (or kept uncompressed linear
+  RGBA8), decoded via XY->Z reconstruction matching 3D `forward.slang`, and loaded lazily
+  only for lit views. Reflected fields and named constants work in Luau; the editor provides
+  Add menu entries, filtered inspector dropdowns, texture normal-map import setting, viewport
+  gizmos/outlines and visual parity with `Player`. Zero steady-state allocations on both
+  GPUs; the six unlit `.spv` binaries remain unchanged. Tile-set occluders remain deferred.
 - **Texture streaming recovery** (ADR 0076). Preparation failures preserve queued
   copies, uploads and visible images. A level waiting for a deferred enlargement
   stays queued. The original failures and the recovery were exercised on ref-1.

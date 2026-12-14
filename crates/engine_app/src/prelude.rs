@@ -7,9 +7,9 @@
 //! guides.
 
 pub use crate::{
-    AudioListener, AudioSource, AudioSource3D, FrameParts, Game, MaterialFile, MaterialSlots,
-    Mixer, Model, Network, PlayFrom, Player, PlayerSettings, ReverbZone, Room, Saves, Setup,
-    Window, builtin,
+    AudioListener, AudioSource, AudioSource3D, FrameParts, Game, Light2d, LightKind2d,
+    MaterialFile, MaterialSlots, Mixer, Model, Network, Occluder2d, OccluderShape2d, PlayFrom,
+    Player, PlayerSettings, ReverbZone, Room, Saves, Setup, ShadowMode2d, Sprite, Window, builtin,
 };
 pub use engine_core::math::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 pub use engine_ecs::{

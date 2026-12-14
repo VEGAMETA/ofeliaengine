@@ -1484,3 +1484,58 @@ hard shadows), half-resolution texels span 2 × 2 art pixels and smear shadow bo
   alignment bug on Radeon (`crates/engine_render/src/graph/physical.rs:612,636`, triggered
   when one `RenderGraph` reuses a smaller-aligned heap for a later 64 KiB-aligned image) is
   tracked separately (`fix/graph-heap-alignment`).
+
+## E13-6 Stage 2 as built (scenes, editor, serialization, build and Luau)
+
+Integrates `engine_render2d`'s 2D lighting into `engine_scene`, `engine_runtime`,
+`engine_frame`, `engine_build`, `engine_app`, `engine_editor` and Luau scripts:
+
+- **`Light2d` component (`engine_app`):** single `#[repr(C)]`, `bytemuck::Pod`, `Reflect`
+  component (`40` bytes, compatible with `NetSchema::replicate`, `.scene`, `engine_save`,
+  `.anim` and zero-alloc `script_views`), kept independent from `engine_render2d::Light2d`.
+  Fields: `kind` (`POINT = 0`, `SPOT = 1`, `DIRECTIONAL = 2`, `AMBIENT = 3`), linear RGB
+  `color: Vec3`, `intensity: f32` (default `1.0`), `radius`, `height`, `inner`, `outer`,
+  `shadow` (`SHADOW_OFF = 0`, `SHADOW_HARD = 1`, `SHADOW_FILTERED = 2`), plus typed Rust
+  accessors (`LightKind2d`, `ShadowMode2d`). Extraction passes `color * intensity` in linear
+  HDR space without premature clamping.
+- **View path & ambient (`Camera.light_path_2d`, `Light2d::AMBIENT`):**
+  - `Camera` gains `light_path_2d: u32` (`LIGHT_PATH_DIRECT = 0` default,
+    `LIGHT_PATH_TEXTURE = 1`). `FrameRenderer::enable_2d_lighting` is called lazily only
+    when a 2D view has active lights; unlit 2D scenes create no lighting pipelines and declare
+    no extra GPU passes.
+  - Active `Ambient` lights sum in linear HDR space. Active lights with `intensity == 0.0`
+    keep the view in lit (dark) mode rather than snapping back to unlit; only the absence of
+    active `Light2d` entities selects the unlit path.
+- **`Occluder2d` component (`engine_app`):** standalone non-`Pod` component (`shape:
+  OccluderShape2d::{Box, Polygon}`, `half_extents`, `offset`, `points`, `closed`), decoupled
+  from `Collider2d`. `Box` is always closed; `Polygon` supports closed concave contours and
+  open chains (`closed = false`).
+- **Transforms & interpolation:** `Lights2d` interpolates `Light2d` and `Occluder2d` poses
+  between ticks with the same `alpha` as `Sprites` (0 heap allocations in steady state).
+  `Spot` and `Directional` shine along local `+X` (angle `0` right, positive CCW in XY) with
+  parent hierarchy rotation; `radius`, `height`, `inner` and `outer` are not scaled by
+  `Transform.scale`. `Occluder2d` geometry applies the full world transform including scale
+  and mirroring.
+- **Unlit sprites (`Sprite.unlit`):** `Sprite` gains `unlit: u32` (default `0`, `80` bytes
+  `Pod` with explicit skipped `_padding: u32`, legacy scenes default to `0`). `Quad::unlit`
+  sets `FLAG_UNLIT` (`0x80`), bypassing light/shadow modulation in `fragmentLit`,
+  `fragmentLightTextureFlat` and `fragmentLightTexture` while preserving draw order, alpha
+  and blending. Arbitrary `light_mask` / `receiver_mask` remain deferred.
+- **Normal maps in `.meta`, BC5 Z reconstruction & build cooking:**
+  - `SpriteImport` gains `normal_map: AssetRef` (default `AssetRef::NONE`, written with
+    project paths via `AssetMeta::to_text_with`). `engine_build::plan` scans `.meta` files
+    for `asset(...)` dependencies; `engine_build::derived` cooks sprite normal maps with
+    `TextureUsage::Normal` (BC5 in `derived.pack` unless `texture.compression = Uncompressed`).
+  - `lighting.slang::sprite_normal` decodes `.rg * 2.0 - 1.0` and reconstructs
+    `z = sqrt(saturate(1.0 - dot(xy, xy)))` (matching `forward.slang`), so packed BC5 and
+    uncompressed linear RGBA8 normal maps shade identically across slices, flipbooks, UV
+    flips and nine-slice sprites.
+  - `Assets` loads sprite normal maps lazily only for lit 2D views (unlit scenes load none),
+    warns once and falls back to flat normals when normal map pixel dimensions do not match
+    the base image, and reloads on `.meta` or normal-map edits.
+- **Luau & Editor:** reflected component access with named constants on `Light2d`, `Camera`
+  and `Sprite` tables (and `types/ofelia.d.luau`). The editor adds a `2D Lighting` group to
+  the Add menu, dropdowns and kind/shape-filtered fields in the inspector, `normal map` in
+  the texture import inspector, viewport icons and reach/occluder overlays, and syncs its 2D
+  camera's `light_path_2d` from the scene's active orthographic camera for visual parity with
+  `Player`. Tile-set occluders remain deferred with tilemaps.

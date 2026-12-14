@@ -92,6 +92,9 @@ pub struct SpriteImport {
     /// Its clips (ADR 0125's E13-2, question 6: a): runs of its frames an `Animator` plays
     /// by name, as it plays a model's clips.
     pub clips: Vec<SpriteClipImport>,
+    /// Optional tangent-space normal map matching this image's UV layout (ADR 0125 E13-6).
+    /// `AssetRef::NONE`: flat normal facing the viewer.
+    pub normal_map: AssetRef,
 }
 
 impl Default for SpriteImport {
@@ -102,6 +105,7 @@ impl Default for SpriteImport {
             filter: SpriteFilter::Nearest,
             slices: Vec::new(),
             clips: Vec::new(),
+            normal_map: AssetRef::NONE,
         }
     }
 }
@@ -317,8 +321,14 @@ impl AssetMeta {
     /// The file's text, with its id: the header, then the settings that are not the
     /// defaults, a line each.
     pub fn to_text(&self, id: AssetId) -> String {
+        self.to_text_with(id, None)
+    }
+
+    /// [`Self::to_text`], writing referenced assets (such as [`SpriteImport::normal_map`])
+    /// with their project paths from `assets`.
+    pub fn to_text_with(&self, id: AssetId, assets: Option<&AssetPaths>) -> String {
         let mut all = String::new();
-        crate::write_value(Self::KIND, Self::VERSION, Some(id), self, None, &mut all);
+        crate::write_value(Self::KIND, Self::VERSION, Some(id), self, assets, &mut all);
         let mut defaults = String::new();
         crate::write_value(
             Self::KIND,
@@ -376,10 +386,19 @@ impl AssetMeta {
     /// The settings in the `.meta` beside `file`: the defaults when it has none or it
     /// cannot be read (the asset database reports a broken one).
     pub fn read(file: &Path) -> Self {
+        Self::read_with_assets(file).0
+    }
+
+    /// [`Self::read`], also returning the asset paths written in the `.meta` (for example
+    /// [`SpriteImport::normal_map`]).
+    pub fn read_with_assets(file: &Path) -> (Self, AssetPaths) {
         std::fs::read_to_string(Self::path(file))
             .ok()
             .and_then(|text| Self::parse(&text).ok())
-            .map_or_else(Self::default, |(meta, _)| meta)
+            .map_or_else(
+                || (Self::default(), AssetPaths::default()),
+                |(meta, report)| (meta, report.assets),
+            )
     }
 
     /// Writes the `.meta` beside `file` with `id` and these settings.
@@ -388,8 +407,23 @@ impl AssetMeta {
     ///
     /// The file cannot be written.
     pub fn write(&self, file: &Path, id: AssetId) -> Result<(), String> {
+        self.write_with(file, id, None)
+    }
+
+    /// [`Self::write`], writing referenced assets with their paths from `assets`.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be written.
+    pub fn write_with(
+        &self,
+        file: &Path,
+        id: AssetId,
+        assets: Option<&AssetPaths>,
+    ) -> Result<(), String> {
         let path = Self::path(file);
-        std::fs::write(&path, self.to_text(id)).map_err(|e| format!("{}: {e}", path.display()))
+        std::fs::write(&path, self.to_text_with(id, assets))
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The id a `.meta`'s text at `path` names.
@@ -1262,6 +1296,7 @@ mod tests {
                 filter: SpriteFilter::Linear,
                 slices: Vec::new(),
                 clips: Vec::new(),
+                normal_map: AssetRef::NONE,
             },
         };
         let text = meta.to_text(id);
@@ -1348,5 +1383,27 @@ sprite.filter = Linear
         std::fs::write(AssetMeta::path(&file), "not a meta").unwrap();
         assert_eq!(AssetMeta::read(&file), AssetMeta::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sprite_normal_map_round_trips_in_meta_with_path() {
+        let id = AssetId::new();
+        let normal_id = AssetId::new();
+        let normal_ref = AssetRef::file(normal_id);
+        let mut paths = AssetPaths::new();
+        paths.insert(normal_ref, "art/hero_n.png");
+        let mut meta = AssetMeta::default();
+        assert!(!meta.to_text_with(id, Some(&paths)).contains("normal_map"));
+        meta.sprite.normal_map = normal_ref;
+        let text = meta.to_text_with(id, Some(&paths));
+        assert!(
+            text.contains(&format!(
+                "sprite.normal_map = asset(\"art/hero_n.png\", {normal_id})"
+            )),
+            "{text}"
+        );
+        let (parsed, report) = AssetMeta::parse(&text).unwrap();
+        assert_eq!(parsed.sprite.normal_map, normal_ref);
+        assert_eq!(report.assets.get(normal_ref), Some("art/hero_n.png"));
     }
 }

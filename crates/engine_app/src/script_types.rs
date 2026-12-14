@@ -515,10 +515,29 @@ pub fn definitions_for_project(graphs: &GraphNames, input_actions: &BTreeSet<Str
     program.dedup();
     for name in program {
         if components.contains_key(name) {
-            let _ = writeln!(out, "declare {name}: ComponentType");
+            if let Some(constants) = component_constants(name) {
+                let _ = writeln!(out, "declare {name}: ComponentType & {{ {constants} }}");
+            } else {
+                let _ = writeln!(out, "declare {name}: ComponentType");
+            }
         }
     }
     out
+}
+
+fn component_constants(name: &str) -> Option<&'static str> {
+    match name {
+        "Light2d" => Some(
+            "POINT: number, SPOT: number, DIRECTIONAL: number, AMBIENT: number, \
+             SHADOW_OFF: number, SHADOW_HARD: number, SHADOW_FILTERED: number",
+        ),
+        "Camera" => Some(
+            "PERSPECTIVE: number, ORTHOGRAPHIC: number, \
+             LIGHT_PATH_DIRECT: number, LIGHT_PATH_TEXTURE: number",
+        ),
+        "Sprite" => Some("SIMPLE: number, SLICED: number, TILED: number"),
+        _ => None,
+    }
 }
 
 fn is_reserved(name: &str) -> bool {

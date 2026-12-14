@@ -100,9 +100,10 @@ float3 sprite_normal(VertexOut input, LightFrame frame)
     float2 up = normalize((frame.dx * v.x - frame.dy * u.x) * sign(det));
     uint texture = input.flags >> 8;
     uint sampler_index = input.flags & FLAG_SAMPLER_MASK;
-    float3 n = g_textures[NonUniformResourceIndex(texture)].SampleGrad(
-        g_samplers[NonUniformResourceIndex(sampler_index)], input.uv, u, v).rgb * 2.0 - 1.0;
-    float3 world = float3(n.x * right + n.y * up, n.z);
+    float2 xy = g_textures[NonUniformResourceIndex(texture)].SampleGrad(
+        g_samplers[NonUniformResourceIndex(sampler_index)], input.uv, u, v).rg * 2.0 - 1.0;
+    float z = sqrt(saturate(1.0 - dot(xy, xy)));
+    float3 world = float3(xy.x * right + xy.y * up, z);
     return world * rsqrt(max(dot(world, world), 1e-20));
 }
 
@@ -110,6 +111,7 @@ float3 sprite_normal(VertexOut input, LightFrame frame)
 float4 fragmentLit(VertexOut input) : SV_Target0
 {
     float4 base = shade(input);
+    if ((input.flags & FLAG_UNLIT) != 0) return base;
     LightFrame frame = loadAligned<16>(push.inputs.frame);
     float3 value = shade_lights(frame, push.inputs.strips, input.position.xy, sprite_normal(input, frame));
     return float4(base.rgb * value, base.a);
@@ -119,6 +121,7 @@ float4 fragmentLit(VertexOut input) : SV_Target0
 float4 fragmentLightTextureFlat(VertexOut input) : SV_Target0
 {
     float4 base = shade(input);
+    if ((input.flags & FLAG_UNLIT) != 0) return base;
     LightFrame frame = loadAligned<16>(push.inputs.frame);
     float2 uv = input.position.xy * frame.inv_extent;
     float3 value = g_textures[push.inputs.surface].SampleLevel(g_samplers[1], uv, 0.0).rgb;
@@ -129,6 +132,7 @@ float4 fragmentLightTextureFlat(VertexOut input) : SV_Target0
 float4 fragmentLightTexture(VertexOut input) : SV_Target0
 {
     float4 base = shade(input);
+    if ((input.flags & FLAG_UNLIT) != 0) return base;
     LightFrame frame = loadAligned<16>(push.inputs.frame);
     float2 uv = input.position.xy * frame.inv_extent;
     float3 value;
