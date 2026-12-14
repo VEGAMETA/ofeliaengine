@@ -454,6 +454,9 @@ impl PassContext<'_> {
 pub struct RenderGraph {
     device: ash::Device,
     debug_utils: Option<ash::ext::debug_utils::Device>,
+    /// Whether per-pass / per-scope `vkCmdBeginDebugUtilsLabelEXT` markers are recorded.
+    /// Vulkan object naming via `debug_utils` stays active independently (ADR 0011).
+    pass_labels: bool,
     records: Records,
     attachments: Vec<AttachmentRecord>,
     textures: Vec<TextureDesc>,
@@ -660,6 +663,13 @@ impl RenderGraph {
         let debug_utils = device
             .debug_utils_enabled()
             .then(|| ash::ext::debug_utils::Device::new(device.instance_raw(), device.raw()));
+        let pass_labels = pass_labels_policy(
+            debug_utils.is_some(),
+            std::env::var("ENGINE_GRAPH_LABELS").ok().as_deref(),
+            cfg!(debug_assertions),
+            device.validation_enabled(),
+            Device::capture_tool_attached(),
+        );
         let slots = frames_in_flight.max(1);
         let compute = device.async_compute;
         let families = [
@@ -669,6 +679,7 @@ impl RenderGraph {
         Self {
             device: device.raw().clone(),
             debug_utils,
+            pass_labels,
             records: Records::default(),
             attachments: Vec::new(),
             textures: Vec::new(),
@@ -741,6 +752,14 @@ impl RenderGraph {
     /// Counts from the last executed frame.
     pub fn stats(&self) -> GraphStats {
         self.stats
+    }
+
+    /// Whether per-pass / per-scope `VK_EXT_debug_utils` command buffer labels are recorded
+    /// (automatic in debug builds, with Vulkan validation, or when a supported capture tool
+    /// is attached; overridden by `ENGINE_GRAPH_LABELS=1|0`). Vulkan object names remain
+    /// enabled whenever `Device::debug_utils_enabled()` is true.
+    pub fn pass_labels_enabled(&self) -> bool {
+        self.pass_labels
     }
 
     /// Runs passes declared with [`PassBuilder::async_compute`] on the device's async
@@ -1020,6 +1039,7 @@ impl<'g> FrameGraph<'g> {
         let RenderGraph {
             device: d,
             debug_utils,
+            pass_labels,
             records,
             attachments,
             textures,
@@ -1101,7 +1121,7 @@ impl<'g> FrameGraph<'g> {
             engine_profiler::zone!("render::graph::record");
             let mut recorder = Recorder {
                 d,
-                utils: debug_utils.as_ref(),
+                utils: (*pass_labels).then_some(debug_utils.as_ref()).flatten(),
                 records,
                 attachments,
                 textures,
@@ -1836,4 +1856,51 @@ fn begin_rendering(
     // SAFETY: recording command buffer; the views belong to this frame's graph.
     unsafe { d.cmd_begin_rendering(cmd, &rendering) };
     area
+}
+
+/// Decides whether per-pass / per-scope `VK_EXT_debug_utils` labels are recorded.
+///
+/// Requires `VK_EXT_debug_utils` on the device; explicit `ENGINE_GRAPH_LABELS=1|0` always
+/// wins; otherwise enabled automatically in debug builds, when Vulkan validation is active,
+/// or when a supported GPU capture tool is attached.
+fn pass_labels_policy(
+    debug_utils_enabled: bool,
+    env_override: Option<&str>,
+    debug_assertions: bool,
+    validation: bool,
+    capture_tool: bool,
+) -> bool {
+    if !debug_utils_enabled {
+        return false;
+    }
+    match env_override.map(str::trim) {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => debug_assertions || validation || capture_tool,
+    }
+}
+
+#[cfg(test)]
+mod label_policy_tests {
+    use super::pass_labels_policy;
+
+    #[test]
+    fn pass_labels_follow_debug_validation_capture_and_env_override() {
+        // Without VK_EXT_debug_utils, labels can never be emitted even if forced.
+        assert!(!pass_labels_policy(false, Some("1"), true, true, true));
+
+        // Release without validation or capture tool: off by default.
+        assert!(!pass_labels_policy(true, None, false, false, false));
+
+        // Automatic enable triggers in release/debug.
+        assert!(pass_labels_policy(true, None, true, false, false));
+        assert!(pass_labels_policy(true, None, false, true, false));
+        assert!(pass_labels_policy(true, None, false, false, true));
+
+        // Explicit ENGINE_GRAPH_LABELS=1/0 overrides automatic defaults.
+        assert!(pass_labels_policy(true, Some("1"), false, false, false));
+        assert!(pass_labels_policy(true, Some("on"), false, false, false));
+        assert!(!pass_labels_policy(true, Some("0"), true, true, true));
+        assert!(!pass_labels_policy(true, Some("off"), true, true, true));
+    }
 }

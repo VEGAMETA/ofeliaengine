@@ -291,3 +291,29 @@ headroom to an already rounded size, so alternating frame shapes settle without 
 reallocations. Covered by `graph::shared_heaps_follow_image_alignment_across_resizes`
 and `graph::physical::tests::alignment_replacement_keeps_previous_heap_size_without_overgrowing`
 on both RTX 4060 Ti and Radeon 2-CU.
+
+## Addendum (2026-12-14): pass debug labels policy in release
+
+Previously, `RenderGraph` emitted `vkCmdBeginDebugUtilsLabelEXT` /
+`vkCmdEndDebugUtilsLabelEXT` on every pass and scope whenever `VK_EXT_debug_utils` was
+enabled — including unattached release and shipping frames (74 calls per frame on Sponza).
+
+- **Policy (2A):**
+  - **Breadcrumbs** (`VK_AMD_buffer_marker`, ADR 0061) remain enabled by default, including
+    in shipping builds (`ENGINE_GPU_BREADCRUMBS=0` still disables them).
+  - **Per-pass GPU timestamps** remain enabled by default.
+  - **Vulkan object names** (`vkSetDebugUtilsObjectNameEXT`) and `Device::debug_utils_enabled()`
+    remain enabled regardless of pass label policy.
+  - **Per-pass and per-scope command-buffer labels** in `RenderGraph` are enabled
+    automatically in debug builds (`cfg!(debug_assertions)`), when Vulkan validation is
+    active (`Device::validation_enabled()`), or when a supported GPU capture tool is
+    attached (`Device::capture_tool_attached()`: RenderDoc, NVIDIA Nsight Graphics, AMD RGP,
+    PIX, or GFXReconstruct via loaded capture DLL or Vulkan capture-layer environment
+    variables).
+  - Explicit override stays on the single variable `ENGINE_GRAPH_LABELS=1|0` (overrides the
+    automatic default in both directions when `VK_EXT_debug_utils` is available).
+- **Measured on ref-1** (`flight --window windowed`, 720 frames, ABBA, release without Tracy):
+  - Radeon 2-CU: `graph compile + record` `206.4 / 206.8 → 200.3 / 202.1 µs` (−5.4 µs,
+    p99 `287–291 → 258–268 µs`), CPU frame `758–759 → 744–748 µs`.
+  - RTX 4060 Ti: `graph compile + record` `194.0 / 197.8` vs `197.9 / 197.4 µs` (within
+    run-to-run jitter; instrumented label cost 3.4 µs). See the [history](../perf/history.md).
