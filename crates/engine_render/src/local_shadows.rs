@@ -18,9 +18,9 @@
 //!   frame's list by index. A static scene draws nothing.
 //! - **Pieces:** when only casters changed, a view is drawn again only where their boxes
 //!   (old and new places) project: their rectangles gathered into at most
-//!   [`PIECES`] per view, each cleared and drawn through the view's projection narrowed
+//!   `PIECES` per view, each cleared and drawn through the view's projection narrowed
 //!   to it (its viewport, and the culling of what reaches it). A light keeps at most
-//!   [`DIRTY_BOXES`] boxes while it waits (more are merged into them). A view the pieces
+//!   `DIRTY_BOXES` boxes while it waits (more are merged into them). A view the pieces
 //!   would cover for the most part, or a box reaching across its eye plane, draws whole.
 //! - **Budget:** lights whose shadow is out of date are drawn oldest and largest first,
 //!   at most [`LocalShadowSettings::updates_per_frame`] views per frame (a piece counts as
