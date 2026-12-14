@@ -115,6 +115,9 @@ pub struct Property {
     pub mixed: u8,
     /// An asset field's value (the active entity's): its preview is shown (ADR 0112).
     pub asset: Option<AssetRef>,
+    /// Named dropdown labels for `u32`-encoded enum fields (such as `Light2d.kind`,
+    /// `Light2d.shadow`, `Camera.light_path_2d`). `None` uses the reflected enum's variants.
+    pub choices: Option<&'static [&'static str]>,
     /// Its name in [`Inspector::text`].
     name: (u32, u32),
     /// Its values' texts in [`Inspector::text`].
@@ -390,7 +393,15 @@ impl Inspector {
                 );
                 return;
             }
-            let Some(kind) = kind_of(ty, attrs, path) else {
+            let choices = numeric_choices(world, component, path);
+            let kind = if choices.is_some() {
+                Some(Kind::Choice)
+            } else if is_numeric_bool(world, component, path) {
+                Some(Kind::Bool)
+            } else {
+                kind_of(ty, attrs, path)
+            };
+            let Some(kind) = kind else {
                 // A struct: its fields one by one, named by their paths.
                 if let TypeKind::Struct(fields) = ty.kind {
                     for f in fields {
@@ -402,6 +413,10 @@ impl Inspector {
                             path.push('.');
                         }
                         path.push_str(f.name);
+                        if !field_visible(world, component, base, path) {
+                            path.truncate(len);
+                            continue;
+                        }
                         self.walk(
                             world,
                             assets,
@@ -455,7 +470,39 @@ impl Inspector {
                     }
                     3
                 }
-                Kind::Bool | Kind::Choice | Kind::Text => {
+                Kind::Bool => {
+                    let start = self.text.len();
+                    let on = match engine_reflect::read(ptr, ty) {
+                        Some(Value::Bool(b)) => b,
+                        Some(Value::UInt(u)) => u != 0,
+                        Some(Value::Int(i)) => i != 0,
+                        _ => false,
+                    };
+                    self.text.push_str(if on { "true" } else { "false" });
+                    values[0] = (start as u32, self.text.len() as u32);
+                    1
+                }
+                Kind::Choice => {
+                    let start = self.text.len();
+                    if let Some(labels) = choices {
+                        let raw = match engine_reflect::read(ptr, ty) {
+                            Some(Value::UInt(u)) => u as usize,
+                            Some(Value::Int(i)) if i >= 0 => i as usize,
+                            _ => 0,
+                        };
+                        match labels.get(raw) {
+                            Some(label) => self.text.push_str(label),
+                            None => {
+                                let _ = write!(self.text, "{raw}");
+                            }
+                        }
+                    } else {
+                        show(&mut self.text, world, assets, ty, ptr, &mut self.scratch);
+                    }
+                    values[0] = (start as u32, self.text.len() as u32);
+                    1
+                }
+                Kind::Text => {
                     let start = self.text.len();
                     show(&mut self.text, world, assets, ty, ptr, &mut self.scratch);
                     values[0] = (start as u32, self.text.len() as u32);
@@ -474,6 +521,7 @@ impl Inspector {
                 changed: false,
                 mixed: 0,
                 asset,
+                choices,
                 name,
                 values,
                 count,
@@ -485,6 +533,73 @@ impl Inspector {
         let start = self.text.len() as u32;
         self.text.push_str(s);
         (start, self.text.len() as u32)
+    }
+}
+
+/// Named dropdown choices for `u32`-encoded enum fields in `Pod` components.
+fn numeric_choices(
+    world: &World,
+    component: ComponentId,
+    path: &str,
+) -> Option<&'static [&'static str]> {
+    if world.component_id::<engine_app::Light2d>() == Some(component) {
+        return match path {
+            "kind" => Some(&["Point", "Spot", "Directional", "Ambient"]),
+            "shadow" => Some(&["Off", "Hard", "Filtered"]),
+            _ => None,
+        };
+    }
+    if world.component_id::<engine_runtime::Camera>() == Some(component) && path == "light_path_2d"
+    {
+        return Some(&["Direct", "Texture"]);
+    }
+    None
+}
+
+/// `u32` fields edited as a checkbox in the inspector.
+fn is_numeric_bool(world: &World, component: ComponentId, path: &str) -> bool {
+    world.component_id::<engine_app::Sprite>() == Some(component) && path == "unlit"
+}
+
+/// Conditional field visibility in the inspector so only applicable fields appear.
+///
+/// # Safety
+///
+/// `base` points to a live value of the component identified by `component` in `world`.
+unsafe fn field_visible(
+    world: &World,
+    component: ComponentId,
+    base: *const u8,
+    path: &str,
+) -> bool {
+    // SAFETY: `ComponentId` matched via `TypeId` guarantees the exact Rust type at `base`.
+    unsafe {
+        if world.component_id::<engine_app::Light2d>() == Some(component) {
+            let light = &*base.cast::<engine_app::Light2d>();
+            return match light.kind() {
+                engine_app::LightKind2d::Point => !matches!(path, "inner" | "outer"),
+                engine_app::LightKind2d::Spot => true,
+                engine_app::LightKind2d::Directional => {
+                    !matches!(path, "radius" | "inner" | "outer")
+                }
+                engine_app::LightKind2d::Ambient => {
+                    matches!(path, "kind" | "color" | "intensity")
+                }
+            };
+        }
+        if world.component_id::<engine_app::Occluder2d>() == Some(component) {
+            let occ = &*base.cast::<engine_app::Occluder2d>();
+            return match occ.shape {
+                engine_app::OccluderShape2d::Box => !matches!(path, "points" | "closed"),
+                engine_app::OccluderShape2d::Polygon => path != "half_extents",
+            };
+        }
+        if world.component_id::<engine_runtime::Camera>() == Some(component)
+            && path == "light_path_2d"
+        {
+            return (&*base.cast::<engine_runtime::Camera>()).is_orthographic();
+        }
+        true
     }
 }
 
@@ -760,11 +875,20 @@ pub unsafe fn write_numbers(p: &Property, component: *mut u8, values: [f64; 4]) 
 ///
 /// `component` points to a live, writable value of the property's component.
 pub unsafe fn toggle(p: &Property, component: *mut u8) {
-    // SAFETY: the property's offset holds a `bool` of its type.
+    // SAFETY: the property's offset holds a `bool` or `u32` flag of its type.
     unsafe {
         let ptr = component.add(p.offset);
-        let on = engine_reflect::read(ptr, p.ty) == Some(Value::Bool(true));
-        let _ = engine_reflect::write(ptr, p.ty, &p.attrs, Value::Bool(!on));
+        match p.ty.kind {
+            TypeKind::Primitive(Primitive::Bool) => {
+                let on = engine_reflect::read(ptr, p.ty) == Some(Value::Bool(true));
+                let _ = engine_reflect::write(ptr, p.ty, &p.attrs, Value::Bool(!on));
+            }
+            TypeKind::Primitive(Primitive::U32) => {
+                let on = engine_reflect::read(ptr, p.ty) != Some(Value::UInt(0));
+                let _ = engine_reflect::write(ptr, p.ty, &p.attrs, Value::UInt(u64::from(!on)));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -918,11 +1042,19 @@ pub unsafe fn reset(p: &Property, component: *mut u8, default: *const u8) -> boo
 
 /// The variants' names of a [`Kind::Choice`] property, in order.
 pub fn variants(p: &Property) -> impl Iterator<Item = &'static str> {
-    let variants = match p.ty.kind {
-        TypeKind::Enum { variants, .. } => variants,
-        _ => &[],
+    let custom = p.choices.unwrap_or(&[]);
+    let variants = if custom.is_empty() {
+        match p.ty.kind {
+            TypeKind::Enum { variants, .. } => variants,
+            _ => &[],
+        }
+    } else {
+        &[]
     };
-    variants.iter().map(|v| v.name)
+    custom
+        .iter()
+        .copied()
+        .chain(variants.iter().map(|v| v.name))
 }
 
 /// Sets a [`Kind::Choice`] property to its `index`-th variant.
@@ -931,6 +1063,20 @@ pub fn variants(p: &Property) -> impl Iterator<Item = &'static str> {
 ///
 /// `component` points to a live, writable value of the property's component.
 pub unsafe fn choose(p: &Property, component: *mut u8, index: usize) {
+    if let Some(labels) = p.choices {
+        if index < labels.len() {
+            // SAFETY: the property's offset holds a `u32` encoded enum; `index` is valid.
+            unsafe {
+                let _ = engine_reflect::write(
+                    component.add(p.offset),
+                    p.ty,
+                    &p.attrs,
+                    Value::UInt(index as u64),
+                );
+            }
+        }
+        return;
+    }
     let TypeKind::Enum { variants, .. } = p.ty.kind else {
         return;
     };
@@ -1080,5 +1226,175 @@ mod tests {
             push_number(&mut s, v, d);
             assert_eq!(s, want);
         }
+    }
+
+    #[test]
+    fn light2d_occluder2d_camera_and_sprite_inspector_controls() {
+        use engine_app::{Light2d, LightKind2d, Occluder2d, ShadowMode2d, Sprite};
+        use engine_core::math::{Vec2, Vec3};
+        use engine_runtime::Camera;
+
+        let mut world = World::new();
+        let paths = AssetPaths::new();
+        let mut inspector = Inspector::new();
+        let mut defaults = Defaults::new();
+
+        let field_names = |inspector: &Inspector, title: &str| -> Vec<String> {
+            let section = inspector
+                .sections()
+                .iter()
+                .find(|s| s.title == title)
+                .unwrap();
+            inspector.properties()[section.properties.clone()]
+                .iter()
+                .map(|p| inspector.name(p).to_owned())
+                .collect()
+        };
+
+        // Light2d: dropdowns for kind/shadow and only applicable fields per kind.
+        let light = world.spawn((Light2d::point(Vec3::ONE, 1.0, 5.0),));
+        inspector.build(&world, light, &paths, &mut defaults, None);
+        let point_fields = field_names(&inspector, "Light2d");
+        assert_eq!(
+            point_fields,
+            ["kind", "color", "intensity", "radius", "height", "shadow"]
+        );
+        let kind_p = *inspector
+            .properties()
+            .iter()
+            .find(|p| inspector.name(p) == "kind")
+            .unwrap();
+        assert!(matches!(kind_p.kind, Kind::Choice));
+        assert_eq!(
+            variants(&kind_p).collect::<Vec<_>>(),
+            ["Point", "Spot", "Directional", "Ambient"]
+        );
+        assert_eq!(inspector.values(&kind_p).next(), Some("Point"));
+
+        // Switch kind via dropdown to Spot (index 1), then Directional (2), then Ambient (3).
+        let id = kind_p.component;
+        // SAFETY: `ptr` points to live `Light2d`.
+        unsafe {
+            choose(&kind_p, world.get_raw_mut(light, id).unwrap().as_ptr(), 1);
+        }
+        assert_eq!(
+            world.get::<Light2d>(light).unwrap().kind(),
+            LightKind2d::Spot
+        );
+        inspector.build(&world, light, &paths, &mut defaults, None);
+        assert_eq!(
+            field_names(&inspector, "Light2d"),
+            [
+                "kind",
+                "color",
+                "intensity",
+                "radius",
+                "height",
+                "inner",
+                "outer",
+                "shadow"
+            ]
+        );
+        let shadow_p = *inspector
+            .properties()
+            .iter()
+            .find(|p| inspector.name(p) == "shadow")
+            .unwrap();
+        assert_eq!(
+            variants(&shadow_p).collect::<Vec<_>>(),
+            ["Off", "Hard", "Filtered"]
+        );
+        // SAFETY: `ptr` points to live `Light2d`.
+        unsafe {
+            choose(&shadow_p, world.get_raw_mut(light, id).unwrap().as_ptr(), 2);
+        }
+        assert_eq!(
+            world.get::<Light2d>(light).unwrap().shadow(),
+            ShadowMode2d::Filtered
+        );
+
+        // Directional hides radius, inner, outer.
+        // SAFETY: `ptr` points to live `Light2d`.
+        unsafe {
+            choose(&kind_p, world.get_raw_mut(light, id).unwrap().as_ptr(), 2);
+        }
+        inspector.build(&world, light, &paths, &mut defaults, None);
+        assert_eq!(
+            field_names(&inspector, "Light2d"),
+            ["kind", "color", "intensity", "height", "shadow"]
+        );
+
+        // Ambient keeps only kind, color, intensity.
+        // SAFETY: `ptr` points to live `Light2d`.
+        unsafe {
+            choose(&kind_p, world.get_raw_mut(light, id).unwrap().as_ptr(), 3);
+        }
+        inspector.build(&world, light, &paths, &mut defaults, None);
+        assert_eq!(
+            field_names(&inspector, "Light2d"),
+            ["kind", "color", "intensity"]
+        );
+
+        // Occluder2d: Box hides points/closed; Polygon hides half_extents.
+        let occ = world.spawn((Occluder2d::box_shape(Vec2::ONE),));
+        inspector.build(&world, occ, &paths, &mut defaults, None);
+        assert_eq!(
+            field_names(&inspector, "Occluder2d"),
+            ["shape", "half_extents", "offset"]
+        );
+        world.insert(occ, Occluder2d::chain(vec![Vec2::ZERO, Vec2::X]));
+        inspector.build(&world, occ, &paths, &mut defaults, None);
+        assert_eq!(
+            field_names(&inspector, "Occluder2d"),
+            ["shape", "offset", "points", "closed"]
+        );
+
+        // Camera: light_path_2d shown only when orthographic, as Direct/Texture dropdown.
+        let cam = world.spawn((Camera::perspective(1.0, 0.1, 100.0),));
+        inspector.build(&world, cam, &paths, &mut defaults, None);
+        assert!(
+            !field_names(&inspector, "Camera")
+                .iter()
+                .any(|f| f == "light_path_2d")
+        );
+        world.insert(cam, Camera::orthographic(10.0));
+        inspector.build(&world, cam, &paths, &mut defaults, None);
+        let path_p = *inspector
+            .properties()
+            .iter()
+            .find(|p| inspector.name(p) == "light_path_2d")
+            .unwrap();
+        assert_eq!(variants(&path_p).collect::<Vec<_>>(), ["Direct", "Texture"]);
+        // SAFETY: `ptr` points to live `Camera`.
+        unsafe {
+            choose(
+                &path_p,
+                world.get_raw_mut(cam, path_p.component).unwrap().as_ptr(),
+                1,
+            );
+        }
+        assert_eq!(
+            world.get::<Camera>(cam).unwrap().light_path_2d,
+            Camera::LIGHT_PATH_TEXTURE
+        );
+
+        // Sprite.unlit edits as a boolean checkbox (0 <-> 1).
+        let sp = world.spawn((Sprite::default(),));
+        inspector.build(&world, sp, &paths, &mut defaults, None);
+        let unlit_p = *inspector
+            .properties()
+            .iter()
+            .find(|p| inspector.name(p) == "unlit")
+            .unwrap();
+        assert!(matches!(unlit_p.kind, Kind::Bool));
+        assert_eq!(inspector.values(&unlit_p).next(), Some("false"));
+        // SAFETY: `ptr` points to live `Sprite`.
+        unsafe {
+            toggle(
+                &unlit_p,
+                world.get_raw_mut(sp, unlit_p.component).unwrap().as_ptr(),
+            );
+        }
+        assert_eq!(world.get::<Sprite>(sp).unwrap().unlit, 1);
     }
 }

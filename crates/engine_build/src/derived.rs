@@ -26,7 +26,7 @@ use engine_assets::colliders::{ColliderRules, cook_node_colliders};
 use engine_assets::material_file::{MaterialFile, ParamValue, TextureEncoding};
 use engine_assets::{DerivedDataCache, TextureSource, TextureUsage, import_gltf, import_texture};
 use engine_core::jobs::ThreadPool;
-use engine_scene::{AssetMeta, TextureCompression};
+use engine_scene::{AssetMeta, AssetRef, TextureCompression};
 
 use crate::{BuildError, Plan, extension};
 
@@ -171,7 +171,27 @@ pub fn derived_pack(
             }
         }
     }
-    // Those the models and materials use, compressed: the pack stands in for them.
+    // Sprites' companion normal maps (ADR 0125 E13-6): cooked as BC5 unless kept
+    // uncompressed in their own `.meta`.
+    for file in plan.files.iter().filter(|f| is_image(f)) {
+        let full = root.join(file);
+        let (meta, assets) = AssetMeta::read_with_assets(&full);
+        if meta.sprite.normal_map.is_none() {
+            continue;
+        }
+        let Some(rel) = assets
+            .get(meta.sprite.normal_map)
+            .or_else(|| assets.get(AssetRef::file(meta.sprite.normal_map.file)))
+        else {
+            continue;
+        };
+        let path = root.join(rel);
+        if path.is_file() {
+            used_images.insert(path.clone());
+            image(&path, TextureUsage::Normal, &mut derived)?;
+        }
+    }
+    // Those the models, materials and sprite normal maps use, compressed: the pack stands in for them.
     derived.left_out = used_images
         .iter()
         .filter(|path| !uncompressed(path))
@@ -285,6 +305,85 @@ mod tests {
         // Again: every entry from the editor's cache, the pack kept.
         let again = derived_pack(&root, &plan, &cache, &pack, None).unwrap();
         assert_eq!((again.entries, again.written), (4, false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sprite_normal_maps_discovered_and_cooked_for_bc5_or_uncompressed() {
+        let root = project("sprite-normals");
+        std::fs::create_dir_all(root.join("art")).unwrap();
+        std::fs::write(root.join("art/hero.png"), png(8, [200, 120, 80])).unwrap();
+        std::fs::write(root.join("art/hero_n.png"), png(8, [255, 128, 128])).unwrap();
+        std::fs::write(root.join("art/pixel.png"), png(8, [80, 120, 200])).unwrap();
+        std::fs::write(root.join("art/pixel_n.png"), png(8, [0, 128, 128])).unwrap();
+        write(
+            &root,
+            "art/hero.png.meta",
+            "[asset version=1 id=00000000000000000000000000000011]\n\n\
+             sprite.normal_map = asset(\"art/hero_n.png\", 00000000000000000000000000000012)\n",
+        );
+        write(
+            &root,
+            "art/hero_n.png.meta",
+            "[asset version=1 id=00000000000000000000000000000012]\n",
+        );
+        write(
+            &root,
+            "art/pixel.png.meta",
+            "[asset version=1 id=00000000000000000000000000000013]\n\n\
+             texture.compression = Uncompressed\n\
+             sprite.normal_map = asset(\"art/pixel_n.png\", 00000000000000000000000000000014)\n",
+        );
+        write(
+            &root,
+            "art/pixel_n.png.meta",
+            "[asset version=1 id=00000000000000000000000000000014]\n\n\
+             texture.compression = Uncompressed\n",
+        );
+        write(
+            &root,
+            "main.scene",
+            "[scene version=3 id=00000000000000000000000000000010]\n\n\
+             [entity 00000000000000000000000000000020]\n\
+             Sprite.image = asset(\"art/hero.png\", 00000000000000000000000000000011)\n\
+             [entity 00000000000000000000000000000021]\n\
+             Sprite.image = asset(\"art/pixel.png\", 00000000000000000000000000000013)\n",
+        );
+        let config = crate::BuildFile {
+            start: String::from("main.scene"),
+            ..crate::BuildFile::default()
+        };
+        let plan = crate::plan(&root, &config);
+        assert!(plan.missing.is_empty(), "missing: {:?}", plan.missing);
+        assert!(plan.files.contains("art/hero_n.png"), "{:?}", plan.files);
+        assert!(plan.files.contains("art/pixel_n.png"), "{:?}", plan.files);
+        assert!(
+            plan.files.contains("art/pixel_n.png.meta"),
+            "{:?}",
+            plan.files
+        );
+
+        let cache = root.join(EDITOR_CACHE);
+        let pack = root.join("out/derived.pack");
+        let derived = derived_pack(&root, &plan, &cache, &pack, None).unwrap();
+        let read = DerivedDataCache::open_pack(&pack).unwrap();
+        let hero_n = std::fs::read(root.join("art/hero_n.png")).unwrap();
+        let pixel_n = std::fs::read(root.join("art/pixel_n.png")).unwrap();
+        let cooked = engine_assets::cached_texture(&read, &hero_n, TextureUsage::Normal)
+            .expect("compressed normal map cooked as BC5");
+        assert_eq!(cooked.format, engine_assets::TextureFormat::Bc5Unorm);
+        assert!(
+            engine_assets::cached_texture(&read, &hero_n, TextureUsage::Color).is_none(),
+            "normal map should not be double-cooked as color"
+        );
+        assert!(
+            engine_assets::cached_texture(&read, &pixel_n, TextureUsage::Normal).is_none(),
+            "uncompressed normal map stays out of derived.pack"
+        );
+        assert_eq!(
+            derived.left_out.iter().collect::<Vec<_>>(),
+            ["art/hero_n.png"]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

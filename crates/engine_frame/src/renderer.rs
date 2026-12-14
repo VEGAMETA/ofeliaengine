@@ -36,7 +36,7 @@ use engine_render::skinning::Skinning;
 use engine_render::skinning::SkinningFrame;
 use engine_render::upload::UploadRing;
 use engine_render::vsm::VirtualShadows;
-use engine_render2d::{Camera2d, Canvas, QuadMode, Render2dError, Renderer2d};
+use engine_render2d::{Camera2d, Canvas, Lighting2d, QuadMode, Render2dError, Renderer2d};
 use engine_rhi::ash::vk;
 use engine_rhi::{Allocator, Bindless, Device, RhiError, SamplerKind};
 use engine_upscale::{
@@ -1287,6 +1287,23 @@ impl FrameRenderer {
         self.prepare(view, &settings_2d(settings), output, ctx)
     }
 
+    /// Prepares the 2D lighting pipelines on the 2D renderer (ADR 0125 E13-6). Call only
+    /// for views that actually have active 2D lights; unlit 2D views pay nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::Rhi`] when the lighting pipelines cannot be described.
+    pub fn enable_2d_lighting(
+        &mut self,
+        device: &Device,
+        bindless: &Bindless,
+    ) -> Result<(), FrameError> {
+        if let Some(sprites) = self.sprites.as_deref_mut() {
+            sprites.enable_lighting(device, bindless)?;
+        }
+        Ok(())
+    }
+
     /// Declares a 2D view's whole frame (ADR 0125): `canvas`, the 2D world in world units
     /// (prepared, `Canvas::prepare`), drawn as `camera` (orthographic) sees it at the
     /// render size over the view's clear color, then the upscale and the post chain as
@@ -1311,7 +1328,38 @@ impl FrameRenderer {
             fg,
             ctx,
             view,
-            ViewScene::Sprites(canvas),
+            ViewScene::Sprites(canvas, None),
+            camera,
+            target,
+            None,
+            |_, _| {},
+        )
+    }
+
+    /// [`Self::add_view_2d`] with optional 2D lighting (`lighting`). When
+    /// `!lighting.is_lit()`, draws identically to [`Self::add_view_2d`] with no extra
+    /// passes. Call [`Self::enable_2d_lighting`] before declaring a lit view.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_view_2d`], or [`FrameError::Sprites`] when lighting was not enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_view_2d_lit<'g>(
+        &'g self,
+        fg: &mut FrameGraph<'g>,
+        ctx: &mut FrameContext<'_, 'g>,
+        view: &'g mut View,
+        canvas: &'g Canvas,
+        lighting: &mut Lighting2d,
+        camera: &ViewCamera,
+        target: ViewTarget,
+    ) -> Result<ViewFrame, FrameError> {
+        let lit = lighting.is_lit().then_some(lighting);
+        self.declare_view(
+            fg,
+            ctx,
+            view,
+            ViewScene::Sprites(canvas, lit),
             camera,
             target,
             None,
@@ -1414,6 +1462,7 @@ impl FrameRenderer {
         fg: &mut FrameGraph<'g>,
         ctx: &mut FrameContext<'_, 'g>,
         canvas: &'g Canvas,
+        lighting: Option<&mut Lighting2d>,
         camera: &ViewCamera,
         (color, depth): (Texture, Texture),
         clear: Option<[f32; 4]>,
@@ -1426,8 +1475,8 @@ impl FrameRenderer {
                     .camera_2d(render)
                     .unwrap_or_default()
                     .view(render.0, render.1);
-                renderer
-                    .add_pass(
+                let result = match lighting {
+                    Some(lighting) if lighting.is_lit() => renderer.add_lit_pass(
                         fg,
                         ctx.ring,
                         ctx.bindless,
@@ -1435,8 +1484,19 @@ impl FrameRenderer {
                         &view,
                         color,
                         Some(background),
-                    )
-                    .map_err(FrameError::Sprites)?;
+                        lighting,
+                    ),
+                    _ => renderer.add_pass(
+                        fg,
+                        ctx.ring,
+                        ctx.bindless,
+                        canvas,
+                        &view,
+                        color,
+                        Some(background),
+                    ),
+                };
+                result.map_err(FrameError::Sprites)?;
             }
             // Nothing drawn: no 2D pass, the background alone.
             _ => fg
@@ -1608,10 +1668,11 @@ impl FrameRenderer {
                 passes
             }
             // A 2D view (ADR 0125): its sprites instead of the scene passes.
-            ViewScene::Sprites(canvas) => self.add_sprites(
+            ViewScene::Sprites(canvas, lighting) => self.add_sprites(
                 fg,
                 ctx,
                 canvas,
+                lighting,
                 camera,
                 (color, depth),
                 settings.clear,
@@ -2119,7 +2180,7 @@ pub(crate) fn halfway(a: &ViewCamera, b: &ViewCamera) -> ViewCamera {
 /// What a view's scene passes draw: the 3D world, or a 2D view's sprites (ADR 0125).
 enum ViewScene<'s, 'a, 'g> {
     World(&'s SceneInput<'a, 'g>),
-    Sprites(&'g Canvas),
+    Sprites(&'g Canvas, Option<&'a mut Lighting2d>),
 }
 
 /// What a 2D view keeps of `settings` (ADR 0125, [`FrameRenderer::prepare_2d`]).

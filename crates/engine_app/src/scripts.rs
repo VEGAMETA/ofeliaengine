@@ -2903,6 +2903,35 @@ fn install(lua: &Lua) -> mlua::Result<()> {
         {
             let c = lua.create_table()?;
             c.set("name", name)?;
+            match name {
+                "Light2d" => {
+                    c.set("POINT", crate::Light2d::POINT)?;
+                    c.set("SPOT", crate::Light2d::SPOT)?;
+                    c.set("DIRECTIONAL", crate::Light2d::DIRECTIONAL)?;
+                    c.set("AMBIENT", crate::Light2d::AMBIENT)?;
+                    c.set("SHADOW_OFF", crate::Light2d::SHADOW_OFF)?;
+                    c.set("SHADOW_HARD", crate::Light2d::SHADOW_HARD)?;
+                    c.set("SHADOW_FILTERED", crate::Light2d::SHADOW_FILTERED)?;
+                }
+                "Camera" => {
+                    c.set("PERSPECTIVE", engine_runtime::Camera::PERSPECTIVE)?;
+                    c.set("ORTHOGRAPHIC", engine_runtime::Camera::ORTHOGRAPHIC)?;
+                    c.set(
+                        "LIGHT_PATH_DIRECT",
+                        engine_runtime::Camera::LIGHT_PATH_DIRECT,
+                    )?;
+                    c.set(
+                        "LIGHT_PATH_TEXTURE",
+                        engine_runtime::Camera::LIGHT_PATH_TEXTURE,
+                    )?;
+                }
+                "Sprite" => {
+                    c.set("SIMPLE", crate::Sprite::SIMPLE)?;
+                    c.set("SLICED", crate::Sprite::SLICED)?;
+                    c.set("TILED", crate::Sprite::TILED)?;
+                }
+                _ => {}
+            }
             globals.set(name, c)?;
         }
     }
@@ -4766,6 +4795,7 @@ return Spin
         let base = world.get_raw_mut(fast, id).unwrap().as_ptr();
         // SAFETY: Spin's only prop, an f32 at offset 0.
         unsafe { base.cast::<f32>().write_unaligned(5.0) };
+        scripts.vm.lua().gc_stop();
         for _ in 0..4 {
             scripts.tick(&mut world, 0.25);
         }
@@ -5769,6 +5799,7 @@ return Spawner
         world.insert(spinners[2], crate::Trigger::default());
         let spawner = world.spawn((Transform::IDENTITY,));
         scripts.add(&mut world, spawner, "Spawner");
+        scripts.vm.lua().gc_stop();
         for _ in 0..4 {
             scripts.tick(&mut world, 0.25);
         }
@@ -5815,6 +5846,7 @@ return Spawner
             "the broken system stopped once"
         );
         // The queries made in the ticks are collected; their views go at the next stage.
+        scripts.vm.lua().gc_restart();
         scripts.vm.lua().gc_collect().unwrap();
         assert!(
             script_views::dead_refs() >= 80,

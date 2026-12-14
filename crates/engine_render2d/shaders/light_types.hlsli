@@ -2,6 +2,7 @@
 static const uint STRIP_WIDTH = 1024;
 static const uint CELL_PIXELS = 32;
 static const uint FLAG_NORMAL = 0x40;
+static const uint FLAG_UNLIT = 0x80;
 
 struct Light2
 {

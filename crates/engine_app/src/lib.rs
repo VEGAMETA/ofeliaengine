@@ -69,6 +69,7 @@ mod field_clips;
 mod game;
 mod graphs;
 pub mod input_user;
+mod lights2d;
 mod loading;
 mod net;
 mod overlay;
@@ -120,6 +121,7 @@ pub use engine_scene::{AssetDatabase, AssetMeta};
 pub use entry::{Start, run};
 pub use field_clips::{ClipField, ClipFields, KeptField, TrackCurve, euler_near, key_value};
 pub use game::{FrameParts, Game, PlayFrom, SceneParts};
+pub use lights2d::{Light2d, LightKind2d, Occluder2d, OccluderShape2d, ShadowMode2d};
 pub use net::{
     HitCapsule, HostOptions, NetConfig, NetEvent, NetInput, NetState, Network, PlayerId, Predicted,
     SubTick, To,

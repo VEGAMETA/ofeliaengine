@@ -78,8 +78,15 @@ pub struct Sprite {
     pub order: i16,
     /// Nonzero: not drawn; the entity keeps its other components.
     pub hidden: u32,
+    /// Nonzero: drawn as painted, ignoring 2D lights and shadows (ADR 0125 E13-6).
+    pub unlit: u32,
+    #[doc(hidden)]
+    #[reflect(hidden, skip)]
+    pub _padding: u32,
 }
 reflect_component!(pod Sprite);
+
+const _: () = assert!(core::mem::size_of::<Sprite>() == 80);
 
 impl Default for Sprite {
     /// No image, white, on layer 0.
@@ -109,7 +116,15 @@ impl Sprite {
             layer: 0,
             order: 0,
             hidden: 0,
+            unlit: 0,
+            _padding: 0,
         }
+    }
+
+    /// This sprite ignoring 2D lights and shadows when `unlit` is true.
+    pub const fn with_unlit(mut self, unlit: bool) -> Self {
+        self.unlit = unlit as u32;
+        self
     }
 
     /// This sprite on `layer`, at `order` within it.
@@ -300,6 +315,7 @@ struct Member {
     order: i16,
     seq: u32,
     quad: Quad,
+    normal: u32,
 }
 
 /// The world's rectangle a 2D view shows (axis-aligned around a turned view): sprites
@@ -491,11 +507,15 @@ impl Sprites {
     }
 
     /// Asks `assets` for the images of the sprites made or changed since the last call, so
-    /// that a frame waiting for its assets waits for them too.
-    pub(crate) fn request_images(&mut self, world: &World, assets: &mut Assets) {
+    /// that a frame waiting for its assets waits for them too. Companion normal maps are
+    /// requested only when `lit` is true.
+    pub(crate) fn request_images(&mut self, world: &World, assets: &mut Assets, lit: bool) {
         self.new_images.for_each_readonly(world, |sprite| {
             if !sprite.image.is_none() {
-                assets.sprite_slot(sprite.image);
+                let slot = assets.sprite_slot(sprite.image);
+                if lit && sprite.unlit == 0 {
+                    assets.request_sprite_normal(slot);
+                }
             }
         });
     }
@@ -510,6 +530,7 @@ impl Sprites {
         assets: &mut Assets,
         alpha: f32,
         view: Option<ViewRect>,
+        lit: bool,
     ) -> &Canvas {
         engine_profiler::zone!("app::Sprites::record");
         self.frame = self.frame.wrapping_add(1).max(1);
@@ -559,6 +580,9 @@ impl Sprites {
                     entry.image = sprite.image;
                     entry.slot = assets.sprite_slot(sprite.image);
                 }
+                if lit && sprite.unlit == 0 {
+                    assets.request_sprite_normal(entry.slot);
+                }
                 let Some(image) = assets.sprite_frame(entry.slot, sprite.frame) else {
                     continue;
                 };
@@ -576,6 +600,11 @@ impl Sprites {
                     entry.group,
                     order(sorting, sprite.layer, sprite.order, pose[5]),
                 );
+                let normal = if lit && sprite.unlit == 0 {
+                    image.normal_index
+                } else {
+                    u32::MAX
+                };
                 // Its pieces (E13-2d): one quad, nine when sliced, a grid when tiled.
                 pieces(sprite, &image, &whole, |quad| {
                     if grouped {
@@ -584,13 +613,19 @@ impl Sprites {
                             order: sprite.order,
                             seq,
                             quad,
+                            normal,
                         });
                         seq += 1;
                     } else {
-                        canvas.draw(&Quad {
+                        let placed = Quad {
                             order: place,
                             ..quad
-                        });
+                        };
+                        if normal != u32::MAX {
+                            canvas.draw_with_normal(&placed, normal);
+                        } else {
+                            canvas.draw(&placed);
+                        }
                     }
                 });
             }
@@ -607,10 +642,15 @@ impl Sprites {
         // the order of equal keys).
         members.sort_unstable_by_key(|m| (m.group, m.order, m.seq));
         for m in members.iter() {
-            canvas.draw(&Quad {
+            let placed = Quad {
                 order: groups[m.group as usize],
                 ..m.quad
-            });
+            };
+            if m.normal != u32::MAX {
+                canvas.draw_with_normal(&placed, m.normal);
+            } else {
+                canvas.draw(&placed);
+            }
         }
         canvas.prepare();
         self.recorded = (drawn_count, culled);
@@ -909,6 +949,7 @@ fn quad(sprite: &Sprite, image: &SpriteImage, pose: &Pose, view: Option<ViewRect
         shape: None,
         blend: Blend2d::Alpha,
         order: Order::default(),
+        unlit: sprite.unlit != 0,
     })
 }
 
@@ -920,6 +961,7 @@ mod tests {
     fn image(width: f32, height: f32, pivot: Vec2) -> SpriteImage {
         SpriteImage {
             index: 7,
+            normal_index: u32::MAX,
             size: Vec2::new(width, height),
             pixels_per_unit: 16.0,
             pivot,
@@ -1242,24 +1284,30 @@ mod tests {
     fn a_sprite_is_plain_data_saved_by_its_fields() {
         let info = <Sprite as Reflect>::TYPE_INFO;
         let names: Vec<&str> = match info.kind {
-            engine_reflect::TypeKind::Struct(fields) => fields.iter().map(|f| f.name).collect(),
+            engine_reflect::TypeKind::Struct(fields) => fields
+                .iter()
+                .filter(|f| !f.attrs.skip && !f.attrs.hidden)
+                .map(|f| f.name)
+                .collect(),
             _ => Vec::new(),
         };
         assert_eq!(
             names,
             [
                 "image", "frame", "color", "flip_x", "flip_y", "size", "mode", "layer", "order",
-                "hidden"
+                "hidden", "unlit"
             ]
         );
-        assert_eq!(core::mem::size_of::<Sprite>(), 72);
+        assert_eq!(core::mem::size_of::<Sprite>(), 80);
         let sprite = Sprite::default();
         assert_eq!(sprite.color, [1.0; 4]);
-        assert_eq!(bytemuck::bytes_of(&sprite).len(), 72);
+        assert_eq!(sprite.unlit, 0);
+        assert_eq!(bytemuck::bytes_of(&sprite).len(), 80);
         // A game's network schema takes them as any plain component (ADR 0125).
         let schema = engine_net::NetSchema::new(1)
             .replicate::<Sprite>()
-            .replicate::<SortGroup>();
-        assert_eq!(schema.component_count(), 2);
+            .replicate::<SortGroup>()
+            .replicate::<crate::Light2d>();
+        assert_eq!(schema.component_count(), 3);
     }
 }

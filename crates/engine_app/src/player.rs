@@ -654,6 +654,8 @@ pub struct Player {
     /// The 2D world (ADR 0125): the sprites' poses before and after the ticks that moved
     /// them, the canvas a 2D view's frame records, the project's sorting layers.
     sprites: crate::sprites::Sprites,
+    /// Active 2D lights and shadow occluders extracted for orthographic views (ADR 0125 E13-6).
+    lights2d: crate::lights2d::Lights2d,
 }
 
 /// The view in a window of its own (ADR 0107 E3-4: the editor's Play): the scene drawn
@@ -1153,6 +1155,7 @@ impl Player {
         // The 2D world and the project's sorting layers (ADR 0125).
         let sprites =
             crate::sprites::Sprites::new(&mut world, &load_sorting(&sorting_path(settings)));
+        let lights2d = crate::lights2d::Lights2d::new(&mut world);
         let probe_entities = QueryState::new(&mut world);
         let gi_extract = GiExtract::new(&mut world);
         let mut scene = GpuScene::new(&device, &bindless, world.len() as u32 + 16, in_flight)
@@ -1321,6 +1324,7 @@ impl Player {
             scene_navigation: false,
             physics_error: None,
             sprites,
+            lights2d,
             assets: assets(settings),
             blockout: crate::Blockout::new(),
             physics2d: None,
@@ -3667,9 +3671,10 @@ impl Player {
             // go of is drawn until then.
             let extracted = Cell::new(joined);
             let anim_kept = &mut self.anim_kept;
-            // The 2D world (ADR 0125): each tick's extraction keeps the poses of the sprites
-            // it moved; the frame asks for the images of new sprites.
+            // The 2D world (ADR 0125): each tick's extraction keeps the poses of the sprites,
+            // lights and occluders it moved; the frame asks for the images of new sprites.
             let sprites = RefCell::new(&mut self.sprites);
+            let lights2d = RefCell::new(&mut self.lights2d);
             let present = |world: &mut World, (): &(), alpha: f32| {
                 // The preview drawn: the scene's own values back (see above).
                 for kept in anim_kept.drain(..) {
@@ -3713,10 +3718,11 @@ impl Player {
                 // As while paused: a game in the editor draws the editor's frame here.
                 game_cell.borrow_mut().present(world, alpha);
                 // New sprites' images (ADR 0125), given before the models' sync, so a frame
-                // waiting for its assets waits for them too.
+                // waiting for its assets waits for them too. Normal maps load only when lit.
+                let lit_2d = lights2d.borrow_mut().has_active(world);
                 sprites
                     .borrow_mut()
-                    .request_images(world, &mut assets.borrow_mut());
+                    .request_images(world, &mut assets.borrow_mut(), lit_2d);
                 // The editor's previewed graph moves on by the frame's time (E12-5d-2d).
                 assets.borrow_mut().tick_preview_graph(frame_dt);
                 // Models (ADR 0108): their meshes and materials reach the GPU this frame,
@@ -3761,7 +3767,10 @@ impl Player {
                             game_cell.borrow_mut().tick(world, dt);
                         },
                         |world, step| client.client_frame(world, Instant::now(), step),
-                        |world| sprites.borrow_mut().end_tick(world),
+                        |world| {
+                            sprites.borrow_mut().end_tick(world);
+                            lights2d.borrow_mut().end_tick(world);
+                        },
                         present,
                     )
                 }
@@ -3854,8 +3863,11 @@ impl Player {
                             host.host_tick_end(world, Instant::now());
                         }
                     },
-                    // The sprites' poses, as the tick left them (ADR 0125).
-                    |world| sprites.borrow_mut().end_tick(world),
+                    // The sprites' and 2D lights' poses, as the tick left them (ADR 0125).
+                    |world| {
+                        sprites.borrow_mut().end_tick(world);
+                        lights2d.borrow_mut().end_tick(world);
+                    },
                     present,
                 ),
             }
@@ -3966,11 +3978,12 @@ impl Player {
         );
 
         // The main camera, or one at the origin.
-        let (camera, mut view_settings) = match main {
-            Some(main) => (main.camera, main.settings),
+        let (camera, mut view_settings, light_path_2d) = match main {
+            Some(main) => (main.camera, main.settings, main.light_path_2d),
             None => (
                 ViewCamera::from_rigid(Quat::IDENTITY, Vec3::ZERO, 1.2, 0.1, 1000.0),
                 *self.cameras.base_mut(),
+                Camera::LIGHT_PATH_DIRECT,
             ),
         };
         let extent = self.extent();
@@ -4064,6 +4077,7 @@ impl Player {
         // An orthographic main camera's view is a 2D view (ADR 0125): its sprites instead
         // of the scene passes.
         let two_d = camera.is_orthographic();
+        let two_d_lit = two_d && self.lights2d.has_active(&self.runtime.world);
         let prepare = PrepareContext {
             device: &self.device,
             allocator: &mut self.allocator,
@@ -4074,13 +4088,21 @@ impl Player {
         };
         let output_size = (view_extent.width, view_extent.height);
         let prepared = if two_d {
-            self.renderer
+            let prepared = self
+                .renderer
                 .prepare_2d(view, &view_settings, output_size, prepare)
+                .map_err(AppError::at("the view"))?;
+            if two_d_lit {
+                self.renderer
+                    .enable_2d_lighting(&self.device, &self.bindless)
+                    .map_err(AppError::at("2D lighting"))?;
+            }
+            prepared
         } else {
             self.renderer
                 .prepare(view, &view_settings, output_size, prepare)
-        }
-        .map_err(AppError::at("the view"))?;
+                .map_err(AppError::at("the view"))?
+        };
         // A preview asked for, once its parts are made (ADR 0112): one a frame.
         self.previews.collect(frame.number);
         let preview = self.previews.pick(
@@ -4402,16 +4424,30 @@ impl Player {
                 // by now; no frame generation (sprites have no motion vectors yet).
                 _ if two_d => {
                     let t = Instant::now();
+                    let alpha = if joined { 1.0 } else { stages.alpha };
                     self.assets.show_sprite_images(&self.textures);
+                    let lighting = self
+                        .lights2d
+                        .record(&self.runtime.world, alpha, light_path_2d);
+                    let lit = lighting.is_lit();
                     let canvas = self.sprites.record(
                         &self.runtime.world,
                         &mut self.assets,
-                        if joined { 1.0 } else { stages.alpha },
+                        alpha,
                         crate::sprites::ViewRect::of(&camera, prepared.render),
+                        lit,
                     );
                     report.sprites = us(t);
                     self.renderer
-                        .add_view_2d(&mut fg, &mut context, view, canvas, &camera, view_target)
+                        .add_view_2d_lit(
+                            &mut fg,
+                            &mut context,
+                            view,
+                            canvas,
+                            lighting,
+                            &camera,
+                            view_target,
+                        )
                         .map_err(AppError::at("the view's passes"))?
                 }
                 Some((_, generated_target)) => self

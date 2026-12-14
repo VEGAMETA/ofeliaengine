@@ -921,6 +921,12 @@ struct SpriteImageState {
     asset: AssetRef,
     key: TextureKey,
     settings: SpriteImage,
+    /// Optional tangent-space normal map from its `.meta` (ADR 0125 E13-6).
+    normal_map: AssetRef,
+    normal_key: Option<TextureKey>,
+    /// Loaded lazily only when a lit 2D view actually needs this sprite's normal map.
+    normal_requested: bool,
+    normal_size_warned: bool,
     /// Its frames (E13-2): its `.meta`'s slices (the one its part names, for a part), in
     /// pixels; none: the whole image, one frame.
     frames: Vec<SpriteFrame>,
@@ -937,6 +943,8 @@ struct SpriteImageState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SpriteImage {
     pub(crate) index: u32,
+    /// Bindless index of the companion normal map (`u32::MAX` when absent or not ready).
+    pub(crate) normal_index: u32,
     pub(crate) size: Vec2,
     pub(crate) pixels_per_unit: f32,
     pub(crate) pivot: Vec2,
@@ -1026,6 +1034,7 @@ impl SpriteImage {
     pub(crate) fn import(meta: &engine_scene::SpriteImport) -> Self {
         Self {
             index: u32::MAX,
+            normal_index: u32::MAX,
             size: Vec2::ZERO,
             pixels_per_unit: meta.applied_pixels_per_unit(),
             pivot: Vec2::from_array(meta.pivot),
@@ -1073,11 +1082,17 @@ impl Assets {
                 asset.file
             );
         }
-        let (settings, frames, clips) = self.sprite_settings(asset);
+        let (settings, frames, clips, normal_map) = self.sprite_settings(asset);
+        let normal_key = (!normal_map.is_none())
+            .then(|| TextureKey::new(normal_map.file, 0, TextureUsage::Normal));
         self.sprite_images.push(SpriteImageState {
             asset,
             key: TextureKey::new(asset.file, 0, TextureUsage::Color),
             settings,
+            normal_map,
+            normal_key,
+            normal_requested: false,
+            normal_size_warned: false,
             frames,
             clips,
             lost,
@@ -1090,14 +1105,29 @@ impl Assets {
 
     /// Image `asset`'s sprite settings from its file's `.meta` (the defaults without one),
     /// with no texture yet, and its frames: the slices, or the one slice its part names.
-    fn sprite_settings(&self, asset: AssetRef) -> (SpriteImage, Vec<SpriteFrame>, Vec<SpriteClip>) {
+    fn sprite_settings(
+        &mut self,
+        asset: AssetRef,
+    ) -> (SpriteImage, Vec<SpriteFrame>, Vec<SpriteClip>, AssetRef) {
         // An Aseprite file's frames, tags and slices with its `.meta`'s (E13-2f).
-        let meta = self
+        let path = self
             .paths
             .get(AssetRef::file(asset.file))
+            .map(str::to_owned);
+        let meta = path
             .map(|path| {
-                let full = self.root.join(path);
-                let meta = AssetMeta::read(&full).sprite;
+                let full = self.root.join(&path);
+                let (meta_file, meta_paths) = AssetMeta::read_with_assets(&full);
+                for (referenced, ref_path) in meta_paths.iter() {
+                    if self.paths.get(referenced).is_none() {
+                        self.paths.insert(referenced, ref_path);
+                    }
+                    let file_ref = AssetRef::file(referenced.file);
+                    if self.paths.get(file_ref).is_none() {
+                        self.paths.insert(file_ref, file_part(ref_path));
+                    }
+                }
+                let meta = meta_file.sprite;
                 engine_assets::aseprite::sprite_settings(&full, &meta).unwrap_or_else(|e| {
                     log::warn!(target: "engine_app::assets", "sprite image {path}: {e}");
                     meta
@@ -1126,7 +1156,7 @@ impl Assets {
         } else {
             Vec::new()
         };
-        (settings, frames, clips)
+        (settings, frames, clips, meta.normal_map)
     }
 
     /// One tick of sprite `e`'s animation graph (graph file `file`, ADR 0125's E13-2e):
@@ -1314,6 +1344,48 @@ impl Assets {
         });
     }
 
+    /// Requests sprite image `slot`'s companion normal map lazily when a lit 2D view uses it.
+    /// Completely unlit scenes never call this and never load normal maps.
+    pub(crate) fn request_sprite_normal(&mut self, slot: u32) {
+        let Some(state) = self.sprite_images.get_mut(slot as usize) else {
+            return;
+        };
+        if state.normal_requested || state.normal_key.is_none() {
+            return;
+        }
+        state.normal_requested = true;
+        self.load_sprite_normal(slot as usize);
+    }
+
+    /// Gives the loader sprite image `slot`'s normal map texture, unless made or being made.
+    fn load_sprite_normal(&mut self, slot: usize) {
+        let Some(state) = self.sprite_images.get(slot) else {
+            return;
+        };
+        let Some(key) = state.normal_key else {
+            return;
+        };
+        if self.textures.contains_key(&key) || !self.decoding.insert(key) {
+            return;
+        }
+        let Some(path) = file_path(&self.paths, state.normal_map) else {
+            self.decoding.remove(&key);
+            log::warn!(
+                target: "engine_app::assets",
+                "sprite normal map {}: no path known for it; ignored",
+                state.normal_map.file
+            );
+            return;
+        };
+        let full = self.root.join(path);
+        self.loader.give(Job::Image {
+            key,
+            path: full,
+            cache: self.cache.clone(),
+            generation: self.generation(key.file),
+        });
+    }
+
     /// Each sprite image as this frame draws it (ADR 0125): its texture's bindless index
     /// and size, once its texture is made and resident. Call it after the texture pool's
     /// `begin_frame` (the indices are its).
@@ -1326,8 +1398,32 @@ impl Assets {
                 .flatten()
                 .and_then(|id| {
                     let info = pool.info(id)?;
+                    let normal_index = state
+                        .normal_key
+                        .and_then(|nk| self.textures.get(&nk).copied().flatten())
+                        .and_then(|nid| {
+                            let ninfo = pool.info(nid)?;
+                            if ninfo.width != info.width || ninfo.height != info.height {
+                                if !state.normal_size_warned {
+                                    state.normal_size_warned = true;
+                                    log::warn!(
+                                        target: "engine_app::assets",
+                                        "sprite {} normal map size {}x{} does not match sprite {}x{}; using flat normal",
+                                        state.asset.file,
+                                        ninfo.width,
+                                        ninfo.height,
+                                        info.width,
+                                        info.height,
+                                    );
+                                }
+                                return None;
+                            }
+                            pool.index(nid)
+                        })
+                        .unwrap_or(u32::MAX);
                     Some(SpriteImage {
                         index: pool.index(id)?,
+                        normal_index,
                         size: Vec2::new(info.width as f32, info.height as f32),
                         ..state.settings
                     })
@@ -1401,6 +1497,20 @@ impl Assets {
             .filter(|s| self.textures.get(&s.key).is_some_and(Option::is_some))
             .count();
         (self.sprite_images.len(), made)
+    }
+
+    /// Whether sprite `asset`'s companion normal map has been requested or loaded.
+    pub fn sprite_normal_loaded(&self, asset: AssetRef) -> bool {
+        let Some(&slot) = self.sprite_slots.get(&asset) else {
+            return false;
+        };
+        let Some(state) = self.sprite_images.get(slot as usize) else {
+            return false;
+        };
+        state.normal_requested
+            || state
+                .normal_key
+                .is_some_and(|k| self.textures.contains_key(&k) || self.decoding.contains(&k))
     }
 }
 
@@ -2050,11 +2160,28 @@ impl Assets {
         for slot in 0..self.sprite_images.len() {
             if self.sprite_images[slot].asset.file == file {
                 let asset = self.sprite_images[slot].asset;
-                let (settings, frames, clips) = self.sprite_settings(asset);
+                let (settings, frames, clips, normal_map) = self.sprite_settings(asset);
+                let normal_key = (!normal_map.is_none())
+                    .then(|| TextureKey::new(normal_map.file, 0, TextureUsage::Normal));
+                let was_requested = self.sprite_images[slot].normal_requested;
                 self.sprite_images[slot].settings = settings;
                 self.sprite_images[slot].frames = frames;
                 self.sprite_images[slot].clips = clips;
+                self.sprite_images[slot].normal_map = normal_map;
+                self.sprite_images[slot].normal_key = normal_key;
+                self.sprite_images[slot].normal_size_warned = false;
+                if normal_key.is_none() {
+                    self.sprite_images[slot].normal_requested = false;
+                }
                 self.load_sprite_image(slot);
+                if was_requested && normal_key.is_some() {
+                    self.load_sprite_normal(slot);
+                }
+            } else if self.sprite_images[slot].normal_map.file == file {
+                self.sprite_images[slot].normal_size_warned = false;
+                if self.sprite_images[slot].normal_requested {
+                    self.load_sprite_normal(slot);
+                }
             }
         }
     }
