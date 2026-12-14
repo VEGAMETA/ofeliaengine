@@ -244,3 +244,50 @@ probes the frames are unchanged (CPU frame median 849–852 µs on main and the 
 
 **Test.** `zero_alloc/graph.rs` now adds a pass with a transient of its own every seventh
 frame: main's graph made 15 objects and 15 heap allocations in 100 such frames; now none.
+
+## Addendum (2026-12-13). GPU query identity in Tracy
+
+A Vulkan query index is local to one frame slot's pool. Tracy identifies each
+pending timestamp by a 16-bit index in its queue context. Using the current
+pool capacity as the stride can collide when the pools grow independently.
+For example, slot 0's query 65 would reuse slot 1's query 1 while the latter
+still has capacity 64. Wrapping large indices also aliases outstanding pairs.
+
+Each slot gets `floor(65536 / slot_count)` consecutive ids per queue, independent
+of its pool's capacity. The graph opens a zone only when both of the pass's
+indices fit. It replays the same pairs from the pending pass list on readback,
+with the hardware's valid bit mask. Graphics frame markers are private to
+`frame_us`. Compute passes can start at index zero. Even passes beyond Tracy's
+range keep their Vulkan timings in the engine.
+
+An alternative is a queue-wide free list of individual ids. It would track each
+pair across readback and failed allocations. Fixed ranges need two integers per
+slot and no allocations. At two slots the graphics limit is 16,383 profiled
+passes per frame, far above the measured workload. Tests cover pool growth,
+the last pair, masking, frame markers and a slot recorded before attachment.
+See [ADR 0003](0003-profiling.md) for recording modes.
+
+**Recording check on ref-1.** With Tracy 0.14.1 on Windows, both 1,800-frame
+Sponza captures exported all 1,800 graph executions and GPU events. The profiler
+reported 1,802 frames including its own boundaries. On RTX / Radeon, the median
+of the last 1,680 frames was 204 / 244 µs for execution and 128 / 157 µs for
+command recording. Inside recording, pass callbacks accounted for 59 / 86 µs
+and emitting barriers 20 / 29 µs. The separate timestamp collection zone was
+2.5 / 73.8 µs including Tracy uploads. Measure the Radeon readback in a release
+build before changing its scheduling. See the [history](../perf/history.md).
+
+## Addendum (2026-12-14): transient heap alignment on reuse
+
+Transient heaps are sub-allocated from device memory pools, so a heap allocated for
+smaller-aligned images can start at a non-64 KiB offset (for example 768 on Radeon 2-CU
+for a `129 × 65` RGBA8 target). Previously, heap reuse checked only `heap.size >= heap_size`:
+when a subsequent frame introduced a resource requiring stricter alignment (such as a
+64 KiB-aligned `128 × 128` target), `vkBindImageMemory` failed with a misaligned offset.
+
+Both shared and per-slot transient heaps now check `Heap::fits(size, align)`
+(`size` and `allocation.offset().is_multiple_of(align)`). Replacing an under-aligned heap
+preserves at least the previous heap's size (`heap_target_size`) without applying extra
+headroom to an already rounded size, so alternating frame shapes settle without further
+reallocations. Covered by `graph::shared_heaps_follow_image_alignment_across_resizes`
+and `graph::physical::tests::alignment_replacement_keeps_previous_heap_size_without_overgrowing`
+on both RTX 4060 Ti and Radeon 2-CU.

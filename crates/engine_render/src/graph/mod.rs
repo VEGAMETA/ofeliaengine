@@ -1010,7 +1010,10 @@ impl<'g> FrameGraph<'g> {
                 )
             }?
         };
-        graph.records.build_barriers();
+        {
+            engine_profiler::zone!("render::graph::build_barriers");
+            graph.records.build_barriers();
+        }
 
         let slot = self.slot;
         let slot_count = graph.physical.slots();
@@ -1039,15 +1042,18 @@ impl<'g> FrameGraph<'g> {
         } = graph;
 
         // GPU times of the slot's previous frame, from both queues.
-        for t in timing.iter_mut().flatten() {
-            // SAFETY: the slot's previous frame is done (`begin`).
-            unsafe { t.collect(d, slot) };
+        {
+            engine_profiler::zone!("render::graph::collect_times");
+            for t in timing.iter_mut().flatten() {
+                // SAFETY: the slot's previous frame is done (`begin`).
+                unsafe { t.collect(d, slot) };
+            }
+            times.clear();
+            for t in timing.iter().flatten() {
+                times.extend_from_slice(t.times());
+            }
+            *frame_us = timing[0].as_ref().and_then(timing::Timing::frame_us);
         }
-        times.clear();
-        for t in timing.iter().flatten() {
-            times.extend_from_slice(t.times());
-        }
-        *frame_us = timing[0].as_ref().and_then(timing::Timing::frame_us);
 
         *frames_recorded += 1;
         let crumbs = breadcrumbs.get(slot);
@@ -1091,81 +1097,85 @@ impl<'g> FrameGraph<'g> {
             multi.segment_values.clear();
         }
 
-        let mut recorder = Recorder {
-            d,
-            utils: debug_utils.as_ref(),
-            records,
-            attachments,
-            textures,
-            physical: physical.current(),
-            callbacks,
-            scopes,
-            families,
-            image_scratch: vk_image_barriers,
-            buffer_scratch: vk_buffer_barriers,
-            colors: color_attachments,
-            timing,
-            crumbs,
-            slot,
-            recorded: 0,
-            stats: &mut stats,
-        };
-        let mut started = [false; 2];
-        for (index, segment) in records.segments.iter().enumerate() {
-            let queue = segment.queue;
-            let cmd = match multi.as_deref_mut() {
-                Some(multi) if index != last_graphics => multi.begin(d, slot, queue)?,
-                _ => self.cmd,
+        let recorded = {
+            engine_profiler::zone!("render::graph::record");
+            let mut recorder = Recorder {
+                d,
+                utils: debug_utils.as_ref(),
+                records,
+                attachments,
+                textures,
+                physical: physical.current(),
+                callbacks,
+                scopes,
+                families,
+                image_scratch: vk_image_barriers,
+                buffer_scratch: vk_buffer_barriers,
+                colors: color_attachments,
+                timing,
+                crumbs,
+                slot,
+                recorded: 0,
+                stats: &mut stats,
             };
-            if !started[queue.index()] {
-                started[queue.index()] = true;
-                if let Some(t) = &mut recorder.timing[queue.index()] {
-                    // SAFETY: the slot's previous frame is done; this is the queue's first
-                    // command buffer of the frame, outside a render pass.
-                    unsafe { t.reset(d, cmd, slot, queries[queue.index()]) };
-                    if queue == QueueKind::Graphics {
-                        // SAFETY: just reset.
-                        unsafe { t.frame_mark(d, cmd, slot, false) };
+            let mut started = [false; 2];
+            for (index, segment) in records.segments.iter().enumerate() {
+                let queue = segment.queue;
+                let cmd = match multi.as_deref_mut() {
+                    Some(multi) if index != last_graphics => multi.begin(d, slot, queue)?,
+                    _ => self.cmd,
+                };
+                if !started[queue.index()] {
+                    started[queue.index()] = true;
+                    if let Some(t) = &mut recorder.timing[queue.index()] {
+                        // SAFETY: the slot's previous frame is done; this is the queue's first
+                        // command buffer of the frame, outside a render pass.
+                        unsafe { t.reset(d, cmd, slot, queries[queue.index()]) };
+                        if queue == QueueKind::Graphics {
+                            // SAFETY: just reset.
+                            unsafe { t.frame_mark(d, cmd, slot, false) };
+                        }
+                    }
+                    if queue == QueueKind::Graphics && realized.shared_heap_bytes > 0 {
+                        // The transient heaps the slots share: this frame's uses of them come
+                        // after the previous frame's, which ran before on this queue. (Frames
+                        // hardly overlap there anyway: `flight`'s frame interval was the same
+                        // with this barrier on both GPUs.)
+                        let barrier = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .dst_access_mask(
+                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                            )];
+                        // SAFETY: recording outside a rendering scope.
+                        unsafe {
+                            d.cmd_pipeline_barrier2(
+                                cmd,
+                                &vk::DependencyInfo::default().memory_barriers(&barrier),
+                            );
+                        }
+                        recorder.stats.memory_barriers += 1;
                     }
                 }
-                if queue == QueueKind::Graphics && realized.shared_heap_bytes > 0 {
-                    // The transient heaps the slots share: this frame's uses of them come
-                    // after the previous frame's, which ran before on this queue. (Frames
-                    // hardly overlap there anyway: `flight`'s frame interval was the same
-                    // with this barrier on both GPUs.)
-                    let barrier = [vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .dst_access_mask(
-                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                        )];
-                    // SAFETY: recording outside a rendering scope.
-                    unsafe {
-                        d.cmd_pipeline_barrier2(
-                            cmd,
-                            &vk::DependencyInfo::default().memory_barriers(&barrier),
-                        );
+                recorder.segment(cmd, index);
+                if index == last_graphics {
+                    recorder.finals(cmd);
+                    if let Some(t) = &mut recorder.timing[0] {
+                        // SAFETY: recording on the graphics queue, after the reset.
+                        unsafe { t.frame_mark(d, cmd, slot, true) };
                     }
-                    recorder.stats.memory_barriers += 1;
+                } else {
+                    // SAFETY: begun by `MultiQueue::begin`, recorded above.
+                    unsafe { d.end_command_buffer(cmd) }
+                        .map_err(RhiError::vk("vkEndCommandBuffer"))?;
+                }
+                if let Some(multi) = multi.as_deref_mut() {
+                    multi.segment_cmds.push(cmd);
                 }
             }
-            recorder.segment(cmd, index);
-            if index == last_graphics {
-                recorder.finals(cmd);
-                if let Some(t) = &mut recorder.timing[0] {
-                    // SAFETY: recording on the graphics queue, after the reset.
-                    unsafe { t.frame_mark(d, cmd, slot, true) };
-                }
-            } else {
-                // SAFETY: begun by `MultiQueue::begin`, recorded above.
-                unsafe { d.end_command_buffer(cmd) }.map_err(RhiError::vk("vkEndCommandBuffer"))?;
-            }
-            if let Some(multi) = multi.as_deref_mut() {
-                multi.segment_cmds.push(cmd);
-            }
-        }
-        let recorded = recorder.recorded;
+            recorder.recorded
+        };
         if let Some(track) = crumbs {
             track.end_frame(recorded);
         }
@@ -1173,6 +1183,7 @@ impl<'g> FrameGraph<'g> {
         // Submit every segment but the caller's, in order; each signals its queue's
         // timeline and waits for the segment of the other queue it depends on.
         if let Some(multi) = multi {
+            engine_profiler::zone!("render::graph::submit_segments");
             for (index, segment) in records.segments.iter().enumerate() {
                 let q = segment.queue.index();
                 let waits = [vk::SemaphoreSubmitInfo::default()
@@ -1609,6 +1620,7 @@ impl Recorder<'_> {
             );
         }
         if let Some(callback) = self.callbacks[index] {
+            engine_profiler::zone!("render::graph::callback");
             let mut ctx = PassContext {
                 cmd,
                 device: d,
@@ -1690,6 +1702,7 @@ fn record_barriers(
     if barriers.is_empty() && buffer_barriers.is_empty() && memory.is_empty() {
         return;
     }
+    engine_profiler::zone!("render::graph::emit_barriers");
     scratch.clear();
     scratch.extend(barriers.iter().map(|b| {
         let desc = &textures[b.resource as usize];
