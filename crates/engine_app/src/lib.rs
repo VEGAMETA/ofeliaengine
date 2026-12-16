@@ -105,6 +105,7 @@ pub use blockout::{
 };
 /// Networking's replication (ADR 0074): the schema, `Replicated`, lag compensation.
 pub use engine_net as netcode;
+pub use engine_physics2d::Physics2dStats;
 pub use engine_platform::display::DisplayInfo;
 pub use engine_render::post::OutputLevels;
 pub use engine_rhi::OutputColor;
@@ -132,7 +133,10 @@ pub use physics2d::{
     Body2d, Collider2d, ColliderOutline2d, ColliderShape2d, Motion2d, ScenePhysics2d,
     SensorEvent2d, SensorEvents2d,
 };
-pub use player::{AppError, MAX_UI_CANVASES, Player, Presentation, SceneInfo, Setup, UiLayer};
+pub use player::{
+    AppError, MAX_UI_CANVASES, Player, Presentation, SCOPE_GAME_WINDOW, SCOPE_MAIN_VIEW,
+    SCOPE_PREVIEWS, SCOPE_UI_OVERLAY, SceneInfo, Setup, UiLayer,
+};
 /// Previews the player draws (ADR 0112): an asset's parts alone, read back.
 pub use previews::{
     MAX_NODE_TILES, ModelPreview, NODE_COLUMNS, NODE_TILE, NodePreviewRequest, NodePreviews,

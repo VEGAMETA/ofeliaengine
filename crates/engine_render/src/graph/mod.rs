@@ -448,6 +448,11 @@ impl PassContext<'_> {
     }
 }
 
+/// Bit 31 reserved for engine/system render-graph scope IDs (e.g. main viewport,
+/// previews, UI/overlay). [`crate::viewport::ViewportId::raw`] clears this bit so system
+/// scopes can never collide with dynamic viewports.
+pub const SYSTEM_SCOPE_BIT: u32 = 1 << 31;
+
 /// The persistent render graph: per-frame bookkeeping, the transient heaps and the Vulkan
 /// objects of transient resources, reused across frames. Drop it (after the device is
 /// idle) with [`RenderGraph::destroy`] before the device.
@@ -472,6 +477,14 @@ pub struct RenderGraph {
     timing: [Option<timing::Timing>; 2],
     times: Vec<PassTime>,
     frame_us: Option<f32>,
+    /// The `Frame::number` of the completed frame whose times are in `times`/`frame_us`.
+    times_frame: Option<u64>,
+    /// Scope labels of that same completed frame (reused across readbacks).
+    times_scopes: Vec<ScopeRecord>,
+    /// Per frame slot: the `Frame::number` and scope labels last recorded into that slot,
+    /// published when the slot finishes on the GPU and its timestamps are read back.
+    slot_frames: Vec<Option<u64>>,
+    slot_scopes: Vec<Vec<ScopeRecord>>,
     /// The graphics and async compute queues (the async compute queue only if the device
     /// has one), and their families.
     queues: [Option<Queue>; 2],
@@ -493,9 +506,21 @@ pub struct RenderGraph {
 
 /// A named group of passes (a viewport, a subsystem): labelled in captures, attributed in
 /// GPU timings.
+#[derive(Clone, Copy)]
 struct ScopeRecord {
     id: u32,
     label: [u8; 64],
+}
+
+impl ScopeRecord {
+    fn label_str(&self) -> &str {
+        let len = self
+            .label
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.label.len());
+        core::str::from_utf8(&self.label[..len]).unwrap_or("")
+    }
 }
 
 /// What frames on two queues need: per frame slot and queue a command pool with its
@@ -698,6 +723,10 @@ impl RenderGraph {
             ],
             times: Vec::new(),
             frame_us: None,
+            times_frame: None,
+            times_scopes: Vec::new(),
+            slot_frames: vec![None; slots],
+            slot_scopes: (0..slots).map(|_| Vec::new()).collect(),
             queues: [Some(device.graphics), compute],
             families,
             async_compute: async_compute_default(device),
@@ -717,7 +746,9 @@ impl RenderGraph {
     /// frame that last used the same slot, so its transient resources can be reused.
     pub fn begin<'g>(&'g mut self, frame: &engine_rhi::Frame) -> FrameGraph<'g> {
         // SAFETY: `Frames::begin` waited for the slot's previous submission.
-        unsafe { self.begin_slot(frame.slot(), frame.cmd) }
+        let mut fg = unsafe { self.begin_slot(frame.slot(), frame.cmd) };
+        fg.frame_number = Some(frame.number);
+        fg
     }
 
     /// Like [`Self::begin`] for callers that manage frames themselves (tests, tools).
@@ -744,6 +775,7 @@ impl RenderGraph {
         FrameGraph {
             slot: slot % self.physical.slots(),
             cmd,
+            frame_number: None,
             present_id: None,
             graph: self,
         }
@@ -801,6 +833,27 @@ impl RenderGraph {
         self.frame_us
     }
 
+    /// The `Frame::number` of the completed frame whose GPU times are currently exposed by
+    /// [`Self::gpu_pass_times`] and [`Self::gpu_frame_time`]. `None` before a timed frame
+    /// completes or when the frame was recorded via [`Self::begin_slot`] without setting a
+    /// frame number.
+    pub fn gpu_times_frame(&self) -> Option<u64> {
+        self.times_frame
+    }
+
+    /// The label of scope `id` from the same completed frame as [`Self::gpu_pass_times`].
+    pub fn gpu_scope_label(&self, id: u32) -> Option<&str> {
+        self.times_scopes
+            .iter()
+            .find(|s| s.id == id)
+            .map(ScopeRecord::label_str)
+    }
+
+    /// Every `(id, label)` scope declared in the completed frame of [`Self::gpu_pass_times`].
+    pub fn gpu_scopes(&self) -> impl Iterator<Item = (u32, &str)> + '_ {
+        self.times_scopes.iter().map(|s| (s.id, s.label_str()))
+    }
+
     /// How far the GPU got in the frame last recorded into `slot`, from the breadcrumbs:
     /// the index (among the passes recorded, culled ones not counted) of the last pass it
     /// started and of the last it finished. `None` without breadcrumbs.
@@ -836,6 +889,8 @@ pub struct FrameGraph<'g> {
     graph: &'g mut RenderGraph,
     slot: usize,
     cmd: vk::CommandBuffer,
+    /// Caller's frame number (`Frame::number`), carried through to timestamp readback.
+    frame_number: Option<u64>,
     /// The present id the graph's own submissions carry ([`Self::tag_submissions`]).
     present_id: Option<u64>,
 }
@@ -860,6 +915,13 @@ impl<'g> FrameGraph<'g> {
     /// (`None` unless that extension is on).
     pub fn tag_submissions(&mut self, present_id: Option<u64>) {
         self.present_id = present_id;
+    }
+
+    /// Associates a caller-chosen frame number with this frame so [`RenderGraph::gpu_times_frame`]
+    /// reports it when this slot's timestamps are read back. [`RenderGraph::begin`] sets this
+    /// automatically from `Frame::number`.
+    pub fn set_frame_number(&mut self, number: u64) {
+        self.frame_number = Some(number);
     }
 
     /// A number no other frame of any graph has (never 0): owners of persistent resources
@@ -948,7 +1010,10 @@ impl<'g> FrameGraph<'g> {
     /// previous one.
     pub fn begin_scope(&mut self, id: u32, label: &str) {
         let mut bytes = [0u8; 64];
-        let len = label.len().min(63);
+        let mut len = label.len().min(63);
+        while len > 0 && !label.is_char_boundary(len) {
+            len -= 1;
+        }
         bytes[..len].copy_from_slice(&label.as_bytes()[..len]);
         self.graph.scopes.push(ScopeRecord { id, label: bytes });
         self.graph.current_scope = (self.graph.scopes.len() - 1) as u32;
@@ -1051,6 +1116,10 @@ impl<'g> FrameGraph<'g> {
             timing,
             times,
             frame_us,
+            times_frame,
+            times_scopes,
+            slot_frames,
+            slot_scopes,
             queues,
             families,
             multi_queue,
@@ -1073,6 +1142,14 @@ impl<'g> FrameGraph<'g> {
                 times.extend_from_slice(t.times());
             }
             *frame_us = timing[0].as_ref().and_then(timing::Timing::frame_us);
+            if !times.is_empty() || frame_us.is_some() {
+                *times_frame = slot_frames[slot];
+                times_scopes.clear();
+                times_scopes.extend_from_slice(&slot_scopes[slot]);
+            } else {
+                *times_frame = None;
+                times_scopes.clear();
+            }
         }
 
         *frames_recorded += 1;
@@ -1284,6 +1361,9 @@ impl<'g> FrameGraph<'g> {
                 stats.submits += 1;
             }
         }
+        slot_frames[slot] = self.frame_number;
+        slot_scopes[slot].clear();
+        slot_scopes[slot].extend_from_slice(scopes);
         *graph_stats = stats;
         Ok(())
     }
@@ -1915,5 +1995,160 @@ mod label_policy_tests {
         assert!(pass_labels_policy(true, Some("on"), false, false, false));
         assert!(!pass_labels_policy(true, Some("0"), true, true, true));
         assert!(!pass_labels_policy(true, Some("off"), true, true, true));
+    }
+
+    #[test]
+    fn scope_record_handles_ascii_and_utf8_truncation() {
+        use super::{SYSTEM_SCOPE_BIT, ScopeRecord};
+
+        let make = |id: u32, label: &str| {
+            let mut bytes = [0u8; 64];
+            let mut len = label.len().min(63);
+            while len > 0 && !label.is_char_boundary(len) {
+                len -= 1;
+            }
+            bytes[..len].copy_from_slice(&label.as_bytes()[..len]);
+            ScopeRecord { id, label: bytes }
+        };
+
+        let plain = make(SYSTEM_SCOPE_BIT | 1, "Main Viewport");
+        assert_eq!(plain.label_str(), "Main Viewport");
+        assert_ne!(plain.id & SYSTEM_SCOPE_BIT, 0);
+
+        // 32 two-byte UTF-8 characters = 64 bytes -> truncates cleanly at 62 bytes (31 chars).
+        let long_utf8 = "é".repeat(32);
+        let truncated = make(SYSTEM_SCOPE_BIT | 2, &long_utf8);
+        assert_eq!(truncated.label_str().chars().count(), 31);
+        assert!(truncated.label_str().len() <= 63);
+    }
+
+    #[test]
+    fn gpu_times_frame_and_scope_labels_match_completed_slot() {
+        use super::{Access, RenderGraph, SYSTEM_SCOPE_BIT, TextureDesc};
+        use engine_rhi::ash::vk;
+        use engine_rhi::{AdapterPreference, Allocator, Device, Frames, Instance, InstanceDesc};
+
+        let required = std::env::var("ENGINE_REQUIRE_GPU").is_ok_and(|v| v == "1");
+        let setup = (|| -> Result<(Instance, Device), engine_rhi::RhiError> {
+            let instance = Instance::new(&InstanceDesc {
+                app_name: String::from("graph scope frame test"),
+                validation: false,
+                debug_utils: false,
+                surface: false,
+                headless_surface: false,
+                sync_validation: false,
+            })?;
+            let preference =
+                AdapterPreference::from_env().unwrap_or(AdapterPreference::HighPerformance);
+            let adapter = instance.select_adapter(&preference)?;
+            let device = Device::new(&instance, &adapter)?;
+            Ok((instance, device))
+        })();
+        let (_instance, device) = match setup {
+            Ok(pair) => pair,
+            Err(_) if !required => return,
+            Err(e) => panic!("GPU required: {e}"),
+        };
+
+        let mut allocator = Allocator::new(&device);
+        let mut frames = Frames::new(&device, device.graphics.family, 2).unwrap();
+        let mut graph = RenderGraph::new(&device, 2);
+
+        const SCOPE_A: u32 = SYSTEM_SCOPE_BIT | 10;
+        const SCOPE_B: u32 = SYSTEM_SCOPE_BIT | 20;
+
+        let mut observed = Vec::new();
+        for _ in 0..4 {
+            let frame = frames.begin().unwrap();
+            let frame_num = frame.number;
+            let mut fg = graph.begin(&frame);
+            let tex = fg.create_texture(
+                "scratch",
+                TextureDesc::new_2d(vk::Format::R8G8B8A8_UNORM, 16, 16),
+            );
+            fg.begin_scope(SCOPE_A, "Main Viewport");
+            fg.add_pass("clear_a")
+                .write(tex, Access::TransferWrite)
+                .side_effects()
+                .execute(move |ctx| {
+                    let range = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    // SAFETY: image is in TRANSFER_DST_OPTIMAL.
+                    unsafe {
+                        ctx.device.cmd_clear_color_image(
+                            ctx.cmd,
+                            ctx.image(tex),
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &vk::ClearColorValue::default(),
+                            &[range],
+                        );
+                    }
+                });
+            fg.end_scope();
+            fg.begin_scope(SCOPE_B, "UI & Overlay");
+            fg.add_pass("clear_b")
+                .write(tex, Access::TransferWrite)
+                .side_effects()
+                .execute(move |ctx| {
+                    let range = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    // SAFETY: image is in TRANSFER_DST_OPTIMAL.
+                    unsafe {
+                        ctx.device.cmd_clear_color_image(
+                            ctx.cmd,
+                            ctx.image(tex),
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &vk::ClearColorValue::default(),
+                            &[range],
+                        );
+                    }
+                });
+            fg.end_scope();
+            fg.execute(&mut allocator).unwrap();
+
+            if let Some(read_frame) = graph.gpu_times_frame() {
+                assert_eq!(read_frame + 2, frame_num);
+                assert_eq!(graph.gpu_scope_label(SCOPE_A), Some("Main Viewport"));
+                assert_eq!(graph.gpu_scope_label(SCOPE_B), Some("UI & Overlay"));
+                assert_eq!(graph.gpu_scope_label(SCOPE_B + 1), None);
+                let passes = graph.gpu_pass_times();
+                assert!(
+                    passes
+                        .iter()
+                        .any(|p| p.name == "clear_a" && p.scope == Some(SCOPE_A))
+                );
+                assert!(
+                    passes
+                        .iter()
+                        .any(|p| p.name == "clear_b" && p.scope == Some(SCOPE_B))
+                );
+                assert!(graph.gpu_frame_time().is_some());
+                observed.push(read_frame);
+            }
+            frames.submit(device.graphics, frame, false, None).unwrap();
+        }
+        device.wait_idle().unwrap();
+        // SAFETY: device is idle.
+        unsafe { graph.destroy(&mut allocator, None) };
+        drop(frames);
+        drop(allocator);
+
+        if device
+            .adapter()
+            .queue_family(device.graphics.family)
+            .is_some_and(|q| q.timestamp_valid_bits > 0)
+        {
+            assert_eq!(observed, [1, 2]);
+        }
     }
 }

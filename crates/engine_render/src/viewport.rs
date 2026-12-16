@@ -36,8 +36,11 @@ pub struct ViewportId {
 
 impl ViewportId {
     /// A number unique among live viewports: the graph scope id of its passes.
+    ///
+    /// Bit 31 is always clear, keeping dynamic viewport ids disjoint from
+    /// [`crate::graph::SYSTEM_SCOPE_BIT`].
     pub fn raw(self) -> u32 {
-        (u32::from(self.generation) << 16) | u32::from(self.index)
+        ((u32::from(self.generation) & 0x7FFF) << 16) | u32::from(self.index)
     }
 }
 
@@ -279,7 +282,7 @@ impl Viewports {
             bindless.remove_sampled_image(texture.sampled_index, frame_number);
             self.retired.push((frame_number, texture));
         }
-        slot.generation = slot.generation.wrapping_add(1);
+        slot.generation = slot.generation.wrapping_add(1) & 0x7FFF;
     }
 
     fn get(&self, id: ViewportId) -> Option<&ViewportState> {
@@ -888,5 +891,19 @@ mod tests {
         let mut requested = state(UpdateMode::Disabled, true);
         requested.update_requested = true;
         assert!(Viewports::is_due(&requested, 1));
+    }
+
+    #[test]
+    fn viewport_id_raw_keeps_system_scope_bit_clear() {
+        for generation in [0u16, 1, 0x7FFF, 0x8000, 0xFFFF] {
+            for index in [0u16, 1, u16::MAX] {
+                let id = ViewportId { index, generation };
+                assert_eq!(
+                    id.raw() & crate::graph::SYSTEM_SCOPE_BIT,
+                    0,
+                    "viewport raw id must never collide with SYSTEM_SCOPE_BIT"
+                );
+            }
+        }
     }
 }
