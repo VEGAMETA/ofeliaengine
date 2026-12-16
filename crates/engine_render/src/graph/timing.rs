@@ -2,11 +2,15 @@
 //! Tracy GPU zones), on each queue the graph uses, and the frame's GPU time end to end.
 //!
 //! Each queue has a timestamp query pool per frame slot. Every needed pass is bracketed by
-//! two timestamps; when the slot comes around again (its previous frame has finished), the
-//! results are read without waiting, turned into per-pass GPU times and, in profiling
-//! builds, uploaded to Tracy as GPU zones. On the graphics queue two more timestamps open
-//! and close the graph's frame: with async compute, passes overlap, and only the frame's
-//! own span tells what the overlap saved.
+//! two timestamps; at the end of each queue's last command buffer of the frame,
+//! `vkCmdCopyQueryPoolResults` copies the written 64-bit timestamps (with availability) into
+//! a persistent host-visible, host-coherent readback buffer for that slot. When the slot
+//! comes around again (its previous frame has finished), `collect` reads the mapped slice
+//! directly without calling `vkGetQueryPoolResults` (which costs ~73 µs per frame on AMD's
+//! Windows driver). If the readback buffer cannot be allocated or
+//! `ENGINE_GRAPH_COPY_QUERIES=0` is set, `collect` falls back to `vkGetQueryPoolResults`.
+//! On the graphics queue two more timestamps open and close the graph's frame: with async
+//! compute, passes overlap, and only the frame's own span tells what the overlap saved.
 //!
 //! A pass's opening timestamp is taken at the top of the pipe: with no barrier before the
 //! pass, the GPU writes it while the previous pass still runs, and the span to the closing
@@ -89,11 +93,16 @@ impl TracyQueries {
     }
 }
 
-#[derive(Default)]
 struct SlotQueries {
     trace: TracyQueries,
     pool: vk::QueryPool,
     capacity: u32,
+    readback_buffer: vk::Buffer,
+    readback_memory: vk::DeviceMemory,
+    readback_ptr: *mut u64,
+    readback_capacity: u32,
+    /// Whether the last frame on this slot recorded `vkCmdCopyQueryPoolResults`.
+    copied: bool,
     /// Passes recorded in this slot's last frame: name, scope and first query index.
     pending: Vec<(&'static str, Option<u32>, u32)>,
     /// The queries opening and closing the frame, if written.
@@ -102,15 +111,45 @@ struct SlotQueries {
     written: u32,
 }
 
+impl Default for SlotQueries {
+    fn default() -> Self {
+        Self {
+            trace: TracyQueries::default(),
+            pool: vk::QueryPool::null(),
+            capacity: 0,
+            readback_buffer: vk::Buffer::null(),
+            readback_memory: vk::DeviceMemory::null(),
+            readback_ptr: core::ptr::null_mut(),
+            readback_capacity: 0,
+            copied: false,
+            pending: Vec::new(),
+            frame: [None; 2],
+            written: 0,
+        }
+    }
+}
+
 pub(crate) struct Timing {
     queue: QueueKind,
     slots: Vec<SlotQueries>,
     period_ns: f32,
     valid_mask: u64,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    /// Copy query results into a mapped host-coherent buffer on the GPU instead of calling
+    /// `vkGetQueryPoolResults` on the host. Defaults to `true`; `ENGINE_GRAPH_COPY_QUERIES=0`
+    /// forces the legacy host readback, and allocation failure falls back automatically.
+    copy_readback: bool,
     results: Vec<u64>,
     times: Vec<PassTime>,
     frame_us: Option<f32>,
     tracy: Option<engine_profiler::GpuContext>,
+}
+
+fn copy_readback_default() -> bool {
+    !matches!(
+        std::env::var("ENGINE_GRAPH_COPY_QUERIES").as_deref(),
+        Ok("0" | "off" | "false")
+    )
 }
 
 impl Timing {
@@ -153,6 +192,8 @@ impl Timing {
             slots: (0..slots).map(|_| SlotQueries::default()).collect(),
             period_ns,
             valid_mask,
+            memory: adapter.memory,
+            copy_readback: copy_readback_default(),
             results: Vec::new(),
             times: Vec::new(),
             frame_us: None,
@@ -200,18 +241,36 @@ impl Timing {
         self.frame_us = None;
         if state.written > 0 && !state.pool.is_null() {
             self.results.clear();
-            self.results.resize(state.written as usize, 0);
-            // SAFETY: the queries were written by a finished frame; no WAIT flag, so a
-            // query that is somehow not ready yields NOT_READY instead of blocking.
-            let read = unsafe {
-                device.get_query_pool_results(
-                    state.pool,
-                    0,
-                    &mut self.results,
-                    vk::QueryResultFlags::TYPE_64,
-                )
+            let ready = if state.copied && !state.readback_ptr.is_null() {
+                let count = state.written as usize;
+                // SAFETY: `readback_ptr` maps `readback_capacity * 2` u64s of host-coherent
+                // memory, `count <= readback_capacity`, and the slot's previous frame finished
+                // on the GPU (fence/timeline completion makes device writes host-visible).
+                let words = unsafe { core::slice::from_raw_parts(state.readback_ptr, count * 2) };
+                let mut all_avail = true;
+                for pair in words.chunks_exact(2) {
+                    if pair[1] == 0 {
+                        all_avail = false;
+                        break;
+                    }
+                    self.results.push(pair[0]);
+                }
+                all_avail
+            } else {
+                self.results.resize(state.written as usize, 0);
+                // SAFETY: the queries were written by a finished frame; no WAIT flag, so a
+                // query that is somehow not ready yields NOT_READY instead of blocking.
+                unsafe {
+                    device.get_query_pool_results(
+                        state.pool,
+                        0,
+                        &mut self.results,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                }
+                .is_ok()
             };
-            if read.is_ok() {
+            if ready {
                 let state = &self.slots[slot];
                 // Passes in the order they were recorded on this queue.
                 let mut previous_end: Option<u64> = None;
@@ -253,6 +312,7 @@ impl Timing {
             }
         }
         let state = &mut self.slots[slot];
+        state.copied = false;
         state.pending.clear();
         state.frame = [None; 2];
         state.written = 0;
@@ -274,6 +334,7 @@ impl Timing {
     ) {
         let slots = self.slots.len();
         let state = &mut self.slots[slot];
+        state.copied = false;
         if engine_profiler::ENABLED {
             state.trace = if self
                 .tracy
@@ -311,10 +372,84 @@ impl Timing {
                 }
             }
         }
+        if self.copy_readback && state.capacity > 0 {
+            if state.readback_capacity < state.capacity {
+                // SAFETY: `slot`'s previous frame has finished on the GPU.
+                unsafe { destroy_readback(device, state) };
+                // SAFETY: `device` matches `self.memory`; plain buffer creation with fallback.
+                let readback = unsafe { create_readback(device, &self.memory, state.capacity) };
+                if let Some((buf, mem, ptr)) = readback {
+                    state.readback_buffer = buf;
+                    state.readback_memory = mem;
+                    state.readback_ptr = ptr;
+                    state.readback_capacity = state.capacity;
+                } else {
+                    // Fall back to `vkGetQueryPoolResults` rather than retrying every frame.
+                    self.copy_readback = false;
+                }
+            }
+            if self.copy_readback && !state.readback_ptr.is_null() && queries > 0 {
+                let count = (queries as usize).min(state.readback_capacity as usize);
+                // SAFETY: `slot`'s previous frame has finished; zero availability slots so
+                // an unsubmitted command buffer (such as benchmarks) reads as not ready.
+                unsafe {
+                    let words = core::slice::from_raw_parts_mut(state.readback_ptr, count * 2);
+                    for i in 0..count {
+                        words[i * 2 + 1] = 0;
+                    }
+                }
+            }
+        }
         if queries > 0 {
             // SAFETY: recording, outside a render pass (caller).
             unsafe { device.cmd_reset_query_pool(cmd, state.pool, 0, queries) };
         }
+    }
+
+    /// Copies the frame's written queries into the slot's mapped readback buffer when
+    /// copy-based readback is active. Call once at the end of the queue's last command
+    /// buffer of the frame, outside any render pass.
+    ///
+    /// # Safety
+    ///
+    /// `cmd` is recording on this queue outside a render pass, after every timestamp of
+    /// `slot` for this frame.
+    pub(crate) unsafe fn finish(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+    ) {
+        if !self.copy_readback {
+            return;
+        }
+        let state = &mut self.slots[slot];
+        if state.written == 0
+            || state.pool.is_null()
+            || state.readback_buffer.is_null()
+            || state.written > state.readback_capacity
+        {
+            return;
+        }
+        // SAFETY: `0..state.written` were reset and written in this frame; the readback
+        // buffer holds `readback_capacity * 16` bytes (timestamp + availability per query).
+        // Fence / timeline completion before `collect` makes device writes visible to the
+        // host on host-coherent memory (Vulkan 1.3 §7.2), so no `HOST_READ` barrier is needed.
+        unsafe {
+            device.cmd_copy_query_pool_results(
+                cmd,
+                state.pool,
+                0,
+                state.written,
+                state.readback_buffer,
+                0,
+                16,
+                vk::QueryResultFlags::TYPE_64
+                    | vk::QueryResultFlags::WAIT
+                    | vk::QueryResultFlags::WITH_AVAILABILITY,
+            );
+        }
+        state.copied = true;
     }
 
     /// Records the timestamp opening (`end == false`) or closing the frame.
@@ -429,6 +564,8 @@ impl Timing {
     /// The GPU no longer uses them.
     pub(crate) unsafe fn destroy(&mut self, device: &ash::Device) {
         for slot in &mut self.slots {
+            // SAFETY: guaranteed by the caller.
+            unsafe { destroy_readback(device, slot) };
             if !slot.pool.is_null() {
                 // SAFETY: guaranteed by the caller.
                 unsafe { device.destroy_query_pool(slot.pool, None) };
@@ -436,6 +573,90 @@ impl Timing {
                 slot.capacity = 0;
             }
         }
+    }
+}
+
+/// Allocates a tiny persistent host-visible, host-coherent (cached when available) buffer
+/// for `capacity` `(timestamp, availability)` pairs (`capacity * 16` bytes).
+///
+/// # Safety
+///
+/// `device` is a live Vulkan device matching `memory_properties`.
+unsafe fn create_readback(
+    device: &ash::Device,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    capacity: u32,
+) -> Option<(vk::Buffer, vk::DeviceMemory, *mut u64)> {
+    let size = u64::from(capacity) * 16;
+    // SAFETY: plain buffer creation and persistent host-coherent mapping.
+    unsafe {
+        let buffer = device
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+            .ok()?;
+        let req = device.get_buffer_memory_requirements(buffer);
+        let coherent =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let cached = coherent | vk::MemoryPropertyFlags::HOST_CACHED;
+        let find = |want: vk::MemoryPropertyFlags| {
+            (0..memory_properties.memory_type_count).find(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && memory_properties.memory_types[i as usize]
+                        .property_flags
+                        .contains(want)
+            })
+        };
+        let Some(type_index) = find(cached).or_else(|| find(coherent)) else {
+            device.destroy_buffer(buffer, None);
+            return None;
+        };
+        let Ok(memory) = device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(type_index),
+            None,
+        ) else {
+            device.destroy_buffer(buffer, None);
+            return None;
+        };
+        let ptr = device
+            .bind_buffer_memory(buffer, memory, 0)
+            .and_then(|()| {
+                device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            })
+            .ok();
+        let Some(ptr) = ptr else {
+            device.free_memory(memory, None);
+            device.destroy_buffer(buffer, None);
+            return None;
+        };
+        core::ptr::write_bytes(ptr.cast::<u8>(), 0, size as usize);
+        Some((buffer, memory, ptr.cast::<u64>()))
+    }
+}
+
+/// # Safety
+///
+/// The GPU no longer uses `slot`'s readback buffer.
+unsafe fn destroy_readback(device: &ash::Device, slot: &mut SlotQueries) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if !slot.readback_buffer.is_null() {
+            device.destroy_buffer(slot.readback_buffer, None);
+            slot.readback_buffer = vk::Buffer::null();
+        }
+        if !slot.readback_memory.is_null() {
+            device.free_memory(slot.readback_memory, None);
+            slot.readback_memory = vk::DeviceMemory::null();
+        }
+        slot.readback_ptr = core::ptr::null_mut();
+        slot.readback_capacity = 0;
+        slot.copied = false;
     }
 }
 
