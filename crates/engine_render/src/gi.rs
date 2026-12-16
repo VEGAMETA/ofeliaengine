@@ -6,7 +6,7 @@
 //! are traced again every frame, in turn, and blended in with [`GiSettings::hysteresis`]
 //! (part of them in a box around the camera, which follows it first), so the light
 //! follows the scene (ADR 0089). A pixel's diffuse light
-//! comes from the eight probes around its surface ([`ProbeGi::add_resolve_pass`]), with
+//! comes from the eight probes around its surface ([`GiFrame::add_resolve_pass`]), with
 //! Chebyshev visibility against their distances so light does not pass through walls.
 //!
 //! - **Updates** (`gi.slang`): each probe casts [`GiSettings::rays`] rays (spherical
@@ -459,7 +459,7 @@ fn rotation(serial: u64) -> [[f32; 4]; 3] {
 
 impl ProbeGi {
     /// Makes the volume's maps and buffers; nothing is traced before
-    /// [`Self::add_update_passes`]. Fails on a device without ray queries.
+    /// [`GiFrame::add_update_passes`]. Fails on a device without ray queries.
     pub fn new(
         device: &Device,
         allocator: &mut Allocator,
