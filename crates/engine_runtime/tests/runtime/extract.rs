@@ -816,3 +816,125 @@ fn the_callers_extraction_follows_each_ticks() {
     );
     assert_eq!(driven, 1, "once, after the frame's extraction");
 }
+
+#[test]
+fn gpu_motion_settles_stopped_movers_across_steady_swap_removal_and_edits() {
+    #[derive(Default)]
+    struct GpuMotionSink {
+        next: u32,
+        live: HashMap<u32, (SceneInstance, bool)>,
+        settled: Vec<u32>,
+    }
+
+    impl SceneSink for GpuMotionSink {
+        type Id = u32;
+        fn insert(&mut self, instance: SceneInstance) -> u32 {
+            self.next += 1;
+            self.live.insert(self.next, (instance, false));
+            self.next
+        }
+        fn remove(&mut self, id: u32) -> bool {
+            self.live.remove(&id).is_some()
+        }
+        fn set_transform(&mut self, id: u32, world_from_object: &Mat4) -> bool {
+            if let Some((inst, moving)) = self.live.get_mut(&id) {
+                inst.world_from_object = *world_from_object;
+                if *moving {
+                    *moving = false;
+                    self.settled.push(id);
+                }
+                return true;
+            }
+            false
+        }
+        fn set_mesh(&mut self, id: u32, mesh: MeshId) {
+            if let Some((inst, _)) = self.live.get_mut(&id) {
+                inst.mesh = mesh;
+            }
+        }
+        fn set_material(&mut self, id: u32, material: MaterialId) {
+            if let Some((inst, _)) = self.live.get_mut(&id) {
+                inst.material = material;
+            }
+        }
+        fn interpolates(&self) -> bool {
+            true
+        }
+        fn step_motion(&mut self, id: u32, to: &Affine3A) -> bool {
+            if let Some((inst, moving)) = self.live.get_mut(&id) {
+                inst.world_from_object = Mat4::from(*to);
+                *moving = true;
+                return true;
+            }
+            false
+        }
+    }
+
+    let mut w = World::new();
+    let mut p = TransformPropagation::new(&mut w);
+    let mut x = RenderExtract::<u32>::new(&mut w, true);
+    let mut s = GpuMotionSink::default();
+
+    let a = renderable(&mut w, 0.0);
+    let b = renderable(&mut w, 10.0);
+    let c = renderable(&mut w, 20.0);
+    let d = renderable(&mut w, 30.0);
+    p.run(&mut w);
+    x.sync(&mut w, &mut s);
+    let (id_a, id_b, id_c, id_d) = (
+        x.instance(a).unwrap(),
+        x.instance(b).unwrap(),
+        x.instance(c).unwrap(),
+        x.instance(d).unwrap(),
+    );
+
+    // Tick 1: a and b move.
+    w.get_mut::<Transform>(a).unwrap().translation.x += 1.0;
+    w.get_mut::<Transform>(b).unwrap().translation.x += 1.0;
+    p.run(&mut w);
+    x.sync(&mut w, &mut s);
+    assert_eq!(x.moving(), 2);
+    assert!(s.settled.is_empty());
+
+    // Tick 2 (steady-state fast path): exact same set {a, b} moves again.
+    w.get_mut::<Transform>(a).unwrap().translation.x += 1.0;
+    w.get_mut::<Transform>(b).unwrap().translation.x += 1.0;
+    p.run(&mut w);
+    x.sync(&mut w, &mut s);
+    assert_eq!(x.moving(), 2);
+    assert!(s.settled.is_empty());
+    assert!(s.live[&id_a].1 && s.live[&id_b].1);
+
+    // Tick 3 (swap with same total count): a stops, b keeps moving, c starts moving.
+    w.get_mut::<Transform>(b).unwrap().translation.x += 1.0;
+    w.get_mut::<Transform>(c).unwrap().translation.x += 1.0;
+    p.run(&mut w);
+    x.sync(&mut w, &mut s);
+    assert_eq!(x.moving(), 2);
+    assert_eq!(s.settled, [id_a], "a stopped and must be settled");
+    assert!(!s.live[&id_a].1 && s.live[&id_b].1 && s.live[&id_c].1);
+    s.settled.clear();
+
+    // Tick 4 (slow path material edit while moving + despawn of moving entity):
+    // b edits material and keeps moving; c is despawned; d starts moving.
+    w.get_mut::<Transform>(b).unwrap().translation.x += 1.0;
+    w.get_mut::<MeshRenderer>(b).unwrap().material = material(7);
+    w.despawn(c);
+    w.get_mut::<Transform>(d).unwrap().translation.x += 1.0;
+    p.run(&mut w);
+    x.sync(&mut w, &mut s);
+    assert_eq!(x.moving(), 2);
+    assert!(s.settled.is_empty());
+    assert!(!s.live.contains_key(&id_c));
+    assert!(s.live[&id_b].1 && s.live[&id_d].1);
+
+    // Tick 5 (slow path material edit + stop): b edits material and stops; d is hidden.
+    w.get_mut::<MeshRenderer>(b).unwrap().material = material(8);
+    w.get_mut::<MeshRenderer>(d).unwrap().visible = 0;
+    p.run(&mut w);
+    x.sync(&mut w, &mut s);
+    assert_eq!(x.moving(), 0);
+    assert_eq!(s.settled, [id_b], "b edited material and stopped");
+    assert!(!s.live[&id_b].1);
+    assert!(!s.live.contains_key(&id_d));
+}
