@@ -799,11 +799,93 @@ struct LiveFolder {
     everything: Option<Instant>,
 }
 
+/// Per-bus DSP load in [`AudioProfile`], over one profiling interval.
+///
+/// `own_ns` and `effects_ns` are disjoint; `total_ns == own_ns + effects_ns`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BusAudioProfile {
+    /// Bus name (`master`, `music`, `sfx`, `reverb`, ...).
+    pub name: String,
+    /// Bus own processing time excluding effects, in nanoseconds.
+    pub own_ns: u64,
+    /// Sum of its effects' processing time, in nanoseconds.
+    pub effects_ns: u64,
+    /// Total bus processing time (`own_ns + effects_ns`), in nanoseconds.
+    pub total_ns: u64,
+    /// Share of the real-time audio budget consumed by `total_ns`, in percent.
+    pub load_pct: f32,
+    /// Average microseconds per mixer sub-block for `total_ns`.
+    pub us_per_block: f32,
+}
+
+/// Per-effect / per-plugin DSP load in [`AudioProfile`], over one profiling interval.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EffectAudioProfile {
+    /// Bus the effect runs on.
+    pub bus: String,
+    /// Effect or plugin kind (`reverb`, `compressor`, `biquad`, future VST3 plugin name).
+    pub kind: String,
+    /// Position in the bus's effect chain (0-based).
+    pub index: usize,
+    /// Effect processing time over the interval, in nanoseconds.
+    pub dsp_ns: u64,
+    /// Share of the real-time audio budget consumed by `dsp_ns`, in percent.
+    pub load_pct: f32,
+    /// Average microseconds per mixer sub-block for `dsp_ns`.
+    pub us_per_block: f32,
+}
+
+/// High-level audio telemetry snapshot (`Player::take_audio_profile`), combining
+/// output-thread stats, voice counts, underruns, and per-bus / per-effect DSP load.
+///
+/// Reuse one instance across intervals so steady-state updates allocate nothing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioProfile {
+    /// Whether the audio engine is active (mixer created and output running or manual).
+    pub active: bool,
+    /// Output sample rate in Hz.
+    pub sample_rate: u32,
+    /// Audio sample frames rendered during this DSP interval.
+    pub frames: u64,
+    /// Mixer sub-blocks processed during this DSP interval (separate from `frames`).
+    pub blocks: u64,
+    /// Voices currently mixed on the audio thread.
+    pub real_voices: u32,
+    /// Active voices currently virtualized.
+    pub virtual_voices: u32,
+    /// Stream blocks that ran out of decoded audio since start.
+    pub stream_underruns: u64,
+    /// Stream decode errors since start.
+    pub stream_errors: u64,
+    /// Output thread render duration p50 / p99 / max in microseconds (cumulative since open).
+    pub render_p50_us: u32,
+    /// Output thread render duration p99 in microseconds.
+    pub render_p99_us: u32,
+    /// Output thread render duration max in microseconds.
+    pub render_max_us: u32,
+    /// Total output device callbacks handled since open.
+    pub callbacks: u64,
+    /// Output wake-ups that found an empty device buffer.
+    pub empty_wakes: u64,
+    /// Output wake-ups more than 1.5 periods after the previous one.
+    pub late_wakes: u64,
+    /// Output device reopens since start.
+    pub reopens: u32,
+    /// Per-bus DSP load, sorted heaviest first.
+    pub buses: Vec<BusAudioProfile>,
+    /// Per-effect / per-plugin DSP load, sorted heaviest first.
+    pub effects: Vec<EffectAudioProfile>,
+}
+
 /// The player's sound (see the module): the mixer, its output, the sources' voices.
 pub(crate) struct Sound {
     settings: AudioSettings,
     /// The mixer; `None` with sound off.
     audio: Option<Audio>,
+    /// Opt-in DSP profiling state mirrored to `Audio` when created or toggled.
+    profiling: bool,
+    /// Reusable scratch buffer for `Audio::take_dsp_profile` (zero steady-state allocs).
+    dsp_scratch: engine_audio::AudioDspProfile,
     /// The audio thread's side, until the output starts with it.
     renderer: Option<Renderer>,
     output: Option<Output>,
@@ -1049,6 +1131,8 @@ impl Sound {
         let mut sound = Self {
             settings: settings.clone(),
             audio: None,
+            profiling: false,
+            dsp_scratch: engine_audio::AudioDspProfile::default(),
             renderer: None,
             output: None,
             starting: None,
@@ -1178,6 +1262,192 @@ impl Sound {
             .get(effect)?
             .id?;
         Some(self.audio.as_ref()?.take_reduction(id))
+    }
+
+    /// Turns opt-in audio-thread per-bus and per-effect DSP timing on or off.
+    pub(crate) fn set_profiling(&mut self, enabled: bool) {
+        self.profiling = enabled;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_profiling(enabled);
+        }
+    }
+
+    /// Reads a consistent audio profiling interval into `out` (reusing `out`'s buffers for
+    /// zero steady-state allocations). Returns `false` if the audio thread is still
+    /// finishing the swapped bank (caller retries next frame without blocking).
+    pub(crate) fn take_profile(&mut self, out: &mut AudioProfile) -> bool {
+        let Some(audio) = self.audio.as_mut() else {
+            out.active = false;
+            out.frames = 0;
+            out.blocks = 0;
+            out.real_voices = 0;
+            out.virtual_voices = 0;
+            out.buses.clear();
+            out.effects.clear();
+            return true;
+        };
+        if !audio.take_dsp_profile(&mut self.dsp_scratch) {
+            return false;
+        }
+        let dsp = &self.dsp_scratch;
+        let (real_voices, virtual_voices) = audio.voice_counts();
+        let clock = audio.clock();
+        out.active = self.manual || self.output.is_some();
+        out.sample_rate = if dsp.sample_rate > 0 {
+            dsp.sample_rate
+        } else {
+            clock.sample_rate
+        };
+        out.frames = dsp.frames;
+        out.blocks = dsp.blocks;
+        out.real_voices = real_voices;
+        out.virtual_voices = virtual_voices;
+        out.stream_underruns = audio.stream_underruns();
+        out.stream_errors = audio.stream_errors();
+        if let Some(output) = self.output.as_ref() {
+            let stats = output.stats();
+            out.render_p50_us = stats.render.percentile_us(0.5);
+            out.render_p99_us = stats.render.percentile_us(0.99);
+            out.render_max_us = stats.render.max_us();
+            out.callbacks = stats.callbacks;
+            out.empty_wakes = stats.empty_wakes;
+            out.late_wakes = stats.late_wakes;
+            out.reopens = stats.reopens;
+        } else {
+            out.render_p50_us = 0;
+            out.render_p99_us = 0;
+            out.render_max_us = 0;
+            out.callbacks = 0;
+            out.empty_wakes = 0;
+            out.late_wakes = 0;
+            out.reopens = 0;
+        }
+
+        let mut bus_count = 0usize;
+        let mut fx_count = 0usize;
+        let push_bus = |out_buses: &mut Vec<BusAudioProfile>,
+                        idx: &mut usize,
+                        name: &str,
+                        own_ns: u64,
+                        effects_ns: u64| {
+            let total_ns = own_ns.saturating_add(effects_ns);
+            let load_pct = dsp.load_pct(total_ns);
+            let us_per_block = dsp.us_per_block(total_ns);
+            if *idx < out_buses.len() {
+                let row = &mut out_buses[*idx];
+                row.name.clear();
+                row.name.push_str(name);
+                row.own_ns = own_ns;
+                row.effects_ns = effects_ns;
+                row.total_ns = total_ns;
+                row.load_pct = load_pct;
+                row.us_per_block = us_per_block;
+            } else {
+                out_buses.push(BusAudioProfile {
+                    name: String::from(name),
+                    own_ns,
+                    effects_ns,
+                    total_ns,
+                    load_pct,
+                    us_per_block,
+                });
+            }
+            *idx += 1;
+        };
+        let push_fx = |out_fx: &mut Vec<EffectAudioProfile>,
+                       idx: &mut usize,
+                       bus_name: &str,
+                       kind: &str,
+                       chain_index: usize,
+                       dsp_ns: u64| {
+            let load_pct = dsp.load_pct(dsp_ns);
+            let us_per_block = dsp.us_per_block(dsp_ns);
+            if *idx < out_fx.len() {
+                let row = &mut out_fx[*idx];
+                row.bus.clear();
+                row.bus.push_str(bus_name);
+                row.kind.clear();
+                row.kind.push_str(kind);
+                row.index = chain_index;
+                row.dsp_ns = dsp_ns;
+                row.load_pct = load_pct;
+                row.us_per_block = us_per_block;
+            } else {
+                out_fx.push(EffectAudioProfile {
+                    bus: String::from(bus_name),
+                    kind: String::from(kind),
+                    index: chain_index,
+                    dsp_ns,
+                    load_pct,
+                    us_per_block,
+                });
+            }
+            *idx += 1;
+        };
+
+        for bus in &self.buses {
+            let main_load = dsp.buses.iter().find(|b| b.bus == bus.id);
+            let world_own = bus
+                .world
+                .and_then(|wid| dsp.buses.iter().find(|b| b.bus == wid))
+                .map_or(0, |b| b.own_ns);
+            let own_ns = main_load.map_or(0, |b| b.own_ns).saturating_add(world_own);
+            let effects_ns = main_load.map_or(0, |b| b.effects_ns);
+            push_bus(
+                &mut out.buses,
+                &mut bus_count,
+                &bus.name,
+                own_ns,
+                effects_ns,
+            );
+
+            for (chain_idx, fx) in bus.effects.iter().enumerate() {
+                let Some(id) = fx.id else {
+                    continue;
+                };
+                if fx.layout.bypass {
+                    continue;
+                }
+                let dsp_ns = dsp
+                    .effects
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map_or(0, |e| e.dsp_ns);
+                push_fx(
+                    &mut out.effects,
+                    &mut fx_count,
+                    &bus.name,
+                    &fx.layout.kind,
+                    chain_idx,
+                    dsp_ns,
+                );
+            }
+        }
+        if let Some(reverb) = &self.reverb {
+            let rev_load = dsp.buses.iter().find(|b| b.bus == reverb.bus);
+            let own_ns = rev_load.map_or(0, |b| b.own_ns);
+            let effects_ns = rev_load.map_or(0, |b| b.effects_ns);
+            push_bus(&mut out.buses, &mut bus_count, "reverb", own_ns, effects_ns);
+            let dsp_ns = dsp
+                .effects
+                .iter()
+                .find(|e| e.id == reverb.effect)
+                .map_or(0, |e| e.dsp_ns);
+            push_fx(
+                &mut out.effects,
+                &mut fx_count,
+                "reverb",
+                "reverb",
+                0,
+                dsp_ns,
+            );
+        }
+        out.buses.truncate(bus_count);
+        out.effects.truncate(fx_count);
+        out.buses
+            .sort_unstable_by(|a, b| b.total_ns.cmp(&a.total_ns));
+        out.effects.sort_unstable_by(|a, b| b.dsp_ns.cmp(&a.dsp_ns));
+        true
     }
 
     /// The mixer laid out as `layout` says (ADR 0121), at the start and again whenever it

@@ -17,6 +17,7 @@ use crate::stream::{StreamRead, advance_stream, resample_stream};
 use engine_core::spsc::{Consumer, Producer};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 /// Largest sub-block the mixer processes at once, in frames. A render call of any size is
 /// split into sub-blocks this size or smaller; bus buffers stay in L2 (64 buses × 2
@@ -442,6 +443,7 @@ pub struct Renderer {
     bus_live: Box<[bool]>,
     sends: Box<[Ramp]>,
     effects: Box<[Option<Box<dyn Effect>>]>,
+    effect_generations: Box<[u32]>,
     schedule: Box<Schedule>,
     buffers: Box<[f32]>,
     scratch: Box<[f32]>,
@@ -497,6 +499,7 @@ impl Renderer {
             bus_live,
             sends: vec![Ramp::at(1.0); max_sends].into_boxed_slice(),
             effects: (0..max_effects).map(|_| None).collect(),
+            effect_generations: vec![0; max_effects].into_boxed_slice(),
             schedule,
             buffers: vec![0.0; max_buses * REGION].into_boxed_slice(),
             scratch: vec![0.0; REGION].into_boxed_slice(),
@@ -554,16 +557,27 @@ impl Renderer {
         self.update_spatial(frames);
         self.choose_real_voices();
 
+        let profile_bank = if self.shared.profiling.load(Ordering::Relaxed) {
+            self.shared.audio_epoch.fetch_add(1, Ordering::SeqCst);
+            Some(self.shared.active_bank.load(Ordering::SeqCst) & 1)
+        } else {
+            None
+        };
+
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(MAX_BLOCK);
-            self.render_block(n);
+            self.render_block(n, profile_bank);
             self.write_output(
                 &mut out[done * channels..(done + n) * channels],
                 channels,
                 n,
             );
             done += n;
+        }
+
+        if profile_bank.is_some() {
+            self.shared.audio_epoch.fetch_add(1, Ordering::SeqCst);
         }
 
         self.retire_ended();
@@ -680,11 +694,15 @@ impl Renderer {
             }
             Command::AddEffect {
                 slot,
+                generation,
                 mut effect,
                 sample_rate,
             } => {
                 if sample_rate != self.sample_rate {
                     effect.prepare(self.sample_rate);
+                }
+                if let Some(g) = self.effect_generations.get_mut(slot as usize) {
+                    *g = generation;
                 }
                 if let Some(old) = self
                     .effects
@@ -888,7 +906,13 @@ impl Renderer {
             .store(total.saturating_sub(wanted), Ordering::Relaxed);
     }
 
-    fn render_block(&mut self, n: usize) {
+    fn render_block(&mut self, n: usize, profile_bank: Option<usize>) {
+        if let Some(bank_idx) = profile_bank {
+            let bank = &self.shared.dsp_banks[bank_idx];
+            bank.frames.fetch_add(n as u64, Ordering::Relaxed);
+            bank.blocks.fetch_add(1, Ordering::Relaxed);
+            bank.sample_rate.store(self.sample_rate, Ordering::Relaxed);
+        }
         for step in &self.schedule.steps {
             let r = region(&mut self.buffers, usize::from(step.bus));
             r[..n].fill(0.0);
@@ -898,7 +922,7 @@ impl Renderer {
             let slot = self.active[i] as usize;
             self.mix_voice(slot, n);
         }
-        self.process_buses(n);
+        self.process_buses(n, profile_bank);
         self.clock += n as u64;
     }
 
@@ -1013,24 +1037,30 @@ impl Renderer {
         }
     }
 
-    fn process_buses(&mut self, n: usize) {
+    fn process_buses(&mut self, n: usize, profile_bank: Option<usize>) {
         let Self {
             schedule,
             buffers,
             effects,
+            effect_generations,
             buses,
             bus_live,
             sends,
             shared,
             ..
         } = self;
+        let bank = profile_bank.map(|idx| &shared.dsp_banks[idx]);
         for step in &schedule.steps {
             let b = usize::from(step.bus);
+            let bus_start = bank.map(|_| Instant::now());
+            let mut effects_ns = 0u64;
 
             for fx in &schedule.effects[step.effects.0 as usize..step.effects.1 as usize] {
-                let Some(Some(effect)) = effects.get_mut(fx.slot as usize) else {
+                let slot = fx.slot as usize;
+                let Some(Some(effect)) = effects.get_mut(slot) else {
                     continue;
                 };
+                let fx_start = bank.map(|_| Instant::now());
                 let side = usize::from(fx.sidechain);
                 if fx.sidechain != NO_BUS && side != b && bus_live[side] {
                     let (dst, src) = two_regions(buffers, b, side);
@@ -1051,7 +1081,13 @@ impl Renderer {
                 }
                 let reduction = effect.reduction_db();
                 if reduction > 0.0 {
-                    shared.raise_reduction(fx.slot as usize, reduction);
+                    shared.raise_reduction(slot, reduction);
+                }
+                if let (Some(bank), Some(start)) = (bank, fx_start) {
+                    let ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                    effects_ns = effects_ns.saturating_add(ns);
+                    let generation = effect_generations.get(slot).copied().unwrap_or(0);
+                    bank.record_effect(slot, generation, ns);
                 }
             }
 
@@ -1092,6 +1128,14 @@ impl Renderer {
                     let (dl, dr) = dst.split_at_mut(MAX_BLOCK);
                     add(&mut dl[..n], &sl[..n]);
                     add(&mut dr[..n], &sr[..n]);
+                }
+            }
+
+            if let (Some(bank), Some(start)) = (bank, bus_start) {
+                let total_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                let own_ns = total_ns.saturating_sub(effects_ns);
+                if let Some(cell) = bank.bus_own_ns.get(b) {
+                    cell.fetch_add(own_ns, Ordering::Relaxed);
                 }
             }
         }
