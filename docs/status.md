@@ -4,9 +4,9 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-12-14.
+Last updated: 2026-12-16.
 
-## 0. Now (2026-12-14)
+## 0. Now (2026-12-16)
 
 - **2D lighting — scenes, editor, build and Luau (#539, #541, ADR 0125, E13-6 Stage 1 + Stage 2).**
   Opt-in 2D lights (`Light2d` `Pod` component: point, spot, directional, ambient; hard and
@@ -47,25 +47,31 @@ Last updated: 2026-12-14.
   - asset ids: ids inside our own files, a `.meta` beside foreign ones, references by id
     and path, the local database only a cache;
   - any scene can be a prefab.
-  - **Where it stands (2026-10-28):** E1 to E9 are done (E2b but for the cook's path, E3
-    but for the tree's marks on what changed, E8 but for rename and references across
-    the project), and material slots on `Model`.
+  - **Where it stands (2026-12-16):** E1 to E12 are done (E2b cook path covered by E14's
+    one-button build; E3 tree change marks and E8 project-wide rename/references left as
+    minor follow-ups), E13 (2D) is done except deferred tilemap follow-ups, and E14 has
+    its one-button game build (G1–G5c, ADR 0126) and basic Project Settings (S1/S2/S4/S5/S6,
+    ADR 0127; S3 player input rebinding in PR #533) landed.
     - E7, scripting v1 (ADR 0114): reading scripts, scenes and prefabs from a release's
-      packs comes with the one-button build; nothing the engine gives scripts allocates
+      packs is shipped with the one-button build; nothing the engine gives scripts allocates
       in steady state (ADR 0114's examples in the zero-allocation test).
     - E9, the script debugger (ADR 0119): logpoints, pause points and breakpoints from the
       gutter, steps, the Debugger panel, stops at errors, values at a stop, VS Code over
       DAP to the editor and to a development build started with `--debug`.
-    - E10-1, materials in the inspector (one `.material` file, ADR 0120), E10-2, Slang in
-      the code editor (`slangd`, Material: New Type), and E10-3, the material graph (ADR
-      0123: canvas, search, values, preview, errors, reroutes, frames, `[Node]` and
-      `.mfunc` functions), are done; E10-4 is under way: variants that follow their base
-      (E10-4a, E10-4b), costs (E10-4c, E10-4f: registers, code, Draw as Fallback), the
-      inspector's preview (E10-4d) and a material shown on an object while dragged over it
-      (E10-4e) are in; per-node previews ahead.
-    - E11, sound, is done: the mixer file and panel (meters, effects, sends, the room's
-      strip, snapshots, ADRs 0121 and 0122), previews and fields, the viewport's gizmos
-      and hearing in place, the falloff curve.
+    - E10, materials (ADRs 0120, 0123), is done: inspector live editing, Slang in the code
+      editor (`slangd`, Material: New Type), material graph (`[Node]`, `.mfunc`), variants,
+      cost views, inspector/drag previews, and per-node previews (#443–#445).
+    - E11, sound (ADRs 0121, 0122), is done: mixer file and panel (meters, effects, sends,
+      room strip, snapshots), previews and fields, viewport gizmos and falloff curve.
+    - E12, animation (ADR 0124), is done (#448–#497): skinned models, clips, events,
+      timeline, curves, `.anim`/`.agraph` files, inertialized transitions, layers/masks,
+      state machines, live Play state and character preview.
+    - E13, 2D (ADR 0125), is done for sprites, slicing, clips/Aseprite, 2D physics (Box2D
+      3.2.0, scene bodies, sensors, Luau queries, Trace from Pixels, #534–#535) and 2D
+      lighting (E13-6 Stage 1 `#539` and Stage 2 `#541`). Further tilemap work is deferred.
+    - E14, remaining engine tools (ADRs 0126, 0127): one-button build (G1–G5c) and basic
+      Project Settings (Input, Physics, Navigation, Lighting) are done; next items in
+      Codex-approved order are in §4.
 
     The entries below are in the order merged.
   - **E1-1, scene format 2** (#251, ADR 0108 as built):
@@ -1805,14 +1811,14 @@ decisions). In short:
 
 ## 3. What is done (merged to main)
 
-Estimate of 2026-10-30 (after E12-4b-1): the technical core about **94 %** done, the editor
-about **80 %** of its fifteen phases (E1 to E11 done but E8's rename; E12, animation, about
-60 %: characters, clips, events, the timeline and `.anim` files done, keys, curves and graphs
-left; E13 2D and E14 the rest ahead), Luau about **88 %** (scripting v1, the debugger with
-VS Code and the scripts' profiling done), the whole engine about **90 %** (2026-10-28, after
-E9-1a-2: 94 %, 63 %, 70 % and 84 %; 2026-10-22: 94 %, 57 %, 45 % and 80 %;
-2026-10-20: 93 % and 66 %; 2026-10-17: 92 % and 61 %; 2026-10-11: 74 % and 50 %). What comes after the base (queue item 10: terrain, water,
-foliage, HLOD and impostors, VST3 hosting) is not counted.
+Estimate of 2026-12-16: the technical core is solid (~95 % done), the editor has E1 to E12
+done (E10-4 per-node previews shipped in #443–#445; E12 animation finished in #497; E8
+project-wide rename left), E13 (2D) done except deferred tilemap work (sprites, animation,
+Box2D 3.2.0 physics, 2D lighting in #491–#541), and E14 under way (one-button build G1–G5c
+and basic Project Settings S1/S2/S4/S5/S6 done; S3 input rebinding in PR #533; remaining E14
+tools ordered in §4). Luau scripting v1 and the DAP debugger are done. What comes after the
+base (queue item 10: terrain, water, foliage, HLOD and impostors, VST3 hosting) is not
+counted.
 
 Done since 2026-10-17:
 - the quick start;
@@ -1866,19 +1872,31 @@ Left in the core: recording on the job system.
 | **Sound in the player**: `AudioSource`, `AudioSource3D`, `AudioListener` and `ReverbZone` components, positions saved; walls muffling and the room's reverb from rays through the physics world; one mixer for sources and videos; sounds from a live folder while developing, a sound pack in a release | done | ADR 0105 |
 | Audio, text, 2D, basic UI | solid / basic | §11, ADR 0015 |
 | Tests: golden images (FLIP, per vendor), per-pass perf gate, determinism, zero-allocation tests | solid | ADR 0062 |
-| Editor | E1 to E9 done (E8, the code editor, but for rename across the project); E10, materials, done (the graph, ADR 0123); E11, sound, done; E12, animation, under way (ADR 0124, accepted: skinned models and the Clips done); E13 and E14 ahead | ADR 0107 |
-| Luau | scripting v1 done: components and hooks, queries and systems, physics, input, messages and timers, saves, networking, reload on save, types; the debugger begun | §10, ADRs 0114, 0119 |
+| Editor | E1 to E12 done (E8 project-wide rename left; E10-4 per-node previews `#443–#445`; E12 animation done `#497`); E13 (2D) done except deferred tilemaps (`#491–#541`); E14 one-button build (G1–G5c) and basic Project Settings (S1/S2/S4/S5/S6) done, remaining E14 tools in §4 | ADR 0107 |
+| Luau | scripting v1 and DAP debugger (VS Code + editor panel + script profiling) done | §10, ADRs 0114, 0119 |
 
 ## 4. In flight
 
-2D lighting (E13-6 Stage 1 `#539` and Stage 2 `#541`, ADR 0125), render graph
-transient heap base alignment (`#540`), and Tracy player/graph GPU profiling
-(`#538`) are on main alongside project settings, 2D scene physics (`#534`) and
-collider authoring (`#535`). Next priority: render graph core performance
-(command recording cost, release-build Radeon GPU timestamp readback without
-Tracy, pass execution and barrier CPU overhead, and concrete optimizations).
-More tile map work and external AI agent integration remain deferred at the
-owner's request. §5 retains the historical queue.
+- **Core render graph & CPU frame optimization wave (merged to `main` 2026-12-16):**
+  - `#542` (`fix/render-rustdoc`): fixes 4 pre-existing `engine_render` rustdoc link warnings.
+  - `#543` (`perf/graph-copy-queries`): GPU timestamp readback via `vkCmdCopyQueryPoolResults` (−69.6 µs / −33.7% `RenderGraph::execute` on Radeon 2-CU, zero GPU stall).
+  - `#544` (`perf/graph-debug-labels`): automatic `RenderGraph` pass debug-label gating in unattached release builds (2A; combined with `#543`: −73.8 µs / −44.0% on Radeon).
+  - `#545` (`perf/graph-submits`): ADR 0065 addendum recording the rejected `PendingSubmit` (1A/1B) experiment on NVIDIA 617.42.
+  - `#546` (`perf/extract-still-moving`): O(1) steady-state skip of stopped-mover scan in `RenderExtract::sync_on` (−45.5 µs / −43.4% extraction on RTX 20k movers, −52.0 µs on Radeon 20k).
+  - `#547` (`perf/gpu-scene-upload`): bulk `copy_nonoverlapping` for `GpuScene` motion slot words (−19.6 µs RTX 20k, −28.6 µs Radeon 20k).
+  - `#548` (`perf/local-shadow-invalidate`): lazy chunk unions and early-out in `ShadowCache::invalidate` (−14.8 µs RTX 20k, −18.2 µs Radeon 20k).
+  - Bloom stays at 11 separate passes (Codex 4A); compile-time compute-pass merging deferred.
+- **Next priority — E14 remaining tools (Codex-approved order):**
+  1. Built-in profiler and Open in Tracy
+  2. Navigation tools
+  3. Physics joints and constraints
+  4. Lighting and GI
+  5. Camera and post-processing
+  6. Video
+  7. Localization
+  8. Save games
+  9. Multiplayer and network simulation
+- **Deferred (owner's request):** further tilemap features and external AI agent integration. §5 retains the historical queue.
 
 ## 5. Queue (in order)
 
