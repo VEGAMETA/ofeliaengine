@@ -210,3 +210,33 @@ the masked depth prepass could test the alpha of textures not copied yet.
 - Test: `a_fence_follows_the_passes_declared_before_it_and_precedes_the_rest`
   (`graph/schedule.rs`): the upload runs after the AO pass and its ancestors without the
   fence, first with it, and last when declared last.
+
+## Addendum (2026-12-14): deferring trailing graphics submits (`PendingSubmit`) re-tested and rejected
+
+Re-tested whether eliminating the empty wait `VkSubmitInfo2` and folding trailing
+graphics segments into `Frames::submit_presenting` (`PendingSubmit`: 5 → 3
+`vkQueueSubmit2` calls per frame, 5 → 4 `VkSubmitInfo2` batches, dropping the unused
+timeline signal on the post-compute graphics segment while preserving its overlap with
+async compute) improves release CPU frame time over the simpler design above, compared
+against both `baseline` and in-`execute` same-queue coalescing (`1B`: 5 → 4 calls).
+
+`flight` on `sponza.pack` (release without Tracy, 1797 × 1011 windowed, 1,200 frames,
+120 warm-up frames discarded, 1 warm-up run discarded before 3 interleaved rounds of
+`baseline` / `1A` / `1B`; RTX 4060 Ti on NVIDIA 617.42, average of the 3 rounds):
+
+| variant | `execute` med | `submit` med | `execute + submit` med / p95 | `CPU frame` med / p95 | `GPU frame` med |
+|---|---:|---:|---:|---:|---:|
+| `baseline` (5 submits) | 140.4 µs | 7.6 µs | 148.9 / 212.6 µs | 300.5 / 420.6 µs | 1,400.8 µs |
+| `1B` (coalesced in `execute`, 4 submits) | 140.5 µs | 7.6 µs | 148.7 / 205.3 µs | 300.8 / 413.6 µs | 1,412.1 µs |
+| `1A` (`PendingSubmit`, 3 submits) | 133.1 µs | 13.4 µs | 147.0 / 214.8 µs | 299.5 / 421.1 µs | 1,391.8 µs |
+
+- Almost the entire apparent −7.3 µs drop in `execute` under `1A` shifted directly into
+  `Frames::submit_presenting` (`submit` rose +5.8 µs, from 7.6 to 13.4 µs).
+- Net `execute + submit` moved by −1.9 µs median (+2.2 µs worse at p95) and total
+  `CPU frame` moved by −1.0 µs median (+0.5 µs at p95) — within run-to-run noise.
+- On the Radeon iGPU (2 CUs, AMD 26.8.1, async compute off by default, ABBA 360 frames),
+  the single-queue path is unchanged (`execute + submit` 202.0–214.8 vs 213.6–224.4 µs).
+- Conclusion: confirms the earlier observation above on NVIDIA driver 617.42 — submission
+  overhead scales with command-buffer count and cross-queue kicks (`seg[0]` graphics →
+  `seg[1]` async compute), not with the number of `vkQueueSubmit2` wrappers. The simpler
+  submission design is kept; `PendingSubmit` was not landed.

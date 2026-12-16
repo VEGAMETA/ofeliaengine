@@ -18,9 +18,9 @@
 //!   frame's list by index. A static scene draws nothing.
 //! - **Pieces:** when only casters changed, a view is drawn again only where their boxes
 //!   (old and new places) project: their rectangles gathered into at most
-//!   [`PIECES`] per view, each cleared and drawn through the view's projection narrowed
+//!   `PIECES` per view, each cleared and drawn through the view's projection narrowed
 //!   to it (its viewport, and the culling of what reaches it). A light keeps at most
-//!   [`DIRTY_BOXES`] boxes while it waits (more are merged into them). A view the pieces
+//!   `DIRTY_BOXES` boxes while it waits (more are merged into them). A view the pieces
 //!   would cover for the most part, or a box reaching across its eye plane, draws whole.
 //! - **Budget:** lights whose shadow is out of date are drawn oldest and largest first,
 //!   at most [`LocalShadowSettings::updates_per_frame`] views per frame (a piece counts as
@@ -820,11 +820,24 @@ impl ShadowCache {
 
     /// Marks the shadows touched by `changes` stale (or all of them).
     pub(crate) fn invalidate(&mut self, changes: &[[Vec3; 2]], all: bool) {
-        if !all && changes.is_empty() {
+        if all {
+            for entry in self.entries.iter_mut().flatten() {
+                entry.stale = Stale::Whole;
+            }
             return;
         }
-        // Unions of runs of CHUNK changes, then of everything: a light tests a run's
-        // boxes only when it touches the run's union (many moving instances, many lights).
+        if changes.is_empty()
+            || !self
+                .entries
+                .iter()
+                .flatten()
+                .any(|e| e.stale != Stale::Whole)
+        {
+            return;
+        }
+        // Compute chunk unions lazily as entries reach them: in a crowd of moving instances,
+        // lights often hit `Stale::Whole` within the first few chunks without scanning the
+        // rest, while lights outside the crowd still share each chunk's union once computed.
         const CHUNK: usize = 64;
         let union_of = |boxes: &[[Vec3; 2]]| {
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -834,27 +847,24 @@ impl ShadowCache {
             }
             [lo, hi]
         };
+        let chunk_count = changes.len().div_ceil(CHUNK);
         let mut chunks = core::mem::take(&mut self.chunk_unions);
         chunks.clear();
-        chunks.extend(changes.chunks(CHUNK).map(union_of));
-        let union = union_of(&chunks);
         for entry in self.entries.iter_mut().flatten() {
             if entry.stale == Stale::Whole {
                 continue;
             }
-            if all {
-                entry.stale = Stale::Whole;
-                continue;
-            }
-            if !entry.key.touches(&union) {
-                continue;
-            }
             // The boxes it keeps, to draw only their places, until it is stale whole.
-            'chunks: for (k, u) in chunks.iter().enumerate() {
-                if !entry.key.touches(u) {
+            'chunks: for k in 0..chunk_count {
+                let start = k * CHUNK;
+                let end = (start + CHUNK).min(changes.len());
+                if k == chunks.len() {
+                    chunks.push(union_of(&changes[start..end]));
+                }
+                if !entry.key.touches(&chunks[k]) {
                     continue;
                 }
-                for b in &changes[k * CHUNK..((k + 1) * CHUNK).min(changes.len())] {
+                for b in &changes[start..end] {
                     if entry.key.touches(b) {
                         entry.stale.add(*b);
                         if entry.stale == Stale::Whole {
@@ -1541,6 +1551,21 @@ mod tests {
         let s = cache.stats();
         assert_eq!((s.views_drawn, s.pieces_drawn), (1, 0));
         assert_eq!(plan.drawn.len(), 1);
+        assert_eq!(
+            cache.chunk_unions.len(),
+            1,
+            "stopped after first chunk once every light hit Whole"
+        );
+        // With a second light outside the crowd and one change at the end under it,
+        // lazy chunks still expand far enough to catch that distant change.
+        let lights = [light(0.0, true), light(-4.5, true)];
+        frame(&mut cache, &lights, &[]);
+        let mut mixed = crowd;
+        mixed.push([Vec3::new(-4.6, 0.0, -0.1), Vec3::new(-4.4, 0.2, 0.1)]);
+        let plan = frame(&mut cache, &lights, &mixed);
+        let s = cache.stats();
+        assert_eq!((s.views_drawn, s.pieces_drawn), (1, 1));
+        assert_eq!(plan.drawn.len(), 2);
     }
 
     #[test]

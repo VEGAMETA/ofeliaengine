@@ -292,6 +292,40 @@ reallocations. Covered by `graph::shared_heaps_follow_image_alignment_across_res
 and `graph::physical::tests::alignment_replacement_keeps_previous_heap_size_without_overgrowing`
 on both RTX 4060 Ti and Radeon 2-CU.
 
+## Addendum (2026-12-14): GPU timestamp readback via `vkCmdCopyQueryPoolResults`
+
+Release profiling without Tracy on Sponza (`flight`, 720 frames) confirmed that
+`vkGetQueryPoolResults` alone accounted for **73.2 µs** (p99 96.6 µs, ~30 % of
+`RenderGraph::execute`) on AMD's Windows driver (Radeon 2-CU, 26.8.1), versus 1.5 µs on
+RTX 4060 Ti.
+
+- **Default path:** Each queue's frame slot owns a small persistently mapped
+  host-visible, host-coherent (`HOST_CACHED` preferred) `TRANSFER_DST` readback buffer
+  (`capacity × 16` bytes: `[timestamp, availability]` per query). At the end of each
+  queue's last segment of the frame, `vkCmdCopyQueryPoolResults` (`TYPE_64 | WAIT |
+  WITH_AVAILABILITY`) copies the written queries into the slot's buffer. Availability
+  slots are zeroed in `reset` so unsubmitted command buffers cleanly read as not ready.
+  When the slot returns, `collect` reads the mapped slice directly with zero Vulkan API
+  calls. Pool growth recreates the slot's readback buffer alongside its query pool.
+- **Fallback and toggle:** Allocation failure falls back automatically to
+  `vkGetQueryPoolResults`; `ENGINE_GRAPH_COPY_QUERIES=0` forces the legacy host path for
+  diagnostics.
+- **Measured on ref-1** (`flight --window windowed --input-latency`, 720 frames, ABBA,
+  release without Tracy):
+  - Radeon 2-CU: `graph compile + record` median `206.5 / 206.5 → 136.8 / 137.0 µs`
+    (**−69.6 µs / −33.7 %**), p99 `284–309 → 199–208 µs`, CPU frame `755–763 → 682–689 µs`;
+    `collect_times` `73.2 → 0.8 µs`. `frame interval` (`21.82–21.87` vs `21.81–21.91 ms`),
+    `GPU frame` (`21.67–21.71` vs `21.69–21.70 ms`) and `input to GPU done` (`25.29–25.60` vs
+    `25.35–25.56 ms`) unchanged (no GPU stall).
+  - RTX 4060 Ti: `frame interval` (`2,019–2,023` vs `2,013–2,027 µs`), `GPU frame`
+    (`1,471–1,505` vs `1,466–1,475 µs`) and `input to GPU done` (`2,036–2,090` vs
+    `2,064–2,068 µs`) unchanged; `graph compile + record` `192–196` vs `197–203 µs` (within
+    run-to-run noise).
+- **Tests:** `graph::timestamps_survive_multi_slot_pool_growth_and_async_compute` (3 slots,
+  64 → 128 query pool growth and shrink, async compute), `async_compute`, `zero_alloc`
+  (`graph` + `graph_async`) and Tracy build verified on both GPUs under Khronos
+  synchronization validation. See the [history](../perf/history.md).
+
 ## Addendum (2026-12-14): pass debug labels policy in release
 
 Previously, `RenderGraph` emitted `vkCmdBeginDebugUtilsLabelEXT` /

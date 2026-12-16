@@ -1102,6 +1102,10 @@ impl<'g> FrameGraph<'g> {
             .iter()
             .rposition(|s| s.queue == QueueKind::Graphics)
             .unwrap_or(0);
+        let last_compute = records
+            .segments
+            .iter()
+            .rposition(|s| s.queue == QueueKind::AsyncCompute);
         if used_async && multi_queue.is_none() {
             *multi_queue = Some(MultiQueue::new(d, *families, slot_count)?);
         }
@@ -1183,9 +1187,18 @@ impl<'g> FrameGraph<'g> {
                     recorder.finals(cmd);
                     if let Some(t) = &mut recorder.timing[0] {
                         // SAFETY: recording on the graphics queue, after the reset.
-                        unsafe { t.frame_mark(d, cmd, slot, true) };
+                        unsafe {
+                            t.frame_mark(d, cmd, slot, true);
+                            t.finish(d, cmd, slot);
+                        }
                     }
                 } else {
+                    if last_compute == Some(index)
+                        && let Some(t) = &mut recorder.timing[1]
+                    {
+                        // SAFETY: last compute segment of the frame, outside a render pass.
+                        unsafe { t.finish(d, cmd, slot) };
+                    }
                     // SAFETY: begun by `MultiQueue::begin`, recorded above.
                     unsafe { d.end_command_buffer(cmd) }
                         .map_err(RhiError::vk("vkEndCommandBuffer"))?;
