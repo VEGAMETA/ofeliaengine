@@ -298,6 +298,8 @@ struct RunWork<Id> {
     /// stale entry.
     slow: Vec<(Entity, *const GlobalTransform, MeshRenderer)>,
     visited: u32,
+    /// Entities in this run that also moved in the previous tick (`entry.moved_tick == prev_tick`).
+    still_moving: u32,
 }
 
 impl<Id> Default for RunWork<Id> {
@@ -308,6 +310,7 @@ impl<Id> Default for RunWork<Id> {
             before: Vec::new(),
             slow: Vec::new(),
             visited: 0,
+            still_moving: 0,
         }
     }
 }
@@ -340,6 +343,7 @@ unsafe fn extract_run<Id: Copy + Eq>(
     k: usize,
     run: &Run,
     tick: u64,
+    prev_tick: u64,
     interpolation: bool,
     keep_before: bool,
 ) {
@@ -357,6 +361,7 @@ unsafe fn extract_run<Id: Copy + Eq>(
     work.before.clear();
     work.slow.clear();
     work.visited = run.len as u32;
+    work.still_moving = 0;
     for ((&entity, global), renderer) in entities.iter().zip(globals).zip(renderers) {
         let index = entity.index() as usize;
         // SAFETY: the entity's own entry (see the function).
@@ -378,6 +383,9 @@ unsafe fn extract_run<Id: Copy + Eq>(
                 } else if !same(&global.0, &entry.current) {
                     if keep_before {
                         work.before.push(entry.current);
+                    }
+                    if prev_tick != 0 && entry.moved_tick == prev_tick {
+                        work.still_moving += 1;
                     }
                     work.moved_entities.push(entity);
                     work.moved.push((entry.id, &global.0));
@@ -469,8 +477,11 @@ impl<Id: Copy + Eq> RenderExtract<Id> {
         Id: Send + Sync,
     {
         engine_profiler::zone!("runtime::RenderExtract::sync");
+        let prev_tick = self.tick;
         self.tick += 1;
         let mut stats = ExtractStats::default();
+        let mut accounted: usize = 0;
+        let mut removed_from_moving: usize = 0;
         if self.epoch != Some(world.resync_epoch()) {
             // First sync, or entities vanished without logs: start over.
             for entry in self.entries.iter_mut().filter_map(Option::take) {
@@ -495,6 +506,10 @@ impl<Id: Copy + Eq> RenderExtract<Id> {
                 && slot.is_some_and(|e| e.entity == entity)
                 && let Some(entry) = slot.take()
             {
+                if prev_tick != 0 && entry.moved_tick == prev_tick {
+                    accounted += 1;
+                    removed_from_moving += 1;
+                }
                 scene.remove(entry.id);
                 stats.removed += 1;
             }
@@ -538,7 +553,17 @@ impl<Id: Copy + Eq> RenderExtract<Id> {
             let compare = |k: usize, _: core::ops::Range<usize>| {
                 // SAFETY: one call per run; the runs point into the world's chunks, borrowed
                 // for the sync, and an entity is in one run.
-                unsafe { extract_run(&shared, k, &runs[k], tick, interpolation, keep_before) };
+                unsafe {
+                    extract_run(
+                        &shared,
+                        k,
+                        &runs[k],
+                        tick,
+                        prev_tick,
+                        interpolation,
+                        keep_before,
+                    );
+                };
             };
             match jobs {
                 Some(pool) if rows >= PARALLEL_MIN_ROWS => pool.parallel_for(n, 1, compare),
@@ -550,12 +575,24 @@ impl<Id: Copy + Eq> RenderExtract<Id> {
         self.moving_next.clear();
         self.moving_before_next.clear();
         let works = core::mem::take(&mut self.works);
+        let mut parallel_moved: usize = 0;
+        let mut parallel_still_moving: usize = 0;
         for work in &works[..n] {
             stats.visited += work.visited;
             for &(entity, global, renderer) in &work.slow {
                 // SAFETY: points into the world's chunk, unchanged during the sync.
                 let global = unsafe { &*global };
-                self.extract_one(entity, global, renderer, scene, &mut stats, gpu_motion);
+                self.extract_one(
+                    entity,
+                    global,
+                    renderer,
+                    scene,
+                    &mut stats,
+                    gpu_motion,
+                    prev_tick,
+                    &mut accounted,
+                    &mut removed_from_moving,
+                );
             }
             if !interpolation {
                 for &(id, global) in &work.moved {
@@ -564,9 +601,27 @@ impl<Id: Copy + Eq> RenderExtract<Id> {
                 }
                 continue;
             }
-            stats.moved += work.moved.len() as u32;
-            self.moving_next.extend_from_slice(&work.moved_entities);
-            self.moving_before_next.extend_from_slice(&work.before);
+            parallel_moved += work.moved.len();
+            parallel_still_moving += work.still_moving as usize;
+        }
+        if interpolation {
+            stats.moved += parallel_moved as u32;
+        }
+        let prev_moving = self.moving.len();
+        let total_accounted = accounted + parallel_still_moving;
+        // Every entity that moved in the previous tick either moved again or was removed:
+        // none stopped, so the O(moving) stopped-mover scan can be skipped. When GPU motion
+        // is active and the moving set itself did not change, `self.moving` can also be
+        // kept in place without copying `work.moved_entities`.
+        let same_moving_set = gpu_motion
+            && total_accounted == prev_moving
+            && removed_from_moving == 0
+            && stats.moved as usize == prev_moving;
+        if interpolation && !same_moving_set {
+            for work in &works[..n] {
+                self.moving_next.extend_from_slice(&work.moved_entities);
+                self.moving_before_next.extend_from_slice(&work.before);
+            }
         }
         if gpu_motion {
             let works = &works[..n];
@@ -578,25 +633,31 @@ impl<Id: Copy + Eq> RenderExtract<Id> {
         }
         self.works = works;
         if interpolation {
-            // Movers of the previous tick that stand still now: at their last transform.
-            for &entity in &self.moving {
-                if let Some(entry) = self
-                    .entries
-                    .get(entity.index() as usize)
-                    .and_then(Option::as_ref)
-                    .filter(|e| e.entity == entity && e.moved_tick != tick)
-                {
-                    scene.set_affine(entry.id, &entry.current);
+            debug_assert!(total_accounted <= prev_moving);
+            if total_accounted < prev_moving {
+                // Movers of the previous tick that stand still now: at their last transform.
+                for &entity in &self.moving {
+                    if let Some(entry) = self
+                        .entries
+                        .get(entity.index() as usize)
+                        .and_then(Option::as_ref)
+                        .filter(|e| e.entity == entity && e.moved_tick != tick)
+                    {
+                        scene.set_affine(entry.id, &entry.current);
+                    }
                 }
             }
-            core::mem::swap(&mut self.moving, &mut self.moving_next);
-            core::mem::swap(&mut self.moving_before, &mut self.moving_before_next);
+            if !same_moving_set {
+                core::mem::swap(&mut self.moving, &mut self.moving_next);
+                core::mem::swap(&mut self.moving_before, &mut self.moving_before_next);
+            }
         }
         self.stats = stats;
     }
 
     /// The serial part of a sync for an entity the parallel part left: added, edited,
     /// hidden, or holding a stale entry.
+    #[allow(clippy::too_many_arguments)]
     fn extract_one<S: SceneSink<Id = Id>>(
         &mut self,
         entity: Entity,
@@ -605,6 +666,9 @@ impl<Id: Copy + Eq> RenderExtract<Id> {
         scene: &mut S,
         stats: &mut ExtractStats,
         gpu_motion: bool,
+        prev_tick: u64,
+        accounted: &mut usize,
+        removed_from_moving: &mut usize,
     ) {
         let index = entity.index() as usize;
         if index >= self.entries.len() {
@@ -616,11 +680,19 @@ impl<Id: Copy + Eq> RenderExtract<Id> {
         if slot.is_some_and(|e| e.entity != entity)
             && let Some(stale) = slot.take()
         {
+            if prev_tick != 0 && stale.moved_tick == prev_tick {
+                *accounted += 1;
+                *removed_from_moving += 1;
+            }
             scene.remove(stale.id);
             stats.removed += 1;
         }
         if !renderer.is_visible() {
             if let Some(entry) = slot.take() {
+                if prev_tick != 0 && entry.moved_tick == prev_tick {
+                    *accounted += 1;
+                    *removed_from_moving += 1;
+                }
                 scene.remove(entry.id);
                 stats.removed += 1;
             }
@@ -640,6 +712,9 @@ impl<Id: Copy + Eq> RenderExtract<Id> {
                     // The scene compares with what it holds.
                     stats.moved += u32::from(scene.set_affine(entry.id, &global.0));
                 } else if !same(&global.0, &entry.current) {
+                    if prev_tick != 0 && entry.moved_tick == prev_tick {
+                        *accounted += 1;
+                    }
                     stats.moved += 1;
                     self.moving_next.push(entity);
                     if !gpu_motion {
