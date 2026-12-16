@@ -265,8 +265,10 @@ in an ADR.
 - **GPU-driven:** GPU culling (frustum + HiZ occlusion), meshlets, indirect draws.
   Evaluate visibility buffer vs. clustered forward+ and decide via ADR.
 - HDR output, VRR, user-selectable present mode.
-- Debugging: debug utils labels on every pass, RenderDoc API integration (capture via hotkey
-  from the editor), `VK_EXT_device_fault` and markers for diagnosing GPU crashes.
+- Debugging: `VK_EXT_debug_utils` object names always available; pass/scope debug labels
+  automatic in debug builds, under validation and in supported capture tools (or via
+  `ENGINE_GRAPH_LABELS=1/0`); RenderDoc API integration (capture via hotkey from the
+  editor), `VK_EXT_device_fault` and markers (breadcrumbs) for diagnosing GPU crashes.
 
 ### Viewports (one shared system for 2D and 3D)
 A viewport is a first-class entity, not a "camera window":

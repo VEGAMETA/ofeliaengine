@@ -131,6 +131,7 @@ pub(crate) struct InstanceShared {
     /// `VK_KHR_get_surface_capabilities2`, which `VK_EXT_full_screen_exclusive` needs.
     pub(crate) surface_capabilities2_enabled: bool,
     pub(crate) debug_utils_enabled: bool,
+    pub(crate) validation_enabled: bool,
     /// Extensions a library asked for ([`Instance::with_extensions`]) that were enabled.
     pub(crate) extra_extensions: Vec<std::ffi::CString>,
 }
@@ -420,6 +421,7 @@ impl Instance {
                 swapchain_colorspace_enabled: swapchain_colorspace,
                 surface_capabilities2_enabled: surface_capabilities2,
                 debug_utils_enabled: debug_utils,
+                validation_enabled: validation,
                 extra_extensions,
             }),
         })

@@ -718,6 +718,21 @@ impl Device {
         self.instance.debug_utils_enabled
     }
 
+    /// Whether the Khronos Vulkan validation layer is active on this device's instance.
+    pub fn validation_enabled(&self) -> bool {
+        self.instance.validation_enabled
+    }
+
+    /// Whether a supported GPU capture tool (RenderDoc, NVIDIA Nsight Graphics, AMD RGP,
+    /// PIX, or GFXReconstruct) is attached to this process via an injected DLL or capture
+    /// layer environment variable.
+    pub fn capture_tool_attached() -> bool {
+        if loaded_capture_module() {
+            return true;
+        }
+        env_indicates_capture(|key| std::env::var(key).ok())
+    }
+
     /// Blocks until the device is idle (shutdown, tests).
     pub fn wait_idle(&self) -> Result<(), RhiError> {
         // SAFETY: the device is alive; no queue is used concurrently by this call's contract
@@ -909,5 +924,170 @@ impl Drop for Device {
             self.raw.destroy_pipeline_cache(self.pipeline_cache, None);
             self.raw.destroy_device(None);
         }
+    }
+}
+
+/// Checks whether a known GPU capture DLL is already loaded in this process without
+/// loading anything or allocating.
+#[cfg(windows)]
+fn loaded_capture_module() -> bool {
+    // Null-terminated UTF-16 module names for `GetModuleHandleW`.
+    const MODULES: &[&[u16]] = &[
+        // renderdoc.dll
+        &[
+            b'r' as u16,
+            b'e' as u16,
+            b'n' as u16,
+            b'd' as u16,
+            b'e' as u16,
+            b'r' as u16,
+            b'd' as u16,
+            b'o' as u16,
+            b'c' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ],
+        // Nvda.Graphics.Interception.dll (NVIDIA Nsight Graphics)
+        &[
+            b'N' as u16,
+            b'v' as u16,
+            b'd' as u16,
+            b'a' as u16,
+            b'.' as u16,
+            b'G' as u16,
+            b'r' as u16,
+            b'a' as u16,
+            b'p' as u16,
+            b'h' as u16,
+            b'i' as u16,
+            b'c' as u16,
+            b's' as u16,
+            b'.' as u16,
+            b'I' as u16,
+            b'n' as u16,
+            b't' as u16,
+            b'e' as u16,
+            b'r' as u16,
+            b'c' as u16,
+            b'e' as u16,
+            b'p' as u16,
+            b't' as u16,
+            b'i' as u16,
+            b'o' as u16,
+            b'n' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ],
+        // WinPixGpuCapturer.dll (PIX)
+        &[
+            b'W' as u16,
+            b'i' as u16,
+            b'n' as u16,
+            b'P' as u16,
+            b'i' as u16,
+            b'x' as u16,
+            b'G' as u16,
+            b'p' as u16,
+            b'u' as u16,
+            b'C' as u16,
+            b'a' as u16,
+            b'p' as u16,
+            b't' as u16,
+            b'u' as u16,
+            b'r' as u16,
+            b'e' as u16,
+            b'r' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ],
+    ];
+    MODULES.iter().any(|name| {
+        // SAFETY: `name` is NUL-terminated UTF-16; `GetModuleHandleW` only inspects already
+        // loaded modules and never loads or increments refcounts.
+        !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(name.as_ptr()) }
+            .is_null()
+    })
+}
+
+#[cfg(not(windows))]
+fn loaded_capture_module() -> bool {
+    false
+}
+
+fn env_indicates_capture(mut get: impl FnMut(&str) -> Option<String>) -> bool {
+    const FLAG_VARS: &[&str] = &[
+        "ENABLE_VULKAN_RENDERDOC_CAPTURE",
+        "RENDERDOC_HOOK_EGL",
+        "ENABLE_VULKAN_RGP_LAYER",
+        "AMD_VULKAN_RGP",
+        "NV_NSIGHT_GRAPHICS",
+    ];
+    for &var in FLAG_VARS {
+        if let Some(val) = get(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false") {
+                return true;
+            }
+        }
+    }
+    const LAYER_VARS: &[&str] = &["VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE"];
+    const LAYER_MARKERS: &[&str] = &[
+        "renderdoc",
+        "nsight",
+        "nomad",
+        "rgp",
+        "pix",
+        "gfxreconstruct",
+        "api_dump",
+        "capture",
+    ];
+    for &var in LAYER_VARS {
+        if let Some(val) = get(var) {
+            let lower = val.to_ascii_lowercase();
+            if LAYER_MARKERS.iter().any(|marker| lower.contains(marker)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::env_indicates_capture;
+
+    #[test]
+    fn detects_supported_capture_env_vars_and_ignores_unrelated() {
+        assert!(!env_indicates_capture(|_| None));
+        assert!(!env_indicates_capture(|k| {
+            (k == "ENABLE_VULKAN_RENDERDOC_CAPTURE").then(|| String::from("0"))
+        }));
+        assert!(env_indicates_capture(|k| {
+            (k == "ENABLE_VULKAN_RENDERDOC_CAPTURE").then(|| String::from("1"))
+        }));
+        assert!(env_indicates_capture(|k| {
+            (k == "VK_INSTANCE_LAYERS").then(|| String::from("VK_LAYER_RENDERDOC_Capture"))
+        }));
+        assert!(env_indicates_capture(|k| {
+            (k == "VK_LOADER_LAYERS_ENABLE").then(|| String::from("VK_LAYER_NV_nomad_release"))
+        }));
+        assert!(env_indicates_capture(|k| {
+            (k == "VK_INSTANCE_LAYERS").then(|| String::from("VK_LAYER_AMD_RGP"))
+        }));
+        assert!(env_indicates_capture(|k| {
+            (k == "VK_INSTANCE_LAYERS").then(|| String::from("VK_LAYER_LUNARG_gfxreconstruct"))
+        }));
+        assert!(!env_indicates_capture(|k| {
+            (k == "VK_INSTANCE_LAYERS").then(|| String::from("VK_LAYER_VALVE_steam_overlay"))
+        }));
     }
 }
