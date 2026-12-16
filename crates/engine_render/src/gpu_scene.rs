@@ -758,11 +758,20 @@ impl Room<'_> {
 
     /// The records' slot words.
     fn words(&mut self, words: &[u32]) {
+        if words.is_empty() {
+            return;
+        }
         let base = self.words_base();
-        for (k, chunk) in words.chunks(4).enumerate() {
-            let mut unit = [0; 4];
-            unit[..chunk.len()].copy_from_slice(chunk);
-            self.units[base + k].write(unit);
+        let dst = self.units[base..].as_mut_ptr().cast::<u32>();
+        // SAFETY: `Room::units` reserves `words.len().div_ceil(4)` 16-byte units starting
+        // at `base`, so `dst` has room for `words.len()` `u32`s plus up to 3 trailing zero
+        // padding words; `words` does not alias the upload ring.
+        unsafe {
+            core::ptr::copy_nonoverlapping(words.as_ptr(), dst, words.len());
+            let rem = words.len() & 3;
+            if rem != 0 {
+                core::ptr::write_bytes(dst.add(words.len()), 0, 4 - rem);
+            }
         }
     }
 }
