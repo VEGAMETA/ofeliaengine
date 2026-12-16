@@ -1877,7 +1877,7 @@ Left in the core: recording on the job system.
 
 ## 4. In flight
 
-- **Core render graph & CPU frame optimization wave (PRs open, awaiting merge):**
+- **Core render graph & CPU frame optimization wave (merged to `main` 2026-12-16):**
   - `#542` (`fix/render-rustdoc`): fixes 4 pre-existing `engine_render` rustdoc link warnings.
   - `#543` (`perf/graph-copy-queries`): GPU timestamp readback via `vkCmdCopyQueryPoolResults` (−69.6 µs / −33.7% `RenderGraph::execute` on Radeon 2-CU, zero GPU stall).
   - `#544` (`perf/graph-debug-labels`): automatic `RenderGraph` pass debug-label gating in unattached release builds (2A; combined with `#543`: −73.8 µs / −44.0% on Radeon).
