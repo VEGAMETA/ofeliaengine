@@ -781,8 +781,13 @@ fn run(
     use engine_platform::thread::{MmcssRegistration, MmcssTask};
     let _ = engine_platform::thread::set_current_thread_description("engine audio");
     if let Ok(topology) = engine_platform::cpu::CpuTopology::query() {
-        let _ =
-            engine_platform::thread::set_current_thread_cpu_sets(&topology.performance_set_ids());
+        let avail = topology.available_for_process();
+        if avail.is_hybrid() {
+            let p_ids = avail.performance_set_ids();
+            if !p_ids.is_empty() {
+                let _ = engine_platform::thread::set_current_thread_cpu_sets(&p_ids);
+            }
+        }
     }
     let _mmcss = MmcssRegistration::join(MmcssTask::ProAudio).ok();
     engine_profiler::set_thread_name("audio");
