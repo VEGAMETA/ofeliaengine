@@ -310,6 +310,12 @@ impl CompilerThread {
         let thread = std::thread::Builder::new()
             .name(String::from("material compiler"))
             .spawn(move || {
+                #[cfg(windows)]
+                {
+                    let _ = engine_platform::thread::set_current_thread_priority(
+                        engine_platform::thread::ThreadPriority::BelowNormal,
+                    );
+                }
                 let compiler = SlangLibrary::load().and_then(Compiler::new);
                 let mut compiler = match compiler {
                     Ok(c) => Some(c),

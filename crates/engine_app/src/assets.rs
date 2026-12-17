@@ -1880,6 +1880,11 @@ enum SkinCheck {
 impl Assets {
     /// Assets under `root`, the folder relative asset paths start from.
     pub fn new(root: PathBuf) -> Self {
+        Self::new_with_bg_jobs(root, crate::loading::BackgroundJobs::default())
+    }
+
+    /// Assets under `root`, sharing `bg_jobs` with other background CPU work (MT-10).
+    pub(crate) fn new_with_bg_jobs(root: PathBuf, bg_jobs: crate::loading::BackgroundJobs) -> Self {
         let mut paths = AssetPaths::new();
         for (name, asset) in builtin::PARTS {
             paths.insert(asset, format!("{}#{name}", builtin::PATH));
@@ -1890,7 +1895,7 @@ impl Assets {
             meshes: HashMap::new(),
             materials: HashMap::new(),
             gltf: HashMap::new(),
-            loader: Loader::new(root.clone()),
+            loader: Loader::new_with_bg_jobs(root.clone(), bg_jobs),
             done: Vec::new(),
             cache: None,
             generations: HashMap::new(),

@@ -501,6 +501,9 @@ pub struct Player {
     runtime: Runtime<InstanceId>,
     /// The meshes and materials scenes name (ADR 0108), and the models drawn with them.
     assets: crate::Assets,
+    /// Shared, lazily created background CPU pool (`clamp(P / 2, 1, 4)` `BelowNormal` workers,
+    /// MT-10) shared across texture compression, collider cooking, and editor nav baking.
+    bg_jobs: crate::loading::BackgroundJobs,
     /// Blockout brushes' meshes (ADR 0110).
     blockout: crate::Blockout,
     /// The authored 2D colliders' Box2D world, created on demand.
@@ -1244,6 +1247,7 @@ impl Player {
             None => None,
         };
 
+        let bg_jobs = crate::loading::BackgroundJobs::default();
         let scene_lighting = SceneLighting::new(&mut runtime.world);
         let mut player = Self {
             runtime,
@@ -1347,7 +1351,8 @@ impl Player {
             sprites,
             lights2d,
             _main_thread_jobs: main_thread_jobs,
-            assets: assets(settings),
+            assets: assets(settings, bg_jobs.clone()),
+            bg_jobs,
             blockout: crate::Blockout::new(),
             physics2d: None,
             scripts: None,
@@ -2790,6 +2795,19 @@ impl Player {
     /// thread registered as a participant.
     pub fn jobs(&self) -> &Arc<ThreadPool> {
         &self.jobs
+    }
+
+    /// The unified background CPU job pool (`clamp(P / 2, 1, 4)` `BelowNormal` workers, MT-10),
+    /// lazily created on first use and shared across texture compression, collider cooking, and
+    /// editor navigation baking so background CPU work stays within one bounded budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the OS refuses to spawn the background worker threads.
+    pub fn background_jobs(&self) -> Result<Arc<ThreadPool>, AppError> {
+        self.bg_jobs
+            .pool()
+            .map_err(AppError::at("the background job pool"))
     }
 
     /// The timeline semaphore that reaches a frame's number ([`FrameReport::number`]) when
@@ -5713,8 +5731,9 @@ fn project_input(root: &Path) -> Result<Option<engine_input::InputMap>, String> 
 
 /// The assets of `settings`' project, with its derived data cache when it gives one (a
 /// cache that cannot be opened leaves textures uncompressed, said in the log).
-fn assets(settings: &PlayerSettings) -> crate::Assets {
-    let mut assets = crate::Assets::new(settings.project.clone().unwrap_or_default());
+fn assets(settings: &PlayerSettings, bg_jobs: crate::loading::BackgroundJobs) -> crate::Assets {
+    let mut assets =
+        crate::Assets::new_with_bg_jobs(settings.project.clone().unwrap_or_default(), bg_jobs);
     // A built game's (ADR 0126's G3a): its textures compressed and its colliders cooked at
     // build time, read from its one file.
     let pack = settings

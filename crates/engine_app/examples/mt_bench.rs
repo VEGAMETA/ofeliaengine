@@ -408,7 +408,7 @@ mod win {
     }
 
     impl BackgroundLoad {
-        fn start(core_map: Arc<CoreMap>, main_core_packed: Arc<AtomicU32>) -> Self {
+        fn start(core_map: Arc<CoreMap>, main_core_packed: Arc<AtomicU32>, workers: usize) -> Self {
             let stop = Arc::new(AtomicBool::new(false));
             let bg_core_mask = Arc::new(AtomicU64::new(0));
             let bg_smt_hits = Arc::new(AtomicU64::new(0));
@@ -427,9 +427,7 @@ mod win {
                 .name(String::from("mt-bg-loader"))
                 .spawn(move || {
                     let _ = set_current_thread_priority(ThreadPriority::BelowNormal);
-                    let workers = std::thread::available_parallelism()
-                        .map_or(2, |n| n.get() / 2)
-                        .clamp(1, 8);
+                    let workers = workers.max(1);
                     let pool = ThreadPool::builder()
                         .workers(workers)
                         .thread_name("mt-bg-compress")
@@ -1046,6 +1044,7 @@ mod win {
         let physics_bodies = number("--physics-bodies", 512);
         let jolt_pool = option("--jolt-pool").unwrap_or("engine");
         let jolt_st_below = number("--jolt-st-below", 300) as u32;
+        let bg_workers_arg = number("--bg-workers", 0);
         let with_audio = !flag("--no-audio");
         let uncapped = option("--cap") == Some("off");
         let audio_idle_ms = number("--audio-idle-ms", 1500) as u64;
@@ -1418,9 +1417,15 @@ mod win {
                     live_audio = Some(start_game_audio(8));
                 }
                 if scenario == Scenario::MixedBg {
+                    let bg_workers = if bg_workers_arg > 0 {
+                        bg_workers_arg
+                    } else {
+                        (topology.available_for_process().physical_cores(None) / 2).clamp(1, 4)
+                    };
                     bg_load = Some(BackgroundLoad::start(
                         Arc::clone(&core_map),
                         Arc::clone(&main_core_packed),
+                        bg_workers,
                     ));
                 }
                 previous_start = None;

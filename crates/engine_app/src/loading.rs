@@ -34,8 +34,69 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread::JoinHandle;
+
+/// Shared, lazily created background CPU worker pool bounded by `clamp(P / 2, 1, 4)`
+/// available physical cores at `BelowNormal` priority (MT-10).
+///
+/// Heavy CPU background lanes (texture BC7/BC5 compression, collider convex cooking, editor
+/// navigation baking) share this single pool so simultaneous background workloads cannot
+/// oversubscribe the foreground frame thread (`Player::jobs`) or WASAPI audio. Blocking file
+/// I/O (`Kind::Load`, pack streaming I/O, `.navmesh` disk writer) stays on separate
+/// lightweight threads so I/O waits never stall CPU workers and interactive loads are never
+/// starved by multi-second background bakes.
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundJobs {
+    pool: Arc<Mutex<Option<Arc<ThreadPool>>>>,
+}
+
+impl BackgroundJobs {
+    /// Returns the shared background CPU pool, creating it lazily on first use.
+    pub(crate) fn pool(&self) -> std::io::Result<Arc<ThreadPool>> {
+        let mut slot = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pool) = slot.as_ref() {
+            return Ok(Arc::clone(pool));
+        }
+        let workers = default_background_workers();
+        let pool = Arc::new(
+            ThreadPool::builder()
+                .workers(workers)
+                .external_participants(8)
+                .thread_name("engine-bg-cpu")
+                .on_thread_start(|_| set_priority(Priority::BelowNormal))
+                .build()
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?,
+        );
+        *slot = Some(Arc::clone(&pool));
+        Ok(pool)
+    }
+}
+
+/// Default worker count for the unified background CPU pool (MT-10):
+/// `clamp(P / 2, 1, 4)` over available physical cores (`ENGINE_BG_WORKERS` overrides).
+pub(crate) fn default_background_workers() -> usize {
+    if let Ok(raw) = std::env::var("ENGINE_BG_WORKERS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n > 0
+    {
+        return n.clamp(1, ThreadPool::max_participants().saturating_sub(8).max(1));
+    }
+    let fallback_logical =
+        std::thread::available_parallelism().map_or(2, core::num::NonZeroUsize::get);
+    #[cfg(windows)]
+    let avail_physical = engine_platform::cpu::CpuTopology::query()
+        .ok()
+        .map(|t| t.available_for_process().physical_cores(None))
+        .filter(|&p| p > 0)
+        .unwrap_or_else(|| (fallback_logical / 2).max(1));
+    #[cfg(not(windows))]
+    let avail_physical = (fallback_logical / 2).max(1);
+    (avail_physical / 2).clamp(1, 4)
+}
 
 /// Jobs a thread's queue holds at once (more wait on the frame's side).
 const QUEUE: usize = 256;
@@ -186,6 +247,7 @@ enum Kind {
 /// The loader: its threads, the jobs going to them and the results coming back.
 pub(crate) struct Loader {
     root: PathBuf,
+    bg_cpu: BackgroundJobs,
     loading: Lane,
     compressing: Lane,
     cooking: Lane,
@@ -212,10 +274,11 @@ struct Running {
 }
 
 impl Loader {
-    /// A loader for files under `root` (its threads not started yet).
-    pub(crate) fn new(root: PathBuf) -> Self {
+    /// A loader sharing `bg_cpu` with other engine/editor background CPU tasks (MT-10).
+    pub(crate) fn new_with_bg_jobs(root: PathBuf, bg_cpu: BackgroundJobs) -> Self {
         Self {
             root,
+            bg_cpu,
             loading: Lane::new(Kind::Load),
             compressing: Lane::new(Kind::Compress),
             cooking: Lane::new(Kind::Cook),
@@ -232,7 +295,7 @@ impl Loader {
         };
         lane.in_flight += 1;
         lane.backlog.push_back(job);
-        lane.send(&self.root);
+        lane.send(&self.root, &self.bg_cpu);
     }
 
     /// Whether loading jobs are given and not taken back (compression and colliders
@@ -248,9 +311,9 @@ impl Loader {
 
     /// Appends the results come back since the last call to `out`.
     pub(crate) fn take(&mut self, out: &mut Vec<Done>) {
-        self.loading.take(out, &self.root);
-        self.compressing.take(out, &self.root);
-        self.cooking.take(out, &self.root);
+        self.loading.take(out, &self.root, &self.bg_cpu);
+        self.compressing.take(out, &self.root, &self.bg_cpu);
+        self.cooking.take(out, &self.root, &self.bg_cpu);
     }
 
     /// Waits a moment for loading results (the frame waiting for its assets): until one
@@ -280,7 +343,7 @@ impl Lane {
     }
 
     /// Appends the lane's results come back to `out`.
-    fn take(&mut self, out: &mut Vec<Done>, root: &Path) {
+    fn take(&mut self, out: &mut Vec<Done>, root: &Path, bg_cpu: &BackgroundJobs) {
         if let Some(running) = &self.running {
             while let Ok(done) = running.done.try_recv() {
                 self.in_flight -= 1;
@@ -291,11 +354,11 @@ impl Lane {
             self.in_flight -= here.len();
             out.extend(here.drain(..));
         }
-        self.send(root);
+        self.send(root, bg_cpu);
     }
 
     /// The backlog into the queue, the thread started for the first job.
-    fn send(&mut self, root: &Path) {
+    fn send(&mut self, root: &Path, bg_cpu: &BackgroundJobs) {
         if self.backlog.is_empty() {
             return;
         }
@@ -312,13 +375,13 @@ impl Lane {
         }
         let running = match &mut self.running {
             Some(running) => running,
-            None => match start(root.to_path_buf(), self.kind) {
+            None => match start(root.to_path_buf(), self.kind, bg_cpu) {
                 Ok(running) => self.running.insert(running),
                 Err(e) => {
                     // No thread: the jobs are done where they are given.
                     log::warn!(target: "engine_app::assets", "the loading thread: {e}");
                     self.here = Some(VecDeque::new());
-                    return self.send(root);
+                    return self.send(root, bg_cpu);
                 }
             },
         };
@@ -364,21 +427,31 @@ impl Drop for Loader {
 /// A loader's thread: takes every job given, runs them on its pool and sends each result
 /// back once done; parks while there is nothing to do. The compressing thread stops
 /// between two pairs of textures when the loader goes.
-fn start(root: PathBuf, kind: Kind) -> std::io::Result<Running> {
+///
+/// MT-10 separation of blocking I/O and CPU compute:
+/// - `Kind::Load` runs on a lightweight dedicated 2-worker `BelowNormal` I/O+decode pool so
+///   blocking `std::fs::read` calls never stall the background CPU pool and interactive loads
+///   never wait behind multi-second compression, cooking, or navmesh baking.
+/// - `Kind::Compress` and `Kind::Cook` share the single unified `bg_cpu` pool
+///   (`clamp(P / 2, 1, 4)` `BelowNormal` workers) without registering their coordinators, so
+///   all heavy background CPU work stays strictly within one bounded budget.
+fn start(root: PathBuf, kind: Kind, bg_cpu: &BackgroundJobs) -> std::io::Result<Running> {
     let (name, priority) = match kind {
         Kind::Load => ("engine-load", Priority::BelowNormal),
         Kind::Compress => ("engine-compress", Priority::Lowest),
         Kind::Cook => ("engine-cook", Priority::Lowest),
     };
-    let workers = std::thread::available_parallelism()
-        .map_or(2, |n| n.get() / 2)
-        .clamp(1, 8);
-    let pool = ThreadPool::builder()
-        .workers(workers)
-        .thread_name(name)
-        .on_thread_start(move |_| set_priority(priority))
-        .build()
-        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    let pool: Arc<ThreadPool> = match kind {
+        Kind::Load => Arc::new(
+            ThreadPool::builder()
+                .workers(2)
+                .thread_name("engine-load-io")
+                .on_thread_start(move |_| set_priority(Priority::BelowNormal))
+                .build()
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?,
+        ),
+        Kind::Compress | Kind::Cook => bg_cpu.pool()?,
+    };
     let (jobs, mut incoming) = spsc::channel::<Job>(QUEUE);
     let (done, results) = mpsc::channel::<Done>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -387,10 +460,6 @@ fn start(root: PathBuf, kind: Kind) -> std::io::Result<Running> {
         .name(String::from(name))
         .spawn(move || {
             set_priority(priority);
-            if kind == Kind::Compress {
-                // It helps while it waits for its textures. Not registered: it waits idle.
-                let _ = pool.register_current_thread();
-            }
             let mut batch = Vec::new();
             loop {
                 while let Some(job) = incoming.pop() {
@@ -415,7 +484,7 @@ fn start(root: PathBuf, kind: Kind) -> std::io::Result<Running> {
                     }),
                     Kind::Compress => {
                         while !batch.is_empty() && !stopping.load(Ordering::Acquire) {
-                            let pool = &pool;
+                            let pool = pool.as_ref();
                             let two = batch.len().min(2);
                             pool.scope(|s| {
                                 for job in batch.drain(..two) {
@@ -774,4 +843,58 @@ fn set_priority(priority: Priority) {
     }
     #[cfg(not(windows))]
     let _ = priority;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn background_jobs_shares_one_bounded_pool_without_deadlock_or_starvation() {
+        let bg = BackgroundJobs::default();
+        let p1 = bg.pool().unwrap();
+        let p2 = bg.clone().pool().unwrap();
+        assert!(Arc::ptr_eq(&p1, &p2));
+        let workers = p1.num_workers();
+        assert!(
+            (1..=4).contains(&workers),
+            "expected default background pool within 1..=4, got {workers}"
+        );
+
+        // Simulate 4 concurrent background subsystems (compression with nested parallel_for,
+        // collider cooking, navmesh baking, and general CPU decode) hitting the single pool
+        // simultaneously from separate external threads -> zero deadlock, zero starvation.
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for lane in 0..4usize {
+            let pool = Arc::clone(&p1);
+            let done = Arc::clone(&completed);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..8 {
+                    let pool_ref = pool.as_ref();
+                    let done_ref = done.as_ref();
+                    pool_ref.scope(|s| {
+                        for _ in 0..2 {
+                            s.spawn(move || {
+                                if lane == 0 {
+                                    // Nested parallel_for inside worker (texture BC7 path).
+                                    pool_ref.parallel_for(16, 4, |_, range| {
+                                        done_ref.fetch_add(range.len(), Ordering::Relaxed);
+                                    });
+                                } else {
+                                    done_ref.fetch_add(1, Ordering::Relaxed);
+                                }
+                            });
+                        }
+                    });
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // lane 0: 8 * 2 * 16 = 256; lanes 1..3: 3 * 8 * 2 = 48 -> total 304.
+        assert_eq!(completed.load(Ordering::Acquire), 304);
+    }
 }
