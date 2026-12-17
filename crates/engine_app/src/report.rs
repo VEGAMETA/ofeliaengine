@@ -44,6 +44,10 @@ pub struct FrameReport {
     pub ticks: u32,
     /// The game's tick hooks.
     pub simulate: f64,
+    /// Of `simulate`, 3D physics stepping (`ScenePhysics::step`), summed over all ticks of the frame.
+    pub physics3d: f64,
+    /// Of `simulate`, 2D physics synchronization and stepping (`ScenePhysics2d`), summed over all ticks of the frame.
+    pub physics2d: f64,
     /// Transform propagation, over the ticks.
     pub propagate: f64,
     /// Extraction into the GPU scene, over the ticks.

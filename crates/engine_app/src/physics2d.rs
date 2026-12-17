@@ -507,6 +507,11 @@ impl ScenePhysics2d {
         &mut self.backend
     }
 
+    /// Summary counts of the 2D physics world and its last step.
+    pub fn stats(&self) -> engine_physics2d::Physics2dStats {
+        self.backend.stats()
+    }
+
     /// The current Box2D body of a scene entity.
     pub fn body_of(&self, entity: Entity) -> Option<BodyId> {
         self.bodies.get(&entity)?.body

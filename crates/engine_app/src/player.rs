@@ -217,6 +217,16 @@ const NO_SUN: DirectionalLight = DirectionalLight {
 /// The most UI canvases a frame draws.
 pub const MAX_UI_CANVASES: usize = 16;
 
+/// System render-graph scope id for the main scene viewport (disjoint from
+/// `engine_render::viewport::ViewportId::raw()` via [`engine_render::graph::SYSTEM_SCOPE_BIT`]).
+pub const SCOPE_MAIN_VIEW: u32 = engine_render::graph::SYSTEM_SCOPE_BIT | 1;
+/// System render-graph scope id for the detached game window (`Player::open_view_window`).
+pub const SCOPE_GAME_WINDOW: u32 = engine_render::graph::SYSTEM_SCOPE_BIT | 2;
+/// System render-graph scope id for asset/material/model/node previews.
+pub const SCOPE_PREVIEWS: u32 = engine_render::graph::SYSTEM_SCOPE_BIT | 3;
+/// System render-graph scope id for game UI canvases and the editor overlay.
+pub const SCOPE_UI_OVERLAY: u32 = engine_render::graph::SYSTEM_SCOPE_BIT | 4;
+
 /// Why the player could not start or run a frame: what was being done, and the error.
 #[derive(Debug)]
 pub struct AppError {
@@ -3636,6 +3646,8 @@ impl Player {
         let held = Cell::new(held_at_start);
         // The ticks that simulated (the runtime also counts the steps a still world skips).
         let simulated = Cell::new(0u32);
+        let physics3d_us = Cell::new(0.0f64);
+        let physics2d_us = Cell::new(0.0f64);
         let stages = {
             let game_cell = RefCell::new(&mut *game);
             // Scripts run in both stages, before the game's own hooks (ADR 0114 §7), only
@@ -3811,7 +3823,9 @@ impl Player {
                             let game = game_cell.borrow();
                             let own = own_physics.borrow();
                             let physics = game.physics().or(own.as_deref());
+                            let t_p2d = Instant::now();
                             crate::physics2d::prepare(&mut physics2d.borrow_mut(), world, dt);
+                            physics2d_us.set(physics2d_us.get() + us(t_p2d));
                             let scene2d = physics2d.borrow();
                             let stopped =
                                 crate::script_physics2d::with_scene(scene2d.as_deref(), || {
@@ -3852,12 +3866,16 @@ impl Player {
                         assets.borrow_mut().fire_events(world);
                         assets.borrow_mut().place_sockets(world);
                         game_cell.borrow_mut().tick(world, dt);
-                        if let Some(own) = own_physics.borrow_mut().as_mut()
-                            && let Err(e) = own.step(world, dt)
-                        {
-                            say_once(physics_error, &e.to_string());
+                        if let Some(own) = own_physics.borrow_mut().as_mut() {
+                            let t_p3d = Instant::now();
+                            if let Err(e) = own.step(world, dt) {
+                                say_once(physics_error, &e.to_string());
+                            }
+                            physics3d_us.set(physics3d_us.get() + us(t_p3d));
                         }
+                        let t_p2d = Instant::now();
                         crate::physics2d::step(&mut physics2d.borrow_mut(), world, dt);
+                        physics2d_us.set(physics2d_us.get() + us(t_p2d));
                         // Hosting: the pawns given, the events, the snapshots out.
                         if let Some(host) = net.as_mut() {
                             host.host_tick_end(world, Instant::now());
@@ -3888,6 +3906,8 @@ impl Player {
         report.ticks = stages.ticks;
         self.ticks_run += u64::from(simulated.get());
         report.simulate = stages.simulate_us;
+        report.physics3d = physics3d_us.get();
+        report.physics2d = physics2d_us.get();
         report.propagate = stages.propagate_us;
         report.extract = stages.extract_us;
         report.interpolate = stages.interpolate_us + stages.present_us;
@@ -4418,6 +4438,12 @@ impl Player {
                 },
                 load: LoadOp::DontCare,
             };
+            let (view_scope, view_label) = if view_texture.is_some() {
+                (SCOPE_GAME_WINDOW, "Game Window")
+            } else {
+                (SCOPE_MAIN_VIEW, "Main Viewport")
+            };
+            fg.begin_scope(view_scope, view_label);
             let view_frame = match generated {
                 // A 2D view (ADR 0125): the sprites recorded at the frame's pose between the
                 // last two ticks (a joined client's at its newest), with the images made
@@ -4475,33 +4501,44 @@ impl Player {
                     )
                     .map_err(AppError::at("the view's passes"))?,
             };
-            if let Some(drawing) = node_previews {
-                self.previews.declare_nodes(
-                    &mut fg,
-                    context.ring,
-                    &self.device,
-                    &self.bindless,
-                    self.renderer.forward(),
-                    &mats,
-                    drawing,
-                    frame.number,
-                );
-            }
-            if preview.is_some() || live.is_some() {
-                self.previews.declare(
-                    &mut fg,
-                    &mut context,
-                    &self.renderer,
-                    &geo,
-                    &mats,
-                    preview.as_ref(),
-                    live.as_ref(),
-                )?;
+            fg.end_scope();
+            if node_previews.is_some() || preview.is_some() || live.is_some() {
+                fg.begin_scope(SCOPE_PREVIEWS, "Previews");
+                if let Some(drawing) = node_previews {
+                    self.previews.declare_nodes(
+                        &mut fg,
+                        context.ring,
+                        &self.device,
+                        &self.bindless,
+                        self.renderer.forward(),
+                        &mats,
+                        drawing,
+                        frame.number,
+                    );
+                }
+                if preview.is_some() || live.is_some() {
+                    self.previews.declare(
+                        &mut fg,
+                        &mut context,
+                        &self.renderer,
+                        &geo,
+                        &mats,
+                        preview.as_ref(),
+                        live.as_ref(),
+                    )?;
+                }
+                fg.end_scope();
             }
             // The UI: on the real frame and on a generated one shown before it; with DLSS
             // frame generation alone into a layer of its own, cleared to nothing
             // (Streamline composites it over the frames it generates), then over the
             // copied frame.
+            let has_ui_or_overlay = (self.dlss.is_some() && !layer.is_empty())
+                || (self.ui.is_some() && !layer.is_empty())
+                || overlay.is_some();
+            if has_ui_or_overlay {
+                fg.begin_scope(SCOPE_UI_OVERLAY, "UI & Overlay");
+            }
             let ui_target = (self.dlss.is_some() && !layer.is_empty()).then(|| {
                 let texture = fg.create_texture(
                     "ui layer",
@@ -4583,6 +4620,9 @@ impl Player {
                     }),
                 })?;
             }
+            if has_ui_or_overlay {
+                fg.end_scope();
+            }
             if let Some(encode) = &self.encode {
                 encode.add_composite_pass(
                     &mut fg,
@@ -4611,6 +4651,7 @@ impl Player {
                 offscreen.add_pass(&mut fg, texture, frame.number);
             }
             if let (Some(ui), Some(_), Some(backbuffer)) = (&self.ui, ui_target, backbuffer) {
+                fg.begin_scope(SCOPE_UI_OVERLAY, "UI & Overlay");
                 ui.renderer
                     .add_passes(
                         &mut fg,
@@ -4622,6 +4663,7 @@ impl Player {
                         &view_frame,
                     )
                     .map_err(AppError::at("the UI"))?;
+                fg.end_scope();
             }
             if let (Some(generation), Some(id)) = (&self.dlss, frame_id)
                 && let Some(input) = view_frame.dlss_generation_input(&camera, target, ui_target)
@@ -5662,4 +5704,29 @@ pub(crate) fn load_layout(path: &Path) -> crate::MixerFile {
         log::warn!(target: "engine_app::sound", "{e}: the built-in buses play");
         crate::MixerFile::builtin()
     })
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn system_scopes_are_distinct_and_disjoint_from_viewports() {
+        let scopes = [
+            SCOPE_MAIN_VIEW,
+            SCOPE_GAME_WINDOW,
+            SCOPE_PREVIEWS,
+            SCOPE_UI_OVERLAY,
+        ];
+        for (i, &a) in scopes.iter().enumerate() {
+            assert_ne!(
+                a & engine_render::graph::SYSTEM_SCOPE_BIT,
+                0,
+                "system scope must set SYSTEM_SCOPE_BIT"
+            );
+            for &b in &scopes[i + 1..] {
+                assert_ne!(a, b, "system scopes must be unique");
+            }
+        }
+    }
 }
