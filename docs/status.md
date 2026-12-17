@@ -1925,6 +1925,11 @@ Left in the core: recording on the job system.
     - **COMP-6** Document verified minimum hardware and driver requirements for each game.
     - **COMP-7** Decide whether the measured coverage gap justifies a second backend such as Direct3D 12.
 - **Deferred (owner's request):** further tilemap features and external AI agent integration. §5 retains the historical queue.
+  - **Salva + Jolt (3D fluids, no scheduled milestone).** Implement a Jolt adapter for
+    [Salva's coupling interface](https://docs.rs/salva3d/latest/salva3d/coupling/trait.CouplingManager.html).
+    Support [DFSPH and IISPH](https://docs.rs/salva3d/latest/salva3d/solver/index.html).
+    Test moving boundaries and forces on dynamic bodies, then compare stability,
+    CPU time and memory at the same fixed timestep and particle count.
 
 ## 5. Queue (in order)
 
