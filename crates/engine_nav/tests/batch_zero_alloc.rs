@@ -6,7 +6,8 @@
 use engine_core::jobs::ThreadPool;
 use engine_core::math::Vec3;
 use engine_nav::{
-    BakeSettings, NavMesh, NavQueryPool, PathBatchOut, PathRequest, PathStatus, bake,
+    BakeSettings, NavMesh, NavPathQueue, NavQueryPool, PathBatchOut, PathRequest, PathStatus,
+    PollResult, bake,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -111,6 +112,42 @@ fn steady_state_parallel_batch_does_not_allocate() {
             "steady-state find_paths_batch allocated with cap={cap}"
         );
     }
+
+    // Also verify NavPathQueue steady state (submit 64 -> step_tick on ThreadPool -> poll 64).
+    let mut queue = NavPathQueue::default();
+    queue.sync_mesh(Some(&mesh), Some(&jobs)).unwrap();
+    let mut tickets = Vec::with_capacity(64);
+    let mut corners = Vec::with_capacity(64);
+    for _ in 0..4 {
+        tickets.clear();
+        for req in &requests[..64] {
+            tickets.push(queue.submit(*req).unwrap());
+        }
+        assert_eq!(queue.step_tick(Some(&jobs)), 64);
+        for &t in &tickets {
+            assert_eq!(queue.poll(t, &mut corners), PollResult::Complete);
+        }
+    }
+    ALLOCATIONS.store(0, Ordering::SeqCst);
+    COUNTING.store(true, Ordering::SeqCst);
+    for _ in 0..40 {
+        assert!(!queue.sync_mesh(Some(&mesh), Some(&jobs)).unwrap());
+        tickets.clear();
+        for req in &requests[..64] {
+            tickets.push(queue.submit(*req).unwrap());
+        }
+        assert_eq!(queue.step_tick(Some(&jobs)), 64);
+        for &t in &tickets {
+            assert_eq!(queue.poll(t, &mut corners), PollResult::Complete);
+        }
+    }
+    COUNTING.store(false, Ordering::SeqCst);
+    let q_allocs = ALLOCATIONS.load(Ordering::SeqCst);
+    println!("NavPathQueue(7w+main, 40 ticks × 64 paths): {q_allocs} Rust allocations");
+    assert_eq!(
+        q_allocs, 0,
+        "steady-state NavPathQueue allocated on Rust heap"
+    );
 
     jobs.unregister_current_thread();
 }
