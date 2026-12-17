@@ -1086,8 +1086,7 @@ the 2D gizmo, images dropped as sprites) is E13-1b.
   - a clip's frames changed in the tab;
   - renames followed in scenes that are not open;
   - padding between cells for linear filtering;
-  - tag user data and layer names (for example, a layer per sprite part);
-  - a despawned sprite's graph state let go.
+  - tag user data and layer names (for example, a layer per sprite part).
 
 ## As built (E13-3a, 2026-11-01): tile sets and tile maps as data
 
@@ -1188,7 +1187,6 @@ the 2D gizmo, images dropped as sprites) is E13-1b.
   - animated tiles (`frames`, `phases`);
   - a rotated map;
   - a `.tileset` edited while running (it is read once);
-  - a despawned map's cells let go;
   - padding for linear filtering;
   - painting and the Tiles panel (E13-3c).
 
@@ -1539,3 +1537,18 @@ Integrates `engine_render2d`'s 2D lighting into `engine_scene`, `engine_runtime`
   the texture import inspector, viewport icons and reach/occluder overlays, and syncs its 2D
   camera's `light_path_2d` from the scene's active orthographic camera for visual parity with
   `Player`. Tile-set occluders remain deferred with tilemaps.
+
+## Entity lifetime (2026-12-17)
+
+The [cache audit](../research/entity-cache-lifetime.md) found that reusing a slot
+never overwrites a map entry keyed by an earlier generation. The player uses
+the existing [component removal logs](0064-gpu-scene-extraction-runtime.md)
+to drop a sprite graph when either its `Sprite` or its `Animator` goes, and
+to drop a parsed layer when its `TileMap` goes. Despawning logs both losses
+where applicable. A despawn-only log would miss component removal, and scanning
+all cached entities would add work to unchanged frames.
+
+Tracking starts on first use. Animation drains before each tick's graph update.
+Presentation drains even when paused or drawing a 3D view. A change to
+`resync_epoch` discards cached values after clear or restore. Rebuilt graphs
+start fresh, and maps are parsed on demand when the 2D view returns.

@@ -21,6 +21,10 @@ Last updated: 2026-12-17.
   both RTX 4060 Ti (`0.130` → `0.165 ms/frame`, cold start `0.46 s`) and Radeon 2-CU
   (cold start `0.47 s`).
 
+- **[Entity cache audit](research/entity-cache-lifetime.md) (ADR 0125).** Sprite
+  animation graphs and tile layers now retire on component removal and despawn.
+  Reusing a source index no longer loses the replacement audio track.
+
 - **2D lighting — scenes, editor, build and Luau (#539, #541, ADR 0125, E13-6 Stage 1 + Stage 2).**
   Opt-in 2D lights (`Light2d` `Pod` component: point, spot, directional, ambient; hard and
   5-tap filtered 1,024-texel polygon shadow strips; `Occluder2d` boxes, concave polygons and
