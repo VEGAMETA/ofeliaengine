@@ -4140,6 +4140,8 @@ impl Player {
         // An orthographic main camera's view is a 2D view (ADR 0125): its sprites instead
         // of the scene passes.
         let two_d = camera.is_orthographic();
+        self.sprites
+            .prune(&mut self.runtime.world, &mut self.assets, two_d);
         let two_d_lit = two_d && self.lights2d.has_active(&self.runtime.world);
         let prepare = PrepareContext {
             device: &self.device,

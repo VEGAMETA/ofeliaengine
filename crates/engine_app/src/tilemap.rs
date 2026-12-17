@@ -277,6 +277,7 @@ type DrawnMaps = engine_ecs::QueryState<
 /// The tile maps' runtime (ADR 0125's E13-3b): each map's cells read when it changes, and
 /// its visible chunks recorded into the 2D canvas, a quad a chunk.
 pub(crate) struct TileLayers {
+    epoch: Option<u64>,
     changed: ChangedMaps,
     drawn: DrawnMaps,
     layers: std::collections::HashMap<engine_ecs::Entity, Layer>,
@@ -286,6 +287,7 @@ pub(crate) struct TileLayers {
 impl TileLayers {
     pub(crate) fn new(world: &mut engine_ecs::World) -> Self {
         Self {
+            epoch: None,
             changed: engine_ecs::QueryState::new(world),
             drawn: engine_ecs::QueryState::new(world),
             layers: std::collections::HashMap::new(),
@@ -293,9 +295,33 @@ impl TileLayers {
         }
     }
 
+    /// Drain every frame, even outside a 2D view. Start logging only once we
+    /// are about to cache a map. A restore marks all restored chunks changed.
+    pub(crate) fn prune(&mut self, world: &mut engine_ecs::World, two_d: bool) {
+        let Some(epoch) = &mut self.epoch else {
+            if two_d && self.changed.entity_count(world) != 0 {
+                world.track_removals::<TileMap>();
+                self.epoch = Some(world.resync_epoch());
+            }
+            return;
+        };
+        if *epoch != world.resync_epoch() {
+            self.layers.clear();
+            *epoch = world.resync_epoch();
+        }
+        world.drain_removed::<TileMap>(|e| {
+            self.layers.remove(&e);
+        });
+    }
+
+    fn read_changes(&mut self, world: &engine_ecs::World) {
+        self.changed.for_each_readonly(world, |(e, map)| {
+            self.layers.entry(e).or_default().read(map);
+        });
+    }
+
     /// Records the visible chunks of every shown map into `canvas`, its place in the draw
-    /// order from `order` (layer, order, y); returns the chunks drawn. A map's cells are
-    /// read again when it changed; its tile set and their images are asked of `assets`.
+    /// order from `order` (layer, order, y). Call after `prune`.
     pub(crate) fn record(
         &mut self,
         world: &engine_ecs::World,
@@ -305,15 +331,13 @@ impl TileLayers {
         view: Option<crate::sprites::ViewRect>,
     ) -> u32 {
         engine_profiler::zone!("app::TileLayers::record");
+        self.read_changes(world);
         let Self {
-            changed,
             drawn,
             layers,
             entries,
+            ..
         } = self;
-        changed.for_each_readonly(world, |(e, map)| {
-            layers.entry(e).or_default().read(map);
-        });
         let mut count = 0;
         drawn.for_each_readonly(world, |(e, map, global)| {
             if map.hidden || map.tile_set.is_none() {
@@ -418,6 +442,42 @@ pub fn cell_value(tile: &str, orientation: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_layers_drop_removed_maps_even_outside_2d() {
+        let mut world = engine_ecs::World::new();
+        let mut layers = TileLayers::new(&mut world);
+        let mut empty = engine_ecs::Snapshot::new();
+        assert!(world.save(&mut empty).is_ok());
+        let mut map = TileMap::default();
+        map.set(0, 0, Some("k2:0,3"));
+        map.set(CHUNK, 0, Some("k2:0,3"));
+        let mut e = world.spawn((map.clone(),));
+        for _ in 0..128 {
+            layers.prune(&mut world, true);
+            layers.read_changes(&world);
+            assert_eq!(layers.layers.len(), 1);
+            assert_eq!(layers.layers[&e].chunks.len(), 2);
+            assert!(world.despawn(e));
+            let next = world.spawn((map.clone(),));
+            assert_eq!(next.index(), e.index());
+            assert_ne!(next, e);
+            e = next;
+        }
+        layers.prune(&mut world, true);
+        layers.read_changes(&world);
+        world.remove::<TileMap>(e);
+        map.set(CHUNK, 0, None);
+        world.insert(e, map);
+        layers.prune(&mut world, false);
+        assert!(layers.layers.is_empty());
+        layers.prune(&mut world, true);
+        layers.read_changes(&world);
+        assert_eq!(layers.layers[&e].chunks.len(), 1);
+        assert!(world.restore(&empty).is_ok());
+        layers.prune(&mut world, false);
+        assert!(layers.layers.is_empty());
+    }
 
     /// Cells set and read across chunks and negative places; rows written with runs and
     /// without trailing empties; emptied rows and chunks gone.

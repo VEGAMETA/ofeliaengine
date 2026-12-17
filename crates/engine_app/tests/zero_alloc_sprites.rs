@@ -60,7 +60,23 @@ fn frames_with_moving_sprites_do_not_allocate() {
         return;
     };
     player.assets_mut().add_paths(&paths);
+    // Exercise both removal logs in a steady frame, including a cached map that
+    // has no drawable tile set.
+    let graph = AssetId::new();
+    player
+        .assets_mut()
+        .set_anim_graph(graph, Some(&engine_scene::AnimGraphFile::default()));
     let world = player.world_mut();
+    let mut map = engine_app::TileMap::default();
+    map.set(0, 0, Some("k2:0,3"));
+    world.spawn((map,));
+    world.spawn((
+        Sprite::new(AssetRef::file(ids[0])),
+        engine_runtime::Animator {
+            graph: AssetRef::file(graph),
+            ..engine_runtime::Animator::default()
+        },
+    ));
     // The main camera: orthographic, over the test's perspective one.
     world.spawn((
         Transform::IDENTITY,
