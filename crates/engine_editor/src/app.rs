@@ -30217,7 +30217,7 @@ impl Editor {
         } else {
             let msg = format!(
                 "Cannot locate Cargo workspace to build with Tracy {}; run `cargo build \
-                 --profile profiling --features engine_profiler/tracy-ondemand` manually",
+                 --profile profiling --features editor,engine_editor/tracy-ondemand` manually",
                 engine_profiler::TRACY_VERSION
             );
             log::warn!(target: "engine_editor", "{msg}");

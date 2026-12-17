@@ -126,11 +126,14 @@ normal and shipping builds.
   - when `engine_profiler::ENABLED` is true, spawns `tracy-profiler.exe -a 127.0.0.1`
     (discovered via `TRACY_PROFILER`, `target/tools/`, or `PATH`) and shows live connection
     state (`engine_profiler::is_connected()`);
-  - when `engine_profiler::ENABLED` is false, runs a background `--profile profiling
-    --features ...engine_profiler/tracy-ondemand` build (supporting both projects with a Rust
-    game crate and standalone editor projects), copies the executable into `.ofelia/run/`,
-    saves the session, hands over with `ENGINE_EDITOR_OPEN_TRACY=1`, and auto-connects on
-    startup. If the build or handover fails, the current session stays intact.
+  - when `engine_profiler::ENABLED` is false, runs a background `--profile profiling`
+    build forwarding `tracy-ondemand` through `engine_editor` (`--features
+    editor,engine_editor/tracy-ondemand` for Rust game crates, automatically supplying
+    `profile.profiling` via Cargo `--config` for existing projects whose `Cargo.toml`
+    predates `[profile.profiling]`, and `-p engine_editor --bin editor --features
+    tracy-ondemand` for standalone editor projects), copies the executable into
+    `.ofelia/run/`, saves the session, hands over with `ENGINE_EDITOR_OPEN_TRACY=1`, and
+    auto-connects on startup. If the build or handover fails, the current session stays intact.
   - **Fiber zones in `tracy-ondemand`:** `tracy-client`'s on-demand C API does not expose
     per-zone connection tokens for closing/reopening fiber zones across script debugger
     stops (`engine_profiler::{enter_fiber, leave_fiber}` are no-ops under `tracy-ondemand`).

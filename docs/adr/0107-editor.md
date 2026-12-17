@@ -2547,8 +2547,11 @@ workflow (Codex decisions 1A + 2A + 3A, also recorded in ADR 0003).
     clicking **Open in Tracy** (`profiler.open_tracy`) launches `tracy-profiler.exe -a
     127.0.0.1` (resolved via `TRACY_PROFILER`, `target/tools/`, `PATH`) and shows live
     connection status.
-  - In standard builds, spawns a background `--profile profiling --features
-    ...engine_profiler/tracy-ondemand` build (supporting both Rust game crates and
+  - In standard builds, spawns a background `--profile profiling` build using
+    `engine_editor/tracy-ondemand` (`--features editor,engine_editor/tracy-ondemand` for
+    Rust game crates—supplying `profile.profiling` via `--config` when an existing
+    project's `Cargo.toml` omits it, while `ofeliaengine new` includes `[profile.profiling]`
+    for new projects—and `-p engine_editor --bin editor --features tracy-ondemand` for
     standalone editor projects), copies the executable into `.ofelia/run/`, saves the
     session, hands over with `ENGINE_EDITOR_OPEN_TRACY=1`, and auto-connects on startup.
     Build or handover failures preserve the running session.

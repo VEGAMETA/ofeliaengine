@@ -30,9 +30,11 @@ run `Profiler: Open in Tracy` from the command palette):
 - In a Tracy-enabled build (`engine_profiler/tracy` or `engine_profiler/tracy-ondemand`),
   the editor launches `tracy-profiler.exe -a 127.0.0.1` and displays connection status.
 - In a standard (Tracy-free) editor build, the editor builds a `profiling` binary with
-  `engine_profiler/tracy-ondemand` in the background (for both Rust game projects and
-  standalone editor projects), saves your session, restarts seamlessly into it, and opens
-  Tracy automatically. On build error your current session stays untouched.
+  `engine_editor/tracy-ondemand` (forwarding `engine_profiler/tracy-ondemand`) in the
+  background (for both Rust game projects—automatically providing the `profiling` profile
+  via Cargo `--config` if an existing project's `Cargo.toml` omits it—and standalone editor
+  projects), saves your session, restarts seamlessly into it, and opens Tracy automatically.
+  On build error your current session stays untouched.
 - The editor looks for `tracy-profiler.exe` (v0.14.1) in `TRACY_PROFILER` (file or
   directory), `<root>/target/tools/`, and `PATH`.
 

@@ -10,6 +10,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Forward Tracy's profiler features so external game crates (which depend on `engine_editor`
+# rather than `engine_profiler` directly) can build with
+# `--features editor,engine_editor/tracy-ondemand` or `--features editor,engine_editor/tracy`
+# (ADR 0003, ADR 0107 E14.1).
+tracy = ["engine_profiler/tracy"]
+tracy-ondemand = ["engine_profiler/tracy-ondemand"]
+
 [dependencies]
 # Luau's own type checker and linter for the code editor (ADR 0107 §6, E8-3).
 engine_luau_analysis.workspace = true
