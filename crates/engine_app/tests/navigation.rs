@@ -199,7 +199,7 @@ fn measure_nav_path_rust_vec_vs_luau_table_overhead() {
     }
     let reused_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
 
-    // 2. Fresh temporary Rust Vec::new() per call (mirrors current nav_path temporary Vec).
+    // 2. Fresh temporary Rust Vec::new() per call (historical baseline before thread-local reuse).
     let t1 = Instant::now();
     for _ in 0..iters {
         let mut temp = Vec::new();
@@ -208,7 +208,7 @@ fn measure_nav_path_rust_vec_vs_luau_table_overhead() {
     }
     let temp_vec_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
 
-    // 3. Full Luau nav.path(from, to) call (Detour + temporary Rust Vec + Luau sequence table).
+    // 3. Full Luau nav.path(from, to) call (Detour + reused thread-local scratch Vec + Luau sequence table).
     let root = std::env::temp_dir().join(format!(
         "ofelia-nav-path-bench-{}",
         engine_scene::AssetId::new()
@@ -248,9 +248,9 @@ return Bench
     host.tick(&mut world, 1.0 / 60.0);
     let luau_total_ns = t2.elapsed().as_nanos() as f64 / iters as f64;
     let rust_vec_delta_ns = (temp_vec_ns - reused_ns).max(0.0);
-    let luau_table_delta_ns = (luau_total_ns - temp_vec_ns).max(0.0);
+    let luau_table_delta_ns = (luau_total_ns - reused_ns).max(0.0);
     println!(
-        "nav.path breakdown ({corners} corners, {iters} iters): Detour reused={reused_ns:.0} ns | +temp Rust Vec={temp_vec_ns:.0} ns (delta +{rust_vec_delta_ns:.0} ns) | full Luau nav.path={luau_total_ns:.0} ns (Luau table+FFI delta +{luau_table_delta_ns:.0} ns)"
+        "nav.path breakdown ({corners} corners, {iters} iters): Detour reused={reused_ns:.0} ns | hypothetical temp Rust Vec={temp_vec_ns:.0} ns (saved +{rust_vec_delta_ns:.0} ns via thread-local reuse) | full Luau nav.path={luau_total_ns:.0} ns (Luau table+FFI delta +{luau_table_delta_ns:.0} ns)"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

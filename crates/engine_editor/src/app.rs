@@ -32621,6 +32621,18 @@ impl<G> EditorGame<G> {
         )
     }
 
+    /// Reads the current Test Path state without triggering recomputation (for verifying
+    /// automatic on-the-fly recomputation after live navmesh rebakes).
+    pub fn navigation_test_path(&self) -> (engine_nav::PathStatus, f32, Vec<Vec3>, String) {
+        let shared = self.shared.borrow();
+        (
+            shared.nav_test.status,
+            shared.nav_test.path_length,
+            shared.nav_test.corners.clone(),
+            shared.nav_test.hud.clone(),
+        )
+    }
+
     /// Latest Play-mode debug line counts `(complete, partial, raycast)` for tests.
     pub fn nav_play_debug_counts(&self) -> (usize, usize, usize) {
         let shared = self.shared.borrow();

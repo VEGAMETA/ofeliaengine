@@ -433,6 +433,9 @@ thread_local! {
     /// The memory category of the hook running now (0: none), put back when a hook a hook
     /// called returns.
     static CATEGORY: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+    /// Reusable scratch corner buffer for `nav.path` so queries make zero Rust heap allocations
+    /// in steady state (only the returned Luau sequence table allocates on the Luau heap).
+    static NAV_CORNERS: RefCell<Vec<Vec3>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The hooks the profiler names (ADR 0114 §11: `script Door.on_tick`).
@@ -3727,30 +3730,31 @@ fn nav_path(
     if !from.is_finite() || !to.is_finite() {
         return Ok((None, "none"));
     }
-    let mut corners = Vec::new();
-    let status = {
-        // SAFETY: the host's world for this stage, with the borrow ending before any Lua
-        // values are made.
-        let world = unsafe { &mut *world_ptr(lua)? };
-        let Some(mesh) = world.resource_mut::<engine_nav::NavMesh>() else {
-            return Ok((None, "none"));
+    NAV_CORNERS.with_borrow_mut(|corners| {
+        corners.clear();
+        let status = {
+            // SAFETY: the host's world for this stage, with the borrow ending before any Lua
+            // values are made.
+            let world = unsafe { &mut *world_ptr(lua)? };
+            let Some(mesh) = world.resource_mut::<engine_nav::NavMesh>() else {
+                return Ok((None, "none"));
+            };
+            let status = mesh.path(from, to, NAV_EXTENT, corners);
+            if let Some(log) = world.resource_mut::<crate::NavDebugLog>()
+                && log.is_enabled()
+            {
+                log.record_path(from, to, status, corners);
+            }
+            status
         };
-        let status = mesh.path(from, to, NAV_EXTENT, &mut corners);
-        if let Some(log) = world.resource_mut::<crate::NavDebugLog>()
-            && log.is_enabled()
-        {
-            log.record_path(from, to, status, &corners);
-        }
-        status
-    };
-    let status = match status {
-        PathStatus::Complete => "complete",
-        PathStatus::Partial => "partial",
-        PathStatus::None => return Ok((None, "none")),
-    };
-    let corners =
-        lua.create_sequence_from(corners.into_iter().map(|p| Vector::new(p.x, p.y, p.z)))?;
-    Ok((Some(corners), status))
+        let status = match status {
+            PathStatus::Complete => "complete",
+            PathStatus::Partial => "partial",
+            PathStatus::None => return Ok((None, "none")),
+        };
+        let table = lua.create_sequence_from(corners.iter().map(|p| Vector::new(p.x, p.y, p.z)))?;
+        Ok((Some(table), status))
+    })
 }
 
 fn nav_raycast(

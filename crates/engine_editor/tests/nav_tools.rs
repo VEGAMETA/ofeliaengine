@@ -201,7 +201,9 @@ return Probe
     );
     assert!(corners.last().unwrap().x < -0.2);
 
-    // 2. Unsaved edits allow live preview without overwriting `.navmesh` on disk.
+    // 2. Live navmesh rebuild + automatic Test Path recomputation on the fly:
+    // Move WallLeft to open the doorway WITHOUT touching A/B; the background preview bake
+    // must automatically update Test Path from Partial -> Complete without overwriting `.navmesh`.
     let saved_bytes = std::fs::read(&sidecar).unwrap();
     let wall = engine_scene::find_named(player.world_mut(), "WallLeft").unwrap();
     game.set(
@@ -220,9 +222,28 @@ return Probe
         saved_bytes,
         "unsaved preview bake must not overwrite sidecar on disk"
     );
-    // Undo back to saved state before closing.
+    let (live_status, live_len, live_corners, live_hud) = game.navigation_test_path();
+    assert_eq!(
+        live_status,
+        PathStatus::Complete,
+        "moving wall must automatically recompute placed Test Path from Partial -> Complete on the fly: {live_hud}"
+    );
+    assert!(live_len >= 7.5 && live_corners.len() >= 2);
+    // Undo moves the wall back -> automatic live rebake (Test Path active) must automatically
+    // revert the placed Test Path back to Partial on the fly without re-placing A/B!
     assert!(game.run_command(player.world_mut(), "edit.undo"));
-    editor_frame(&mut player, &mut game, &mut overlay);
+    let undo_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        editor_frame(&mut player, &mut game, &mut overlay);
+        let (st, _, _, _) = game.navigation_test_path();
+        if st == PathStatus::Partial && !game.nav_bake_busy() {
+            break;
+        }
+        assert!(
+            Instant::now() < undo_deadline,
+            "undoing wall move did not automatically recompute Test Path back to Partial (got {st:?})"
+        );
+    }
     game.end_session(player.world_mut());
     overlay.destroy(&mut player).unwrap();
     drop(player);
@@ -240,8 +261,11 @@ return Probe
     );
     assert!(tiles > 0 && bytes > 0);
 
-    // 4. Race-free mid-bake settings change: start a bake at radius = 0.6, immediately update
-    // settings to radius = 0.25 + cell_size = 0.1 + Auto Bake ON so the doorway opens.
+    // 4. Race-free mid-bake settings change + automatic Test Path recomputation on the fly:
+    // Place A/B first (with no live mesh yet -> None), start a bake at radius = 0.6, and
+    // immediately update settings to radius = 0.25 + cell_size = 0.1 + Auto Bake ON.
+    // Without re-calling set_nav_test_points, Test Path must automatically converge to Complete.
+    let _ = game.set_nav_test_points(Some(from), Some(to));
     assert!(game.run_command(player.world_mut(), "navigation.bake"));
     editor_frame(&mut player, &mut game, &mut overlay);
     std::fs::write(
@@ -249,21 +273,21 @@ return Probe
         "[navigation version=1]\n\nenabled = true\nagent_radius = 0.25\ncell_size = 0.1\n",
     )
     .unwrap();
-    // Wait for asset watcher quiet window + new bake to publish.
+    // Wait for asset watcher quiet window + new bake to publish (read-only check!).
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         editor_frame(&mut player, &mut game, &mut overlay);
-        let (st, _, _, _) = game.set_nav_test_points(Some(from), Some(to));
+        let (st, _, _, _) = game.navigation_test_path();
         let (fresh, _, _, _, _, _) = game.navigation_stats();
         if st == PathStatus::Complete && fresh == "Up to date" && !game.nav_bake_busy() {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "mid-bake settings change did not converge to open doorway (status={st:?}, fresh={fresh})"
+            "mid-bake settings change did not automatically converge Test Path to open doorway (status={st:?}, fresh={fresh})"
         );
     }
-    let (tp_status, _, tp_corners, tp_hud) = game.set_nav_test_points(Some(from), Some(to));
+    let (tp_status, _, tp_corners, tp_hud) = game.navigation_test_path();
     assert_eq!(tp_status, PathStatus::Complete, "{tp_hud}");
     assert!(tp_corners.len() >= 2);
 

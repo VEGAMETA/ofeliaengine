@@ -146,16 +146,21 @@ existing mesh are scoped to MT-5.
   During Play, toggling **View → Navigation** enables a bounded pre-allocated `NavDebugLog`
   ring (`32` entries × `64` inline corners, 0 copies/allocs when off) showing recent
   `nav.path` and `nav.raycast` calls.
-- **Luau `nav.raycast` (`engine_app::scripts`, `script_types.rs`):** Added
+- **Luau `nav.raycast` & zero-alloc Rust scratch in `nav.path` (`engine_app::scripts`, `script_types.rs`):** Added
   `nav.raycast(from: vector, to: vector) -> (number?, "reached" | "blocked" | "off_mesh")`
   returning `(1, "reached")`, `(fraction, "blocked")`, or `(nil, "off_mesh")` (including
-  missing mesh and non-finite inputs).
+  missing mesh and non-finite inputs). Replaced the per-call temporary `Vec::new()` in
+  `nav_path` with a thread-local reusable `NAV_CORNERS` buffer (`0` Rust heap allocations per
+  call in steady state; only the returned Luau sequence table allocates on the Luau heap,
+  preserving the synchronous contract).
 
 **Measurements (ref-1, release, 2026-12-17):**
 - `nav.path` breakdown (`measure_nav_path_rust_vec_vs_luau_table_overhead`, 6 corners,
-  5,000 iterations): Detour into reused Rust `Vec` **`793 ns`** | + temporary Rust
-  `Vec::new()` **`876 ns`** (delta **`+83 ns`**, 4.0%) | full Luau `nav.path`
-  **`2,071 ns`** (Luau table creation + FFI delta **`+1,195 ns`**, 57.7%).
+  5,000 iterations, median of 3 runs): Detour into reused Rust `Vec` **`720 ns`** |
+  hypothetical temporary Rust `Vec::new()` **`792 ns`** (**`~89 ns`** saved per call via
+  thread-local `NAV_CORNERS` reuse, 0 Rust heap allocations) | full Luau `nav.path`
+  **`1,793 ns`** (Luau sequence table + FFI delta **`+1,090 ns`**, 60.8%; down from
+  `2,071 ns` before removing the temporary `Vec::new()`).
 - Zero steady-state allocations (`nav_zero_alloc`, 120 frames after 240-frame warm-up) with
   `View: Navigation` and `Test Path` active: **`0` allocations** on both RTX 4060 Ti and
   Radeon 2-CU.
@@ -164,7 +169,9 @@ existing mesh are scoped to MT-5.
 - Covered: multi-story ramp + stacked-floor raycast caveat, disconnected islands (`Partial`
   endpoint), narrow doorway opening/closing with `agent_radius`/`cell_size`, truncated
   corridor/corner buffers (both FFI limits and a 155-hairpin >256-corner serpentine),
-  `Auto Bake` off + manual `Bake Scene`, unsaved preview-only, reopen `Freshness unverified`,
+  `Auto Bake` off + manual `Bake Scene`, live on-the-fly navmesh rebuild + automatic Test
+  Path recomputation (`Partial → Complete → Partial` on wall move/undo and mid-bake
+  settings change without re-placing A/B), unsaved preview-only, reopen `Freshness unverified`,
   mid-bake settings change race, 3-way parity (Editor Test Path == Play Luau == standalone
   `Player::load_scene_navigation`), and Play debug ring off/on.
 - **Known limitations:**
