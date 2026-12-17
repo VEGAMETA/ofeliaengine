@@ -1315,3 +1315,171 @@ fn a_stream_prepared_on_another_thread_plays_from_its_offset() {
     }
     assert_eq!(audio.position(voice), Some((1_500 + 6 * 1_024) % 3_000));
 }
+
+struct SpinEffect(std::time::Duration);
+
+impl Effect for SpinEffect {
+    fn prepare(&mut self, _sample_rate: u32) {}
+    fn set_param(&mut self, _index: u32, _value: f32) {}
+    fn process(&mut self, _block: Block<'_>) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < self.0 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+struct NoopEffect;
+
+impl Effect for NoopEffect {
+    fn prepare(&mut self, _sample_rate: u32) {}
+    fn set_param(&mut self, _index: u32, _value: f32) {}
+    fn process(&mut self, _block: Block<'_>) {}
+}
+
+#[test]
+fn dsp_profiling_is_opt_in_and_counts_blocks_separately_from_frames() {
+    let (mut audio, mut renderer) = Audio::new(&AudioConfig::default());
+    assert!(!audio.is_profiling());
+    render(&mut renderer, 300);
+
+    let mut profile = crate::AudioDspProfile::default();
+    assert!(audio.take_dsp_profile(&mut profile));
+    assert_eq!(profile.frames, 0, "profiling off records nothing");
+    assert_eq!(profile.blocks, 0);
+
+    audio.set_profiling(true);
+    assert!(audio.is_profiling());
+    // 300 frames splits into 256 + 44 = 2 sub-blocks.
+    render(&mut renderer, 300);
+    assert!(audio.take_dsp_profile(&mut profile));
+    assert_eq!(profile.frames, 300);
+    assert_eq!(profile.blocks, 2);
+    assert_eq!(profile.sample_rate, 48_000);
+    assert_eq!(profile.buses.len(), 1);
+    assert_eq!(profile.buses[0].bus, BusId::MASTER);
+    assert_eq!(
+        profile.buses[0].total_ns,
+        profile.buses[0].own_ns + profile.buses[0].effects_ns
+    );
+}
+
+#[test]
+fn dsp_profiling_separates_bus_own_time_and_effects_without_double_counting() {
+    let (mut audio, mut renderer) = Audio::new(&AudioConfig::default());
+    let music = audio.add_bus("music", BusId::MASTER).unwrap();
+    let fx = audio
+        .add_effect(music, SpinEffect(std::time::Duration::from_micros(300)))
+        .unwrap();
+    audio.set_profiling(true);
+    render(&mut renderer, 256);
+
+    let mut profile = crate::AudioDspProfile::default();
+    assert!(audio.take_dsp_profile(&mut profile));
+    assert_eq!(profile.frames, 256);
+    assert_eq!(profile.blocks, 1);
+
+    let bus = profile.buses.iter().find(|b| b.bus == music).unwrap();
+    let eff = profile.effects.iter().find(|e| e.id == fx).unwrap();
+    assert_eq!(bus.effects_ns, eff.dsp_ns);
+    assert_eq!(bus.total_ns, bus.own_ns + bus.effects_ns);
+    assert!(
+        eff.dsp_ns >= 200_000,
+        "expected SpinEffect >= 200 µs, got {} ns",
+        eff.dsp_ns
+    );
+    assert!(
+        bus.own_ns < eff.dsp_ns,
+        "bus own_ns ({}) must exclude effect time ({}) with no double counting",
+        bus.own_ns,
+        eff.dsp_ns
+    );
+    assert!(profile.load_pct(bus.total_ns) > 0.0);
+    assert!(profile.us_per_block(eff.dsp_ns) >= 200.0);
+}
+
+#[test]
+fn dsp_profiling_respects_effect_slot_reuse_and_generations() {
+    let (mut audio, mut renderer) = Audio::new(&AudioConfig::default());
+    let old_fx = audio
+        .add_effect(
+            BusId::MASTER,
+            SpinEffect(std::time::Duration::from_micros(400)),
+        )
+        .unwrap();
+    audio.set_profiling(true);
+    // Run the slow gen-0 effect inside the interval.
+    render(&mut renderer, 256);
+
+    // Replace it in the same slot (gen 1) with a cheap effect before taking the profile.
+    audio.remove_effect(old_fx).unwrap();
+    let new_fx = audio.add_effect(BusId::MASTER, NoopEffect).unwrap();
+    assert_ne!(old_fx, new_fx, "reused slot must advance generation");
+    render(&mut renderer, 256);
+
+    let mut profile = crate::AudioDspProfile::default();
+    assert!(audio.take_dsp_profile(&mut profile));
+    assert_eq!(profile.effects.len(), 1);
+    assert_eq!(profile.effects[0].id, new_fx);
+    assert!(
+        profile.effects[0].dsp_ns < 200_000,
+        "new generation must not inherit old generation's 400 µs time (got {} ns)",
+        profile.effects[0].dsp_ns
+    );
+}
+
+#[test]
+fn dsp_profiling_intervals_stay_consistent_under_concurrent_audio_thread() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut audio, mut renderer) = Audio::new(&AudioConfig::default());
+    let bus = audio.add_bus("sfx", BusId::MASTER).unwrap();
+    audio
+        .add_effect(bus, Biquad::low_pass(2_000.0, 0.707))
+        .unwrap();
+    audio.set_profiling(true);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_audio = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let mut out = vec![0.0f32; 256 * 2];
+        let mut total_blocks = 0u64;
+        while !stop_audio.load(Ordering::Relaxed) || total_blocks < 200 {
+            renderer.render(&mut out, 2);
+            total_blocks += 1;
+        }
+        total_blocks
+    });
+
+    let mut profile = crate::AudioDspProfile::default();
+    let mut sum_frames = 0u64;
+    let mut sum_blocks = 0u64;
+    for _ in 0..150 {
+        if audio.take_dsp_profile(&mut profile) {
+            assert_eq!(
+                profile.frames,
+                profile.blocks * 256,
+                "frames and blocks must come from one consistent interval"
+            );
+            for b in &profile.buses {
+                assert_eq!(b.total_ns, b.own_ns + b.effects_ns);
+            }
+            sum_frames += profile.frames;
+            sum_blocks += profile.blocks;
+        }
+        std::thread::yield_now();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let rendered_blocks = handle.join().unwrap();
+    // Drain both banks after audio thread stops.
+    for _ in 0..3 {
+        if audio.take_dsp_profile(&mut profile) {
+            assert_eq!(profile.frames, profile.blocks * 256);
+            sum_frames += profile.frames;
+            sum_blocks += profile.blocks;
+        }
+    }
+    assert_eq!(sum_blocks, rendered_blocks);
+    assert_eq!(sum_frames, rendered_blocks * 256);
+}

@@ -431,10 +431,25 @@ impl core::fmt::Display for Physics2dError {
 
 impl std::error::Error for Physics2dError {}
 
+/// Counts after the last 2D physics step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Physics2dStats {
+    /// Live bodies in the world.
+    pub bodies: u32,
+    /// Bodies awake.
+    pub awake_bodies: u32,
+    /// Contact-begin pairs reported on the last step.
+    pub contact_begins: u32,
+    /// Sensor enter/exit events reported on the last step.
+    pub sensor_events: u32,
+}
+
 /// A Box2D world.
 pub struct World2d {
     id: u32,
     owner: u64,
+    /// Live bodies created in this world.
+    body_count: u32,
     /// Begin-contact pairs of the last step.
     contacts: Vec<ContactBegin>,
     /// Raw pairs from the shim (reused).
@@ -466,6 +481,7 @@ impl World2d {
         Self {
             id,
             owner: *worlds,
+            body_count: 0,
             contacts: Vec::new(),
             raw: Vec::new(),
             sensors: Vec::new(),
@@ -485,6 +501,7 @@ impl World2d {
         };
         // SAFETY: the world is alive.
         let raw = unsafe { ffi::e2d_body_create(self.id, kind, position.x, position.y, angle) };
+        self.body_count += 1;
         self.body_id(raw)
     }
 
@@ -519,6 +536,7 @@ impl World2d {
         let raw = self.check(body)?;
         // SAFETY: the body is valid.
         unsafe { ffi::e2d_body_destroy(raw) };
+        self.body_count = self.body_count.saturating_sub(1);
         Ok(())
     }
 
@@ -1142,6 +1160,16 @@ impl World2d {
         unsafe { ffi::e2d_world_awake_bodies(self.id) }.max(0) as u32
     }
 
+    /// Summary counts of the world and its last step.
+    pub fn stats(&self) -> Physics2dStats {
+        Physics2dStats {
+            bodies: self.body_count,
+            awake_bodies: self.awake_bodies(),
+            contact_begins: self.contacts.len() as u32,
+            sensor_events: self.sensors.len() as u32,
+        }
+    }
+
     /// Position and rotation of a body.
     pub fn transform(&self, body: BodyId) -> Result<Transform2d, Physics2dError> {
         let raw = self.check(body)?;
@@ -1200,5 +1228,68 @@ impl Drop for World2d {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: the world is alive and destroyed once.
         unsafe { ffi::e2d_world_destroy(self.id) };
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn stats_tracks_bodies_awake_contacts_and_sensors() {
+        let mut world = World2d::new(Vec2::new(0.0, -10.0));
+        assert_eq!(world.stats(), Physics2dStats::default());
+
+        let floor = world.create_body(BodyKind::Static, Vec2::ZERO, 0.0);
+        world
+            .add_shape(
+                floor,
+                Shape::Box {
+                    half_extents: Vec2::new(10.0, 0.5),
+                },
+                Material::default(),
+            )
+            .unwrap();
+
+        let sensor = world.create_body(BodyKind::Static, Vec2::new(0.0, 1.0), 0.0);
+        world
+            .add_sensor(
+                sensor,
+                Shape::Box {
+                    half_extents: Vec2::new(2.0, 0.5),
+                },
+                0,
+            )
+            .unwrap();
+
+        let box_body = world.create_body(BodyKind::Dynamic, Vec2::new(0.0, 1.1), 0.0);
+        world
+            .add_shape(
+                box_body,
+                Shape::Box {
+                    half_extents: Vec2::splat(0.5),
+                },
+                Material::default(),
+            )
+            .unwrap();
+
+        assert_eq!(world.stats().bodies, 3);
+        let mut saw_contact = false;
+        let mut saw_sensor = false;
+        for _ in 0..30 {
+            world.step(1.0 / 60.0, 4);
+            let s = world.stats();
+            assert_eq!(s.bodies, 3);
+            saw_contact |= s.contact_begins > 0;
+            saw_sensor |= s.sensor_events > 0;
+        }
+        assert!(saw_contact, "expected dynamic body to touch floor");
+        assert!(saw_sensor, "expected dynamic body to overlap sensor");
+
+        world.destroy_body(box_body).unwrap();
+        assert_eq!(world.stats().bodies, 2);
+        // Invalid second destroy does not underflow or decrement again.
+        assert!(world.destroy_body(box_body).is_err());
+        assert_eq!(world.stats().bodies, 2);
     }
 }

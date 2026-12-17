@@ -63,6 +63,7 @@ mod sprite_masks;
 mod text_highlight;
 mod thumbnails;
 mod tiles;
+mod tracy;
 mod transform;
 mod undo;
 
@@ -71,5 +72,6 @@ pub use build::{BUILD_VAR, GameCrate};
 pub use palette::{
     Chord, CommandId, CommandInfo, Commands, Conflict, Fuzzy, KeyContext, Keymap, Match,
 };
+pub use profile::RING_BYTES as PROFILER_RING_BYTES;
 pub use snap::{Quantity, Snapping};
 pub use undo::{History, Kept, PlayChange, PlayMark, Rewrite, Transaction, WorldSnapshot};

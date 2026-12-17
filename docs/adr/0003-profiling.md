@@ -111,3 +111,43 @@ Both sources were read on 2026-12-13 (BSD-3-Clause). No source code was copied.
 
 The player marks each completed game frame once, including offscreen rendering.
 Skipped redraws and interpolated images have no game frame of their own.
+
+## Addendum (2026-12-17). E14.1 built-in editor profiler and "Open in Tracy"
+
+**Context.** The editor's built-in profiler needed to grow from E6-5's 120-frame live strip
+to the full §14 tool (240-frame history with pause/inspection, GPU passes per viewport,
+3D/2D physics, per-bus and per-effect audio DSP load, Luau scripts, and "Open in Tracy")
+without hurting the editor's cold start (≤ 2 s budget, ~0.4 s today) or adding overhead to
+normal and shipping builds.
+
+**Decision (Codex 1A + 2A + 3A, 2026-12-16).**
+- **1A — "Open in Tracy":** Standard editor builds stay Tracy-free, preserving cold-start
+  time and fast dev builds. Clicking **Open in Tracy** (or running `profiler.open_tracy`):
+  - when `engine_profiler::ENABLED` is true, spawns `tracy-profiler.exe -a 127.0.0.1`
+    (discovered via `TRACY_PROFILER`, `target/tools/`, or `PATH`) and shows live connection
+    state (`engine_profiler::is_connected()`);
+  - when `engine_profiler::ENABLED` is false, runs a background `--profile profiling`
+    build forwarding `tracy-ondemand` through `engine_editor` (`--features
+    editor,engine_editor/tracy-ondemand` for Rust game crates, automatically supplying
+    `profile.profiling` via Cargo `--config` for existing projects whose `Cargo.toml`
+    predates `[profile.profiling]`, and `-p engine_editor --bin editor --features
+    tracy-ondemand` for standalone editor projects), copies the executable into
+    `.ofelia/run/`, saves the session, hands over with `ENGINE_EDITOR_OPEN_TRACY=1`, and
+    auto-connects on startup. If the build or handover fails, the current session stays intact.
+  - **Fiber zones in `tracy-ondemand`:** `tracy-client`'s on-demand C API does not expose
+    per-zone connection tokens for closing/reopening fiber zones across script debugger
+    stops (`engine_profiler::{enter_fiber, leave_fiber}` are no-ops under `tracy-ondemand`).
+    Full `engine_profiler/tracy` (`cargo profiling`) remains the authoritative mode for
+    startup captures and exact fiber-zone traces across debugger pauses.
+- **2A — Audio DSP profiling:** Opt-in via `AtomicBool` in `engine_audio::Shared` with two
+  pre-allocated `DspBank`s and a Dekker/SeqCst `active_bank` + `audio_epoch` handoff. Zero
+  locks, zero waits, zero allocations on the audio thread; zero timer reads when disabled.
+  Sub-blocks are counted separately from audio frames, bus own time excludes effects (no
+  double counting), and effect timings are tagged by generation so slot reuse (including
+  future VST3 plugins) never mixes generations.
+- **3A — GPU scopes, frame binding, and 240-frame history:** `RenderGraph` keeps per-slot
+  `Frame::number` (`gpu_times_frame()`) and scope label tables (`gpu_scope_label(id)`),
+  using bit 31 (`SYSTEM_SCOPE_BIT`) for system scopes while `ViewportId::raw()` clears bit
+  31. `FrameReport` adds `physics3d` and `physics2d` sub-stages summed across ticks, and
+  `World2d` exposes `Physics2dStats`. The editor keeps a fixed-size 240-frame ring buffer
+  (343,680 bytes / 335.6 KiB) with zero steady-state heap allocations both closed and open.

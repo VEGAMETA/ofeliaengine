@@ -18,6 +18,7 @@
 //! game plays, a thin colored edge around it shows the state instead of big buttons.
 
 use crate::icons;
+pub use crate::profile::{ProfilerBar, ProfilerRow};
 use engine_ui::{
     Align, Color, Direction, Size, Style, TextField, TextFieldResponse, Ui, UiImage, UiKey,
 };
@@ -257,22 +258,55 @@ pub struct HistoryRow<'a> {
     pub current: bool,
 }
 
-/// The profiler's first panel (ADR 0107 E6-5): the last frames as bars, the latest
-/// frame's CPU stages and GPU passes.
+/// The built-in profiler panel (ADR 0107 E6-5 & E14.1): 240-frame interactive timeline,
+/// per-viewport GPU passes, 3D/2D physics, opt-in audio DSP load, and Luau scripts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProfilerView<'a> {
-    /// The latest frame's times (`CPU 2.1 ms · GPU 6.0 ms`).
+    /// Selected or latest frame summary (`#142 · CPU 2.1 ms · GPU 6.0 ms · 240 frames`).
     pub header: &'a str,
-    /// The last frames, oldest first: each frame's CPU and GPU times as shares of the
-    /// graph's height, and whether it took longer than a 60 Hz frame.
-    pub bars: &'a [(f32, f32, bool)],
-    /// The CPU stages and the GPU passes, the longest first: a name and its time.
-    pub stages: &'a [(&'a str, &'a str)],
-    /// The GPU passes.
-    pub passes: &'a [(&'a str, &'a str)],
-    /// The game's scripts, the costliest first (ADR 0114 §11): a component or a system,
-    /// and its costs a frame (`120 µs · 40 calls · 12.0 KB`). Empty while no game plays.
-    pub scripts: &'a [(&'a str, &'a str)],
+    /// Whether live recording is paused.
+    pub paused: bool,
+    /// Active sub-tab (`0..tabs.len()`).
+    pub tab: usize,
+    /// Sub-tab names (`All`, `GPU`, `Physics`, `Audio`, `Scripts`).
+    pub tabs: &'a [&'a str],
+    /// Up to 240 frames, oldest first.
+    pub bars: &'a [ProfilerBar],
+    /// 60 Hz budget line height as a fraction of the graph height (`0..=1`).
+    pub budget_60_frac: f32,
+    /// 120 Hz budget line height as a fraction of the graph height (`0..=1`).
+    pub budget_120_frac: f32,
+    /// CPU stage breakdown rows.
+    pub stages: &'a [ProfilerRow],
+    /// GPU frame summary note (frame number, total `gpu_frame_time()`, async overlap).
+    pub gpu_note: &'a str,
+    /// Per-viewport GPU totals (index 0 = All viewports).
+    pub viewports: &'a [ProfilerRow],
+    /// Active viewport index in `viewports`.
+    pub active_viewport: usize,
+    /// GPU passes for the active viewport filter.
+    pub passes: &'a [ProfilerRow],
+    /// 3D physics (Jolt) rows.
+    pub physics3d: &'a [ProfilerRow],
+    /// 2D physics (Box2D) rows.
+    pub physics2d: &'a [ProfilerRow],
+    /// Audio interval summary header (`500 ms interval · frames/blocks · p50/p99 · underruns`).
+    pub audio_header: &'a str,
+    /// Per-bus audio DSP load rows.
+    pub audio_buses: &'a [ProfilerRow],
+    /// Per-effect / per-plugin audio DSP load rows.
+    pub audio_effects: &'a [ProfilerRow],
+    /// Luau scripts interval summary header (`500 ms interval · N frames`).
+    pub scripts_header: &'a str,
+    /// Luau scripts per-frame cost rows.
+    pub scripts: &'a [ProfilerRow],
+    /// Label of the "Open in Tracy" button (`Open in Tracy`, `Building Tracy…`,
+    /// `Tracy: Connected`).
+    pub tracy_label: &'a str,
+    /// Whether Tracy is currently connected to this editor process.
+    pub tracy_connected: bool,
+    /// Whether a background profiling build with Tracy is currently running.
+    pub tracy_busy: bool,
 }
 
 /// A row of the Tasks panel (ADR 0107 E6-3): background work under way.
@@ -1651,6 +1685,16 @@ pub struct ShellResponse {
     pub scene_dock_tab: Option<usize>,
     /// A History row was clicked: its place.
     pub history_row: Option<usize>,
+    /// The Profiler's Pause / Resume button was clicked.
+    pub profiler_toggle_pause: bool,
+    /// A bar on the Profiler's 240-frame timeline was clicked (0 = oldest shown).
+    pub profiler_select_bar: Option<usize>,
+    /// A Profiler sub-tab was clicked (`0..5`).
+    pub profiler_tab: Option<usize>,
+    /// A viewport row in the Profiler's GPU tab was clicked (`0` = All viewports).
+    pub profiler_viewport: Option<usize>,
+    /// The Profiler's "Open in Tracy" button was clicked.
+    pub profiler_open_tracy: bool,
     /// Play (F5).
     pub play: bool,
     /// Pause (F7).
@@ -1796,7 +1840,7 @@ pub(crate) fn build_with_project(
             tasks_panel(ui, rows, p);
         }
         if let Some(view) = &model.profiler {
-            profiler_panel(ui, view, p);
+            profiler_panel(ui, view, p, &mut out);
         }
         if let Some(view) = &model.mixer {
             mixer_panel(ui, view, p, &mut out, &mut popups);
@@ -6773,13 +6817,59 @@ fn label_button(ui: &mut Ui, key: &str, label: &str, on: bool, lit: Color, p: &P
     ui.sense(id, false).clicked
 }
 
-/// The profiler's panel (ADR 0107 E6-5): the latest frame's times, a bar per frame kept
-/// (CPU, and the GPU behind it), then the longest CPU stages, GPU passes and scripts side
-/// by side.
-fn profiler_panel(ui: &mut Ui, view: &ProfilerView<'_>, p: &Palette) {
-    const GRAPH: f32 = 56.0;
+/// Draws one Profiler key/value table column (zero allocations).
+fn profiler_rows(
+    ui: &mut Ui,
+    key: &str,
+    title: &str,
+    empty_hint: Option<&str>,
+    rows: &[ProfilerRow],
+    width: Size,
+    p: &Palette,
+) {
+    ui.container(
+        key,
+        Style {
+            size: [width, Size::Grow(1.0)],
+            direction: Direction::Column,
+            clip: true,
+            ..Style::default()
+        },
+        |ui| {
+            text(ui, "title", title, SMALL, p.text_dim);
+            if rows.is_empty()
+                && let Some(hint) = empty_hint
+            {
+                text(ui, "hint", hint, SMALL, p.text_dim);
+            }
+            for (i, row) in rows.iter().enumerate() {
+                ui.push_id(i as u64);
+                ui.row(
+                    "row",
+                    Style {
+                        size: [Size::Grow(1.0), Size::Fixed(15.0)],
+                        align_cross: Align::Center,
+                        gap: 6.0,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        text(ui, "name", &row.label, SMALL, p.text);
+                        ui.spacer("fill");
+                        text(ui, "time", &row.value, SMALL, p.text_dim);
+                    },
+                );
+                ui.pop_id();
+            }
+        },
+    );
+}
+
+/// The built-in profiler panel (ADR 0107 E6-5 & E14.1): pause/resume and sub-tabs, an
+/// interactive 240-frame timeline with 60/120 Hz budget lines, and per-subsystem tables.
+fn profiler_panel(ui: &mut Ui, view: &ProfilerView<'_>, p: &Palette, out: &mut ShellResponse) {
+    const GRAPH: f32 = 60.0;
     let panel = Style {
-        size: [Size::Grow(1.0), Size::Fixed(240.0)],
+        size: [Size::Grow(1.0), Size::Fixed(264.0)],
         direction: Direction::Column,
         padding: [8.0, 4.0, 8.0, 4.0],
         gap: 4.0,
@@ -6787,82 +6877,438 @@ fn profiler_panel(ui: &mut Ui, view: &ProfilerView<'_>, p: &Palette) {
         ..Style::default()
     };
     ui.container("profiler", panel, |ui| {
-        text(ui, "header", view.header, SMALL, p.text);
+        // Header bar: Pause/Resume, sub-tabs, and live/selected summary.
         ui.row(
-            "graph",
+            "profiler header",
             Style {
-                size: [Size::Grow(1.0), Size::Fixed(GRAPH)],
-                gap: 1.0,
-                align_cross: Align::End,
-                background: Some(p.header),
+                size: [Size::Grow(1.0), Size::Fixed(22.0)],
+                gap: 6.0,
+                align_cross: Align::Center,
                 ..Style::default()
             },
             |ui| {
-                for (i, &(cpu, gpu, over)) in view.bars.iter().enumerate() {
+                let pause_id = ui.container(
+                    "pause",
+                    Style {
+                        padding: [8.0, 2.0, 8.0, 2.0],
+                        radius: 3.0,
+                        background: Some(if view.paused { p.warning } else { p.field }),
+                        align_cross: Align::Center,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        text(
+                            ui,
+                            "label",
+                            if view.paused { "Resume" } else { "Pause" },
+                            SMALL,
+                            if view.paused { p.window } else { p.text },
+                        );
+                    },
+                );
+                if ui.sense(pause_id, false).clicked {
+                    out.profiler_toggle_pause = true;
+                }
+                for (i, &label) in view.tabs.iter().enumerate() {
                     ui.push_id(i as u64);
-                    let height = cpu.max(gpu).clamp(0.02, 1.0) * GRAPH;
-                    ui.container(
-                        "bar",
+                    let active = i == view.tab;
+                    let id = ui.container(
+                        "tab",
                         Style {
-                            size: [Size::Fixed(4.0), Size::Fixed(height)],
-                            background: Some(if over { p.warning } else { p.accent }),
+                            padding: [7.0, 2.0, 7.0, 2.0],
+                            radius: 3.0,
+                            background: Some(if active { p.selection } else { p.header }),
+                            align_cross: Align::Center,
+                            ..Style::default()
+                        },
+                        |ui| {
+                            text(
+                                ui,
+                                "label",
+                                label,
+                                SMALL,
+                                if active { p.text } else { p.text_dim },
+                            );
+                        },
+                    );
+                    if ui.sense(id, false).clicked {
+                        out.profiler_tab = Some(i);
+                    }
+                    ui.pop_id();
+                }
+                ui.spacer("gap");
+                text(ui, "header", view.header, SMALL, p.text);
+                ui.container(
+                    "tracy gap",
+                    Style {
+                        size: [Size::Fixed(10.0), Size::Fixed(1.0)],
+                        ..Style::default()
+                    },
+                    |_| {},
+                );
+                let tracy_bg = if view.tracy_connected {
+                    p.playing
+                } else if view.tracy_busy {
+                    p.header
+                } else {
+                    p.field
+                };
+                let tracy_fg = if view.tracy_connected {
+                    p.window
+                } else if view.tracy_busy {
+                    p.text_dim
+                } else {
+                    p.text
+                };
+                let tracy_id = ui.container(
+                    "open_tracy",
+                    Style {
+                        padding: [8.0, 2.0, 8.0, 2.0],
+                        radius: 3.0,
+                        background: Some(tracy_bg),
+                        align_cross: Align::Center,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        text(ui, "label", view.tracy_label, SMALL, tracy_fg);
+                    },
+                );
+                if !view.tracy_busy && ui.sense(tracy_id, false).clicked {
+                    out.profiler_open_tracy = true;
+                }
+            },
+        );
+
+        // 240-frame interactive timeline with 60 Hz (16.7 ms) and 120 Hz (8.3 ms) budget lines.
+        ui.container(
+            "graph box",
+            Style {
+                size: [Size::Grow(1.0), Size::Fixed(GRAPH)],
+                background: Some(p.header),
+                clip: true,
+                ..Style::default()
+            },
+            |ui| {
+                ui.row(
+                    "graph",
+                    Style {
+                        size: [Size::Grow(1.0), Size::Fixed(GRAPH)],
+                        gap: 1.0,
+                        align_cross: Align::End,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        for (i, bar) in view.bars.iter().enumerate() {
+                            ui.push_id(i as u64);
+                            let col_id = ui.container(
+                                "slot",
+                                Style {
+                                    size: [Size::Grow(1.0), Size::Fixed(GRAPH)],
+                                    direction: Direction::Column,
+                                    align_main: Align::End,
+                                    background: bar.selected.then_some(p.selection_dim),
+                                    ..Style::default()
+                                },
+                                |ui| {
+                                    let peak = bar.cpu.max(bar.gpu).clamp(0.02, 1.0) * GRAPH;
+                                    let color = if bar.selected {
+                                        p.text
+                                    } else if bar.over_60 {
+                                        p.warning
+                                    } else if bar.over_120 {
+                                        p.playing
+                                    } else {
+                                        p.accent
+                                    };
+                                    ui.container(
+                                        "bar",
+                                        Style {
+                                            size: [Size::Grow(1.0), Size::Fixed(peak)],
+                                            background: Some(color),
+                                            ..Style::default()
+                                        },
+                                        |_| {},
+                                    );
+                                },
+                            );
+                            if ui.sense(col_id, false).clicked {
+                                out.profiler_select_bar = Some(i);
+                            }
+                            ui.pop_id();
+                        }
+                    },
+                );
+                // 60 Hz (16.7 ms) reference line.
+                let y60 = ((1.0 - view.budget_60_frac) * GRAPH).clamp(0.0, GRAPH - 1.0);
+                ui.container(
+                    "budget60",
+                    Style {
+                        placed: Some([0.0, y60]),
+                        size: [Size::Grow(1.0), Size::Fixed(1.0)],
+                        background: Some([p.warning[0], p.warning[1], p.warning[2], 0.45]),
+                        ..Style::default()
+                    },
+                    |_| {},
+                );
+                ui.container(
+                    "label60",
+                    Style {
+                        placed: Some([4.0, (y60 + 1.0).min(GRAPH - 12.0)]),
+                        ..Style::default()
+                    },
+                    |ui| {
+                        text(ui, "t", "60 Hz (16.7 ms)", SMALL, p.warning);
+                    },
+                );
+                // 120 Hz (8.3 ms) reference line.
+                let y120 = ((1.0 - view.budget_120_frac) * GRAPH).clamp(0.0, GRAPH - 1.0);
+                if (y120 - y60).abs() > 8.0 {
+                    ui.container(
+                        "budget120",
+                        Style {
+                            placed: Some([0.0, y120]),
+                            size: [Size::Grow(1.0), Size::Fixed(1.0)],
+                            background: Some([p.text_dim[0], p.text_dim[1], p.text_dim[2], 0.35]),
                             ..Style::default()
                         },
                         |_| {},
                     );
-                    ui.pop_id();
-                }
-            },
-        );
-        ui.row(
-            "tables",
-            Style {
-                size: [Size::Grow(1.0), Size::Grow(1.0)],
-                gap: 24.0,
-                ..Style::default()
-            },
-            |ui| {
-                let tables = [
-                    ("cpu", "CPU", view.stages, 300.0),
-                    ("gpu", "GPU", view.passes, 300.0),
-                    ("scripts", "Scripts per frame", view.scripts, 380.0),
-                ];
-                for (key, title, rows, width) in tables {
                     ui.container(
-                        key,
+                        "label120",
                         Style {
-                            size: [Size::Fixed(width), Size::Grow(1.0)],
-                            direction: Direction::Column,
+                            placed: Some([4.0, (y120 + 1.0).min(GRAPH - 12.0)]),
                             ..Style::default()
                         },
                         |ui| {
-                            text(ui, "title", title, SMALL, p.text_dim);
-                            if key == "scripts" && rows.is_empty() {
-                                let hint = "Measured while the game plays";
-                                text(ui, "hint", hint, SMALL, p.text_dim);
-                            }
-                            for (i, (name, time)) in rows.iter().enumerate() {
-                                ui.push_id(i as u64);
-                                ui.row(
-                                    "row",
-                                    Style {
-                                        size: [Size::Grow(1.0), Size::Fixed(15.0)],
-                                        align_cross: Align::Center,
-                                        ..Style::default()
-                                    },
-                                    |ui| {
-                                        text(ui, "name", name, SMALL, p.text);
-                                        ui.spacer("fill");
-                                        text(ui, "time", time, SMALL, p.text_dim);
-                                    },
-                                );
-                                ui.pop_id();
-                            }
+                            text(ui, "t", "120 Hz (8.3 ms)", SMALL, p.text_dim);
                         },
                     );
                 }
             },
         );
+
+        // Subsystem detail area.
+        match view.tab {
+            1 => {
+                // GPU viewports & passes.
+                text(ui, "gpu note", view.gpu_note, SMALL, p.text_dim);
+                ui.row(
+                    "gpu tables",
+                    Style {
+                        size: [Size::Grow(1.0), Size::Grow(1.0)],
+                        gap: 16.0,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        ui.container(
+                            "viewports",
+                            Style {
+                                size: [Size::Fixed(280.0), Size::Grow(1.0)],
+                                direction: Direction::Column,
+                                clip: true,
+                                ..Style::default()
+                            },
+                            |ui| {
+                                text(
+                                    ui,
+                                    "title",
+                                    "Viewports (click to filter)",
+                                    SMALL,
+                                    p.text_dim,
+                                );
+                                for (i, row) in view.viewports.iter().enumerate() {
+                                    ui.push_id(i as u64);
+                                    let active = i == view.active_viewport;
+                                    let id = ui.row(
+                                        "vp",
+                                        Style {
+                                            size: [Size::Grow(1.0), Size::Fixed(16.0)],
+                                            padding: [4.0, 0.0, 4.0, 0.0],
+                                            align_cross: Align::Center,
+                                            background: active.then_some(p.selection),
+                                            ..Style::default()
+                                        },
+                                        |ui| {
+                                            text(ui, "name", &row.label, SMALL, p.text);
+                                            ui.spacer("fill");
+                                            text(ui, "time", &row.value, SMALL, p.text_dim);
+                                        },
+                                    );
+                                    if ui.sense(id, false).clicked {
+                                        out.profiler_viewport = Some(i);
+                                    }
+                                    ui.pop_id();
+                                }
+                            },
+                        );
+                        profiler_rows(
+                            ui,
+                            "passes",
+                            "GPU passes",
+                            Some("No GPU passes recorded"),
+                            view.passes,
+                            Size::Grow(1.0),
+                            p,
+                        );
+                    },
+                );
+            }
+            2 => {
+                // 3D & 2D Physics separately.
+                ui.row(
+                    "physics tables",
+                    Style {
+                        size: [Size::Grow(1.0), Size::Grow(1.0)],
+                        gap: 24.0,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        profiler_rows(
+                            ui,
+                            "physics3d",
+                            "3D Physics (Jolt)",
+                            Some("No frame measured yet"),
+                            view.physics3d,
+                            Size::Grow(1.0),
+                            p,
+                        );
+                        profiler_rows(
+                            ui,
+                            "physics2d",
+                            "2D Physics (Box2D)",
+                            Some("No frame measured yet"),
+                            view.physics2d,
+                            Size::Grow(1.0),
+                            p,
+                        );
+                    },
+                );
+            }
+            3 => {
+                // Audio DSP (per-bus and per-effect/plugin, interval clearly marked).
+                text(ui, "audio hdr", view.audio_header, SMALL, p.text_dim);
+                ui.row(
+                    "audio tables",
+                    Style {
+                        size: [Size::Grow(1.0), Size::Grow(1.0)],
+                        gap: 24.0,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        profiler_rows(
+                            ui,
+                            "buses",
+                            "Buses (own + fx = total)",
+                            Some("No active audio buses"),
+                            view.audio_buses,
+                            Size::Grow(1.0),
+                            p,
+                        );
+                        profiler_rows(
+                            ui,
+                            "effects",
+                            "Effects & Plugins",
+                            Some("No active audio effects"),
+                            view.audio_effects,
+                            Size::Grow(1.0),
+                            p,
+                        );
+                    },
+                );
+            }
+            4 => {
+                // Luau scripts (interval clearly marked).
+                text(ui, "scripts hdr", view.scripts_header, SMALL, p.text_dim);
+                profiler_rows(
+                    ui,
+                    "scripts",
+                    "Scripts per frame",
+                    Some("Measured while the game plays"),
+                    view.scripts,
+                    Size::Grow(1.0),
+                    p,
+                );
+            }
+            _ => {
+                // Overview ("All"): CPU, GPU, Physics (3D & 2D), and Scripts side by side.
+                ui.row(
+                    "tables",
+                    Style {
+                        size: [Size::Grow(1.0), Size::Grow(1.0)],
+                        gap: 16.0,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        profiler_rows(ui, "cpu", "CPU", None, view.stages, Size::Grow(1.0), p);
+                        profiler_rows(
+                            ui,
+                            "gpu",
+                            "GPU (by viewport)",
+                            None,
+                            view.passes,
+                            Size::Grow(1.0),
+                            p,
+                        );
+                        ui.container(
+                            "physics",
+                            Style {
+                                size: [Size::Fixed(240.0), Size::Grow(1.0)],
+                                direction: Direction::Column,
+                                clip: true,
+                                ..Style::default()
+                            },
+                            |ui| {
+                                text(ui, "p3", "Physics 3D", SMALL, p.text_dim);
+                                for (i, row) in view.physics3d.iter().take(3).enumerate() {
+                                    ui.push_id(i as u64);
+                                    ui.row(
+                                        "r3",
+                                        Style {
+                                            size: [Size::Grow(1.0), Size::Fixed(15.0)],
+                                            align_cross: Align::Center,
+                                            ..Style::default()
+                                        },
+                                        |ui| {
+                                            text(ui, "n", &row.label, SMALL, p.text);
+                                            ui.spacer("f");
+                                            text(ui, "v", &row.value, SMALL, p.text_dim);
+                                        },
+                                    );
+                                    ui.pop_id();
+                                }
+                                text(ui, "p2", "Physics 2D", SMALL, p.text_dim);
+                                for (i, row) in view.physics2d.iter().take(3).enumerate() {
+                                    ui.push_id(100 + i as u64);
+                                    ui.row(
+                                        "r2",
+                                        Style {
+                                            size: [Size::Grow(1.0), Size::Fixed(15.0)],
+                                            align_cross: Align::Center,
+                                            ..Style::default()
+                                        },
+                                        |ui| {
+                                            text(ui, "n", &row.label, SMALL, p.text);
+                                            ui.spacer("f");
+                                            text(ui, "v", &row.value, SMALL, p.text_dim);
+                                        },
+                                    );
+                                    ui.pop_id();
+                                }
+                            },
+                        );
+                        profiler_rows(
+                            ui,
+                            "scripts",
+                            "Scripts (500 ms interval)",
+                            Some("Measured while the game plays"),
+                            view.scripts,
+                            Size::Grow(1.0),
+                            p,
+                        );
+                    },
+                );
+            }
+        }
     });
 }
 

@@ -18,8 +18,8 @@ use std::time::Instant;
 const BLOCK: usize = 256;
 const BUDGET_US: f64 = BLOCK as f64 / 48_000.0 * 1e6;
 
-/// Median microseconds per `render` of one block, over `runs` blocks after a warm-up.
-fn time_render(renderer: &mut Renderer, runs: usize) -> f64 {
+/// `(median, p99)` microseconds per `render` of one block, over `runs` blocks after a warm-up.
+fn time_render_stats(renderer: &mut Renderer, runs: usize) -> (f64, f64) {
     let mut out = vec![0.0f32; BLOCK * 2];
     for _ in 0..20 {
         renderer.render(&mut out, 2);
@@ -32,7 +32,14 @@ fn time_render(renderer: &mut Renderer, runs: usize) -> f64 {
         })
         .collect();
     samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
+    let p50 = samples[samples.len() / 2];
+    let p99 = samples[(samples.len() * 99 / 100).min(samples.len() - 1)];
+    (p50, p99)
+}
+
+/// Median microseconds per `render` of one block, over `runs` blocks after a warm-up.
+fn time_render(renderer: &mut Renderer, runs: usize) -> f64 {
+    time_render_stats(renderer, runs).0
 }
 
 fn noise(frames: usize, channels: usize) -> Vec<f32> {
@@ -252,9 +259,21 @@ fn main() {
             )
             .unwrap();
     }
+    let (off_p50, off_p99) = time_render_stats(&mut renderer, 500);
     row(
         "game graph: 128 voices, 9 buses, 26 effects, 8 sends, sidechain, limiter",
-        time_render(&mut renderer, 500),
+        off_p50,
+    );
+    audio.set_profiling(true);
+    let (on_p50, on_p99) = time_render_stats(&mut renderer, 500);
+    row(
+        "game graph (DSP profiling ON): 128 voices, 9 buses, 26 effects",
+        on_p50,
+    );
+    println!(
+        "\nDSP profiling overhead on game graph: off p50={off_p50:.1} µs / p99={off_p99:.1} µs -> on p50={on_p50:.1} µs / p99={on_p99:.1} µs (delta p50={:+.1} µs, p99={:+.1} µs; budget {BUDGET_US:.0} µs)",
+        on_p50 - off_p50,
+        on_p99 - off_p99,
     );
 
     println!("\n### Effects, µs per 256-frame stereo block (median)\n");

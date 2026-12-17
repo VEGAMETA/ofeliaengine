@@ -4,9 +4,22 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-12-16.
+Last updated: 2026-12-17.
 
-## 0. Now (2026-12-16)
+## 0. Now (2026-12-17)
+
+- **Built-in Profiler & "Open in Tracy" (E14.1, ADRs 0003 and 0107, PRs #550–#553).**
+  240-frame fixed ring buffer (`343,680 B` / `335.6 KiB`) with exact `FrameReport.number`
+  GPU readback binding, per-viewport GPU scopes (`SYSTEM_SCOPE_BIT` disjoint from
+  `ViewportId::raw()`), `[async]` pass tags, `gpu_frame_time()`, 3D & 2D `PhysicsStats`,
+  opt-in lock-free audio DSP profiling (per-bus own vs effects time, slot-generation safe,
+  `+1.3 µs` p50 / `+1.4 µs` p99 on 128 voices / 9 buses / 26 effects, 0 underruns), Pause /
+  Resume, clickable 240-frame history with 60/120 Hz lines, 5 sub-tabs (`All`, `GPU`,
+  `Physics`, `Audio`, `Scripts`), overflow counters, and "Open in Tracy" (direct launch in
+  Tracy builds or background `profiling` + `tracy-ondemand` rebuild, session save, and
+  seamless handover in standard builds). Zero steady-state allocations closed and open on
+  both RTX 4060 Ti (`0.130` → `0.165 ms/frame`, cold start `0.46 s`) and Radeon 2-CU
+  (cold start `0.47 s`).
 
 - **2D lighting — scenes, editor, build and Luau (#539, #541, ADR 0125, E13-6 Stage 1 + Stage 2).**
   Opt-in 2D lights (`Light2d` `Pod` component: point, spot, directional, ambient; hard and
@@ -1886,13 +1899,13 @@ Left in the core: recording on the job system.
   - `#547` (`perf/gpu-scene-upload`): bulk `copy_nonoverlapping` for `GpuScene` motion slot words (−19.6 µs RTX 20k, −28.6 µs Radeon 20k).
   - `#548` (`perf/local-shadow-invalidate`): lazy chunk unions and early-out in `ShadowCache::invalidate` (−14.8 µs RTX 20k, −18.2 µs Radeon 20k).
   - Bloom stays at 11 separate passes (Codex 4A); compile-time compute-pass merging deferred.
-- **Open PRs awaiting merge (not yet in `main`):**
+- **Editor milestones completed on 2026-12-17**
   - **E14.1 Built-in Profiler & "Open in Tracy" (`#550`–`#553`):** GPU scopes & frame-number binding, 3D/2D `PhysicsStats` (`#550`), opt-in lock-free audio DSP profiling (`#551`), 240-frame interactive panel with 0 steady-state allocs (`#552`), and "Open in Tracy" `tracy-ondemand` handover (`#553`).
-  - **E14.2 Navigation Tools (`#554`, `feat/nav-tools`, this PR):** Advanced Recast settings in `settings/navigation.settings` (9 parameters with cross-field validation, Undo/Redo, Reset Defaults, default skipping), race-free off-UI-thread `.navmesh` preparation & background disk writer with freshness validation + manual `Navigation: Bake Scene` and freshness/stats (`Freshness unverified` after restart), interactive viewport `Navigation: Test Path`, Play-mode `View → Navigation` bounded query debug ring, `nav.raycast` in Luau & `script_types.rs`, re-entrancy-safe `Cell` scratch buffer in `nav.path`, and truncated-path `Partial` fix.
-  - **Project Settings S3 (`#533`):** player input rebinding & capture.
+  - **E14.2 Navigation Tools (`#554`):** Advanced Recast settings in `settings/navigation.settings` (9 parameters with cross-field validation, Undo/Redo, Reset Defaults, default skipping), race-free off-UI-thread `.navmesh` preparation & background disk writer with freshness validation + manual `Navigation: Bake Scene` and freshness/stats (`Freshness unverified` after restart), interactive viewport `Navigation: Test Path`, Play-mode `View → Navigation` bounded query debug ring, `nav.raycast` in Luau & `script_types.rs`, re-entrancy-safe `Cell` scratch buffer in `nav.path`, and truncated-path `Partial` fix.
+- **Separate open PR** — Project Settings S3 (`#533`), player input rebinding and capture.
 - **Approved roadmap order (owner & Codex, 2026-12-17):**
-  - **E14.1** Built-in profiler and Open in Tracy *(PRs `#550`–`#553` open, awaiting merge)*
-  - **E14.2** Navigation tools *(PR `#554` open, awaiting merge)*
+  - **E14.1** Built-in profiler and Open in Tracy (done in #550–#553)
+  - **E14.2** Navigation tools (done in #554)
   - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(next priority after E14.2: baseline Tracy/release profile → topology/jobs → locality → core contention → parallel nav queries incl. TLS/fixed/context-owned buffer & Detour context-pool study + Luau batching → Jolt/Box2D → Vulkan recording → audio DSP → ECS/anim → background budgets → core-count scaling)*
   - **E14.3** Physics joints and constraints
   - **E14.4** Lighting and GI

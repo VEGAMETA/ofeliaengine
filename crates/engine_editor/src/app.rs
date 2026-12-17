@@ -345,9 +345,16 @@ fn run_inner<G: Game>(
     let (mut game, mut overlay) = editor(&mut player, &settings, start)?;
     // The scene's unsaved changes from the last run, back (ADR 0107 §4).
     game.begin_session(&mut player)?;
-    let run_dir = game_crate.as_ref().map(GameCrate::run_dir);
+    let run_dir = game_crate
+        .as_ref()
+        .map(GameCrate::run_dir)
+        .unwrap_or_else(|| root.join(session::DIR).join("run"));
     if let Some(game_crate) = game_crate {
         game.begin_builds(game_crate);
+    }
+    // Restarted by "Open in Tracy": open the Profiler tab and attach `tracy-profiler.exe`.
+    if engine_profiler::ENABLED && crate::tracy::requested_on_start() {
+        game.open_tracy_on_start();
     }
     let mut count = 0;
     let mut result: Result<(), Error> = Ok(());
@@ -374,7 +381,7 @@ fn run_inner<G: Game>(
                 && let Some(r) = &restarted
             {
                 player.show_window(r.front);
-                if let (Some(from), Some(run_dir)) = (r.from, &run_dir) {
+                if let Some(from) = r.from {
                     let _ = std::fs::write(run_dir.join(format!("up-{from}")), b"");
                 }
             }
@@ -384,12 +391,20 @@ fn run_inner<G: Game>(
         game.stop_playing(&mut player);
         game.note_window(player.window_placement());
         game.end_session(player.world_mut());
-        let (Some((exe, artifact)), Some(run_dir)) = (game.restart_with(), &run_dir) else {
+        let Some((exe, artifact)) = game.restart_with() else {
             break;
         };
+        let open_tracy = game.take_restart_open_tracy();
         // A restart: this window stays until the new build shows its first frame.
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        match hand_over(&exe, &args, artifact.as_deref(), game.focused(), run_dir) {
+        match hand_over(
+            &exe,
+            &args,
+            artifact.as_deref(),
+            game.focused(),
+            &run_dir,
+            open_tracy,
+        ) {
             Ok(took) => {
                 log::info!(
                     target: "engine_editor",
@@ -446,12 +461,13 @@ fn hand_over(
     artifact: Option<&Path>,
     front: bool,
     run_dir: &Path,
+    open_tracy: bool,
 ) -> Result<Duration, String> {
     let started = Instant::now();
     let up = run_dir.join(format!("up-{}", std::process::id()));
     let _ = std::fs::remove_file(&up);
-    let mut child =
-        spawn_restart(exe, args, artifact, front).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let mut child = spawn_restart(exe, args, artifact, front, open_tracy)
+        .map_err(|e| format!("{}: {e}", exe.display()))?;
     if front {
         // It brings its window to the front: this process is in the foreground.
         engine_platform::window::allow_foreground(child.id());
@@ -491,6 +507,7 @@ fn spawn_restart(
     args: &[std::ffi::OsString],
     artifact: Option<&Path>,
     front: bool,
+    open_tracy: bool,
 ) -> std::io::Result<std::process::Child> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -504,6 +521,11 @@ fn spawn_restart(
         Some(a) => command.env(BUILD_VAR, a),
         None => command.env_remove(BUILD_VAR),
     };
+    if open_tracy {
+        command.env(crate::tracy::OPEN_TRACY_VAR, "1");
+    } else {
+        command.env_remove(crate::tracy::OPEN_TRACY_VAR);
+    }
     if let Ok(dir) = std::env::current_dir() {
         command.current_dir(dir);
     }
@@ -1161,8 +1183,9 @@ struct CommandIds {
     tasks: CommandId,
     /// The scene dock's History (E6-4) shown, or the tree again.
     history: CommandId,
-    /// The profiler's panel (E6-5) opened or closed.
+    /// The profiler's panel (E6-5) opened or closed, and "Open in Tracy" (E14.1).
     profiler: CommandId,
+    open_tracy: CommandId,
     /// The mixer (E11-1): the Audio tab, a bus added to it, Play's changes taken back.
     mixer: CommandId,
     add_bus: CommandId,
@@ -1419,6 +1442,7 @@ fn commands() -> (Commands, CommandIds) {
         tasks: c.register("view.tasks", "View", "Tasks"),
         history: c.register("view.history", "View", "History"),
         profiler: c.register("view.profiler", "View", "Profiler"),
+        open_tracy: c.register("profiler.open_tracy", "Profiler", "Open in Tracy"),
         mixer: c.register("view.mixer", "View", "Audio Mixer"),
         add_bus: c.register("audio.add_bus", "Audio", "Add Bus"),
         new_snapshot: c.register("audio.new_snapshot", "Audio", "New Snapshot"),
@@ -3595,6 +3619,10 @@ struct Editor {
     ready: Option<(PathBuf, Option<PathBuf>)>,
     /// The editor restarts with this build once its frame loop ends.
     restart_with: Option<(PathBuf, Option<PathBuf>)>,
+    /// Whether the pending restart should open the Profiler and launch Tracy on startup.
+    restart_open_tracy: bool,
+    /// Background Tracy profiling build (`--profile profiling --features ...tracy-ondemand`).
+    tracy_build: Option<crate::tracy::TracyBuild>,
     /// The window has the keyboard: a new build is offered, not taken.
     focused: bool,
     /// A restart started this editor then (nanoseconds since 1970): told at its first
@@ -3884,7 +3912,7 @@ struct Editor {
     loading: usize,
     /// When each kind of background work was first seen running (the Tasks panel): the
     /// game's build, assets loading, textures compressing, thumbnails, the navigation.
-    tasks_since: [Option<Instant>; 6],
+    tasks_since: [Option<Instant>; 7],
     /// The game's build under way (ADR 0126's G4), and the last one's program.
     game_build: Option<crate::game_build::GameBuild>,
     last_build: Option<PathBuf>,
@@ -4838,6 +4866,8 @@ impl Editor {
             build_state: BuildState::Idle,
             ready: None,
             restart_with: None,
+            restart_open_tracy: false,
+            tracy_build: None,
             focused: false,
             restarted_at: Restarted::from_env().map(|r| r.at),
             window: None,
@@ -4995,7 +5025,7 @@ impl Editor {
             changed_assets: Vec::new(),
             compressing: 0,
             loading: 0,
-            tasks_since: [None; 6],
+            tasks_since: [None; 7],
             game_build: None,
             last_build: None,
             task_rows: Vec::new(),
@@ -5655,82 +5685,10 @@ impl Editor {
                 self.open_choice = None;
             }
         }
-        // The profiler's panel (E6-5), while it is open: the latest frame's times, a bar a
-        // frame against the longest kept, the costliest stages and passes.
+        // The built-in profiler panel (E6-5, E14.1), while it is open: zero-alloc formatting
+        // into reused buffers from the 240-frame ring buffer, physics, audio DSP, and scripts.
         if self.bottom == Some(PROFILER_TAB) {
-            let crate::profile::ProfilerText {
-                header,
-                bars,
-                stages,
-                passes,
-                scripts,
-            } = &mut self.profiler_text;
-            header.clear();
-            if let Some((cpu, gpu)) = self.profile.latest() {
-                let _ = write!(header, "CPU {cpu:.2} ms");
-                if let Some(gpu) = gpu {
-                    let _ = write!(header, "  ·  GPU {gpu:.2} ms");
-                }
-                let _ = write!(header, "  ·  the last {} frames", self.profile.frames.len());
-            } else {
-                header.push_str("No frame measured yet");
-            }
-            let scale = self.profile.scale();
-            bars.clear();
-            bars.extend(self.profile.frames.iter().map(|&(cpu, gpu)| {
-                let gpu = gpu.unwrap_or(0.0);
-                (cpu / scale, gpu / scale, cpu.max(gpu) > 1000.0 / 60.0)
-            }));
-            stages.clear();
-            stages.extend(
-                self.profile
-                    .stages
-                    .iter()
-                    .map(|&(name, us)| (name, format!("{us:.0} µs"))),
-            );
-            passes.clear();
-            passes.extend(self.profile.passes.iter().map(|&(name, us, n)| {
-                let time = if n > 1 {
-                    format!("{us:.0} µs ({n})")
-                } else {
-                    format!("{us:.0} µs")
-                };
-                (name, time)
-            }));
-            // The scripts' costs a frame, over the half second before.
-            scripts.clear();
-            let frames = f64::from(self.profile.script_frames);
-            if frames > 0.0 {
-                scripts.extend(
-                    self.profile
-                        .scripts
-                        .iter()
-                        .take(crate::profile::LISTED)
-                        .map(|s| {
-                            let us = s.nanos as f64 / 1e3 / frames;
-                            let calls = s.calls as f64 / frames;
-                            let bytes = s.bytes as f64;
-                            let memory = if bytes < 1024.0 {
-                                format!("{bytes:.0} B")
-                            } else if bytes < 1024.0 * 1024.0 {
-                                format!("{:.1} KB", bytes / 1024.0)
-                            } else {
-                                format!("{:.1} MB", bytes / (1024.0 * 1024.0))
-                            };
-                            let time = if us < 10.0 {
-                                format!("{us:.1} µs")
-                            } else {
-                                format!("{us:.0} µs")
-                            };
-                            let calls = match calls {
-                                c if (c - 1.0).abs() < 0.05 => String::from("1 call"),
-                                c if (c - c.round()).abs() < 0.05 => format!("{c:.0} calls"),
-                                c => format!("{c:.1} calls"),
-                            };
-                            (s.name.clone(), format!("{time} · {calls} · {memory}"))
-                        }),
-                );
-            }
+            self.profiler_text.populate(&self.profile);
         }
         // The History (E6-4), while the scene dock shows it.
         if self.history_shown {
@@ -5738,6 +5696,8 @@ impl Editor {
         }
         // The game's build (ADR 0126's G4): its lines to the Output, its outcome said.
         self.poll_game_build();
+        // Background Tracy profiling build (E14.1): save session and hand over on success.
+        self.poll_tracy_build(world);
         // The Tasks (E6-3): the background work under way, its tab counting it.
         self.collect_tasks();
         self.tasks_label.clear();
@@ -7147,31 +7107,39 @@ impl Editor {
                 current: *current,
             })
             .collect();
-        let stage_rows: Vec<(&str, &str)> = self
-            .profiler_text
-            .stages
-            .iter()
-            .map(|(n, t)| (*n, t.as_str()))
-            .collect();
-        let pass_rows: Vec<(&str, &str)> = self
-            .profiler_text
-            .passes
-            .iter()
-            .map(|(n, t)| (*n, t.as_str()))
-            .collect();
-        let script_rows: Vec<(&str, &str)> = self
-            .profiler_text
-            .scripts
-            .iter()
-            .map(|(n, t)| (n.as_str(), t.as_str()))
-            .collect();
+        let tracy_connected = engine_profiler::is_connected();
+        let tracy_busy = self.tracy_build.is_some();
+        let tracy_label = if tracy_connected {
+            "Tracy: Connected"
+        } else if tracy_busy {
+            "Building Tracy…"
+        } else {
+            "Open in Tracy"
+        };
         let profiler_view =
             (self.bottom == Some(PROFILER_TAB)).then(|| crate::shell::ProfilerView {
                 header: &self.profiler_text.header,
+                paused: self.profile.paused,
+                tab: self.profile.tab,
+                tabs: &crate::profile::PROFILER_TABS,
                 bars: &self.profiler_text.bars,
-                stages: &stage_rows,
-                passes: &pass_rows,
-                scripts: &script_rows,
+                budget_60_frac: self.profiler_text.budget_60_frac,
+                budget_120_frac: self.profiler_text.budget_120_frac,
+                stages: self.profiler_text.stages.as_slice(),
+                gpu_note: &self.profiler_text.gpu_note,
+                viewports: self.profiler_text.viewports.as_slice(),
+                active_viewport: self.profiler_text.active_viewport,
+                passes: self.profiler_text.passes.as_slice(),
+                physics3d: self.profiler_text.physics3d.as_slice(),
+                physics2d: self.profiler_text.physics2d.as_slice(),
+                audio_header: &self.profiler_text.audio_header,
+                audio_buses: self.profiler_text.audio_buses.as_slice(),
+                audio_effects: self.profiler_text.audio_effects.as_slice(),
+                scripts_header: &self.profiler_text.scripts_header,
+                scripts: self.profiler_text.scripts.as_slice(),
+                tracy_label,
+                tracy_connected,
+                tracy_busy,
             });
         let debug_frames: Vec<(&str, &str)> = self
             .debug_text
@@ -8679,6 +8647,23 @@ impl Editor {
         }
         if let Some(i) = response.history_row {
             self.go_to_step(world, i);
+        }
+        if response.profiler_toggle_pause {
+            self.profile.toggle_pause();
+        }
+        if let Some(bar) = response.profiler_select_bar {
+            self.profile.select_bar(bar);
+        }
+        if let Some(tab) = response.profiler_tab {
+            self.profile.tab = tab.min(crate::profile::PROFILER_TABS.len() - 1);
+        }
+        if let Some(vp) = response.profiler_viewport
+            && let Some(&filter) = self.profiler_text.viewport_filters.get(vp)
+        {
+            self.profile.viewport_filter = filter;
+        }
+        if response.profiler_open_tracy {
+            self.run(world, self.ids.open_tracy);
         }
         if let Some(i) = response.output_row
             && let Some(&serial) = self.output_shown.get(i)
@@ -14017,7 +14002,7 @@ impl Editor {
             };
             (b.since, format!("{what}: {}", b.step))
         });
-        let kinds: [(&'static str, Option<String>); 6] = [
+        let kinds: [(&'static str, Option<String>); 7] = [
             ("Building the game's code", building.map(|_| String::new())),
             ("Loading assets", left(self.loading)),
             ("Compressing textures", left(self.compressing)),
@@ -14030,6 +14015,12 @@ impl Editor {
                 "Building the game's folder",
                 game_build.as_ref().map(|(_, step)| step.clone()),
             ),
+            (
+                "Building Tracy profiling editor",
+                self.tracy_build
+                    .as_ref()
+                    .map(|_| String::from("profiling + tracy-ondemand")),
+            ),
         ];
         self.task_rows.clear();
         for (k, (name, detail)) in kinds.into_iter().enumerate() {
@@ -14040,6 +14031,7 @@ impl Editor {
             let since = *self.tasks_since[k].get_or_insert(match k {
                 0 => building.unwrap_or(now),
                 5 => game_build.as_ref().map_or(now, |(since, _)| *since),
+                6 => self.tracy_build.as_ref().map_or(now, |b| b.since),
                 _ => now,
             });
             let seconds = now.duration_since(since).as_secs();
@@ -21348,6 +21340,8 @@ impl Editor {
             } else {
                 Some(PROFILER_TAB)
             };
+        } else if id == ids.open_tracy {
+            self.open_in_tracy();
         } else if id == ids.mixer {
             self.bottom = if self.bottom == Some(AUDIO_TAB) {
                 None
@@ -30595,7 +30589,119 @@ impl Editor {
             return;
         };
         self.save_session(world);
+        self.restart_open_tracy = false;
         self.restart_with = Some(ready);
+    }
+
+    /// "Profiler: Open in Tracy" (ADR 0003, ADR 0107 E14.1):
+    /// - When this build already has Tracy (`engine_profiler::ENABLED`), spawns
+    ///   `tracy-profiler.exe -a 127.0.0.1` directly.
+    /// - Otherwise builds a `profiling` + `engine_profiler/tracy-ondemand` executable in the
+    ///   background, saves the session, hands over to it, and auto-connects on startup.
+    fn open_in_tracy(&mut self) {
+        if engine_profiler::ENABLED {
+            if engine_profiler::is_connected() {
+                self.say(String::from("Tracy is already connected"));
+                return;
+            }
+            let workspace = crate::tracy::find_engine_workspace(&self.root);
+            let mut roots: Vec<&Path> = vec![self.root.as_path()];
+            if let Some(gc) = &self.game_crate {
+                roots.push(gc.manifest_dir.as_path());
+            }
+            if let Some(ws) = &workspace {
+                roots.push(ws.as_path());
+            }
+            match crate::tracy::launch_tracy(&roots) {
+                Ok(exe) => {
+                    self.say(format!("Launched {} -> 127.0.0.1", exe.display()));
+                }
+                Err(why) => {
+                    log::warn!(target: "engine_editor", "{why}");
+                    self.say(why);
+                }
+            }
+            return;
+        }
+        if self.tracy_build.is_some() {
+            self.say(String::from("Tracy profiling build is already running"));
+            return;
+        }
+        let target = if let Some(gc) = &self.game_crate {
+            crate::tracy::ProfilingTarget::GameCrate {
+                manifest_dir: gc.manifest_dir.clone(),
+            }
+        } else if let Some(workspace) = crate::tracy::find_engine_workspace(&self.root) {
+            crate::tracy::ProfilingTarget::StandaloneEditor { workspace }
+        } else {
+            let msg = format!(
+                "Cannot locate Cargo workspace to build with Tracy {}; run `cargo build \
+                 --profile profiling --features editor,engine_editor/tracy-ondemand` manually",
+                engine_profiler::TRACY_VERSION
+            );
+            log::warn!(target: "engine_editor", "{msg}");
+            self.say(msg);
+            return;
+        };
+        let run_dir = self
+            .game_crate
+            .as_ref()
+            .map(GameCrate::run_dir)
+            .unwrap_or_else(|| self.root.join(session::DIR).join("run"));
+        let running = std::env::current_exe().unwrap_or_default();
+        self.tracy_build = Some(crate::tracy::TracyBuild::start(target, run_dir, running));
+        self.say(String::from(
+            "Building profiling editor with Tracy (tracy-ondemand)…",
+        ));
+    }
+
+    fn poll_tracy_build(&mut self, world: &mut World) {
+        let Some(build) = &mut self.tracy_build else {
+            return;
+        };
+        let Some(built) = build.poll() else {
+            return;
+        };
+        self.tracy_build = None;
+        if built.success
+            && let Some(exe) = built.exe
+        {
+            let took = built.took.as_secs_f32();
+            self.say(format!(
+                "Built profiling editor in {took:.1} s; restarting…"
+            ));
+            self.save_session(world);
+            self.restart_open_tracy = true;
+            self.restart_with = Some((exe, built.artifact));
+            return;
+        }
+        // Build failed: keep the current editor session untouched and report the errors.
+        let base = self
+            .game_crate
+            .as_ref()
+            .map_or_else(|| self.root.clone(), |g| g.manifest_dir.clone());
+        let n = built.errors.len();
+        let text = match (built.errors.first(), &built.failure) {
+            (Some(first), _) => format!(
+                "Tracy build failed: {n} error{}, {}: {}",
+                if n == 1 { "" } else { "s" },
+                first.location(&base),
+                first.message
+            ),
+            (None, Some(failure)) => format!("Tracy build failed: {failure}"),
+            (None, None) => String::from("Tracy build failed"),
+        };
+        log::warn!(target: "engine_editor", "{text}");
+        for problem in &built.errors {
+            log::error!(
+                target: "build",
+                "{}: {}",
+                problem.location(&base),
+                problem.message
+            );
+        }
+        self.problems = built.errors;
+        self.say(text);
     }
 
     /// "Build: Show Errors…": the last build's errors in the palette.
@@ -31140,14 +31246,21 @@ impl<G> EditorGame<G> {
     fn play_frame(&mut self, player: &mut Player) {
         self.evaluate_frame(player);
         self.shared.borrow_mut().dap_frame(player);
-        // The game's scripts, timed while the profiler's panel shows them in Play (ADR 0114
-        // §11). At a stop the stage holds them, and their rows stay as they were.
-        if player.script_stop().is_none() {
+        // The game's scripts and audio DSP, timed while the profiler's panel is open
+        // (ADR 0114 §11, ADR 0107 E14.1). At a script stop the stage holds scripts, and
+        // their rows stay as they were.
+        {
+            let now = Instant::now();
             let mut shared = self.shared.borrow_mut();
-            let watched = shared.bottom == Some(PROFILER_TAB) && shared.play.is_some();
-            shared
-                .profile
-                .watch_scripts(player.scripts_mut(), watched, Instant::now());
+            let open = shared.bottom == Some(PROFILER_TAB);
+            let live = open && !shared.profile.paused;
+            if player.script_stop().is_none() {
+                let watched_scripts = live && shared.play.is_some();
+                shared
+                    .profile
+                    .watch_scripts(player.scripts_mut(), watched_scripts, now);
+            }
+            shared.profile.watch_audio(player, live, now);
         }
         // The game's window: closed by its button, Stop; ejected or not, the view there
         // or in the viewport.
@@ -31488,15 +31601,16 @@ impl<G> EditorGame<G> {
         shared.game_has_mouse() && shared.in_view_window
     }
 
-    /// A frame the player drew, for the profiler's panel (E6-5): its CPU stages, and the
-    /// GPU's last measured frame.
+    /// A frame the player drew, for the profiler's panel (E6-5, E14.1): its CPU stages,
+    /// GPU passes bound to their original frame number, and 3D/2D physics stats.
     pub fn note_frame(&mut self, report: &engine_app::FrameReport, player: &Player) {
-        let graph = player.graph();
-        self.shared.borrow_mut().profile.note(
-            report,
-            graph.gpu_pass_times(),
-            graph.gpu_frame_time(),
-        );
+        use engine_physics::PhysicsBackend as _;
+        let physics3d = player.physics().map(|p| p.backend().stats());
+        let physics2d = player.physics2d().map(engine_app::ScenePhysics2d::stats);
+        self.shared
+            .borrow_mut()
+            .profile
+            .note_graph(report, player.graph(), physics3d, physics2d);
     }
 
     /// Gives the player the asset paths of scenes the editor loaded, and learns the
@@ -32117,6 +32231,20 @@ impl<G> EditorGame<G> {
         self.shared.borrow_mut().restart_with.take()
     }
 
+    /// Whether the pending restart was requested by "Open in Tracy" so the new editor
+    /// process should open the Profiler panel and attach `tracy-profiler.exe`.
+    pub fn take_restart_open_tracy(&mut self) -> bool {
+        core::mem::take(&mut self.shared.borrow_mut().restart_open_tracy)
+    }
+
+    /// Opens the Profiler tab and launches `tracy-profiler.exe` after a Tracy handover
+    /// restart (`ENGINE_EDITOR_OPEN_TRACY=1`).
+    pub fn open_tracy_on_start(&mut self) {
+        let mut shared = self.shared.borrow_mut();
+        shared.bottom = Some(PROFILER_TAB);
+        shared.open_in_tracy();
+    }
+
     /// Whether the editor's window has the keyboard.
     pub fn focused(&self) -> bool {
         self.shared.borrow().focused
@@ -32210,7 +32338,20 @@ impl<G> EditorGame<G> {
     /// The profiler panel's scripts as their rows read (the component or system, and its
     /// costs a frame); for tests.
     pub fn profiler_scripts(&self) -> Vec<(String, String)> {
-        self.shared.borrow().profiler_text.scripts.clone()
+        self.shared
+            .borrow()
+            .profiler_text
+            .scripts
+            .as_slice()
+            .iter()
+            .map(|r| (r.label.clone(), r.value.clone()))
+            .collect()
+    }
+
+    /// Selects a sub-tab of the Profiler panel (`0..5`: All, GPU, Physics, Audio, Scripts);
+    /// for tests.
+    pub fn set_profiler_tab(&mut self, tab: usize) {
+        self.shared.borrow_mut().profile.tab = tab.min(crate::profile::PROFILER_TABS.len() - 1);
     }
 
     /// The shown graph tab's bar as it reads (`2 states · 1 transition · 100 %`; in Play,
@@ -36872,7 +37013,7 @@ mod tests {
         ed.build_state = BuildState::Idle;
         ed.update(&mut world);
         assert!(ed.task_rows.is_empty());
-        assert_eq!(ed.tasks_since, [None; 6]);
+        assert_eq!(ed.tasks_since, [None; 7]);
     }
 
     #[test]
@@ -45672,7 +45813,7 @@ return Coin
             words.iter().map(std::ffi::OsString::from).collect()
         };
         // It stops at its start: the exit code says so.
-        let failed = hand_over(&cmd, &args(&["/C", "exit", "3"]), None, false, &dir);
+        let failed = hand_over(&cmd, &args(&["/C", "exit", "3"]), None, false, &dir, false);
         assert!(
             failed
                 .as_ref()
@@ -45692,6 +45833,7 @@ return Coin
             None,
             false,
             &dir,
+            true,
         );
         assert!(took.is_ok(), "{took:?}");
         assert!(!up.exists(), "the signal is taken");
