@@ -5630,82 +5630,10 @@ impl Editor {
                 self.open_choice = None;
             }
         }
-        // The profiler's panel (E6-5), while it is open: the latest frame's times, a bar a
-        // frame against the longest kept, the costliest stages and passes.
+        // The built-in profiler panel (E6-5, E14.1), while it is open: zero-alloc formatting
+        // into reused buffers from the 240-frame ring buffer, physics, audio DSP, and scripts.
         if self.bottom == Some(PROFILER_TAB) {
-            let crate::profile::ProfilerText {
-                header,
-                bars,
-                stages,
-                passes,
-                scripts,
-            } = &mut self.profiler_text;
-            header.clear();
-            if let Some((cpu, gpu)) = self.profile.latest() {
-                let _ = write!(header, "CPU {cpu:.2} ms");
-                if let Some(gpu) = gpu {
-                    let _ = write!(header, "  ·  GPU {gpu:.2} ms");
-                }
-                let _ = write!(header, "  ·  the last {} frames", self.profile.frames.len());
-            } else {
-                header.push_str("No frame measured yet");
-            }
-            let scale = self.profile.scale();
-            bars.clear();
-            bars.extend(self.profile.frames.iter().map(|&(cpu, gpu)| {
-                let gpu = gpu.unwrap_or(0.0);
-                (cpu / scale, gpu / scale, cpu.max(gpu) > 1000.0 / 60.0)
-            }));
-            stages.clear();
-            stages.extend(
-                self.profile
-                    .stages
-                    .iter()
-                    .map(|&(name, us)| (name, format!("{us:.0} µs"))),
-            );
-            passes.clear();
-            passes.extend(self.profile.passes.iter().map(|&(name, us, n)| {
-                let time = if n > 1 {
-                    format!("{us:.0} µs ({n})")
-                } else {
-                    format!("{us:.0} µs")
-                };
-                (name, time)
-            }));
-            // The scripts' costs a frame, over the half second before.
-            scripts.clear();
-            let frames = f64::from(self.profile.script_frames);
-            if frames > 0.0 {
-                scripts.extend(
-                    self.profile
-                        .scripts
-                        .iter()
-                        .take(crate::profile::LISTED)
-                        .map(|s| {
-                            let us = s.nanos as f64 / 1e3 / frames;
-                            let calls = s.calls as f64 / frames;
-                            let bytes = s.bytes as f64;
-                            let memory = if bytes < 1024.0 {
-                                format!("{bytes:.0} B")
-                            } else if bytes < 1024.0 * 1024.0 {
-                                format!("{:.1} KB", bytes / 1024.0)
-                            } else {
-                                format!("{:.1} MB", bytes / (1024.0 * 1024.0))
-                            };
-                            let time = if us < 10.0 {
-                                format!("{us:.1} µs")
-                            } else {
-                                format!("{us:.0} µs")
-                            };
-                            let calls = match calls {
-                                c if (c - 1.0).abs() < 0.05 => String::from("1 call"),
-                                c if (c - c.round()).abs() < 0.05 => format!("{c:.0} calls"),
-                                c => format!("{c:.1} calls"),
-                            };
-                            (s.name.clone(), format!("{time} · {calls} · {memory}"))
-                        }),
-                );
-            }
+            self.profiler_text.populate(&self.profile);
         }
         // The History (E6-4), while the scene dock shows it.
         if self.history_shown {
@@ -7119,31 +7047,27 @@ impl Editor {
                 current: *current,
             })
             .collect();
-        let stage_rows: Vec<(&str, &str)> = self
-            .profiler_text
-            .stages
-            .iter()
-            .map(|(n, t)| (*n, t.as_str()))
-            .collect();
-        let pass_rows: Vec<(&str, &str)> = self
-            .profiler_text
-            .passes
-            .iter()
-            .map(|(n, t)| (*n, t.as_str()))
-            .collect();
-        let script_rows: Vec<(&str, &str)> = self
-            .profiler_text
-            .scripts
-            .iter()
-            .map(|(n, t)| (n.as_str(), t.as_str()))
-            .collect();
         let profiler_view =
             (self.bottom == Some(PROFILER_TAB)).then(|| crate::shell::ProfilerView {
                 header: &self.profiler_text.header,
+                paused: self.profile.paused,
+                tab: self.profile.tab,
+                tabs: &crate::profile::PROFILER_TABS,
                 bars: &self.profiler_text.bars,
-                stages: &stage_rows,
-                passes: &pass_rows,
-                scripts: &script_rows,
+                budget_60_frac: self.profiler_text.budget_60_frac,
+                budget_120_frac: self.profiler_text.budget_120_frac,
+                stages: self.profiler_text.stages.as_slice(),
+                gpu_note: &self.profiler_text.gpu_note,
+                viewports: self.profiler_text.viewports.as_slice(),
+                active_viewport: self.profiler_text.active_viewport,
+                passes: self.profiler_text.passes.as_slice(),
+                physics3d: self.profiler_text.physics3d.as_slice(),
+                physics2d: self.profiler_text.physics2d.as_slice(),
+                audio_header: &self.profiler_text.audio_header,
+                audio_buses: self.profiler_text.audio_buses.as_slice(),
+                audio_effects: self.profiler_text.audio_effects.as_slice(),
+                scripts_header: &self.profiler_text.scripts_header,
+                scripts: self.profiler_text.scripts.as_slice(),
             });
         let debug_frames: Vec<(&str, &str)> = self
             .debug_text
@@ -8651,6 +8575,20 @@ impl Editor {
         }
         if let Some(i) = response.history_row {
             self.go_to_step(world, i);
+        }
+        if response.profiler_toggle_pause {
+            self.profile.toggle_pause();
+        }
+        if let Some(bar) = response.profiler_select_bar {
+            self.profile.select_bar(bar);
+        }
+        if let Some(tab) = response.profiler_tab {
+            self.profile.tab = tab.min(crate::profile::PROFILER_TABS.len() - 1);
+        }
+        if let Some(vp) = response.profiler_viewport
+            && let Some(&filter) = self.profiler_text.viewport_filters.get(vp)
+        {
+            self.profile.viewport_filter = filter;
         }
         if let Some(i) = response.output_row
             && let Some(&serial) = self.output_shown.get(i)
@@ -30721,14 +30659,21 @@ impl<G> EditorGame<G> {
     fn play_frame(&mut self, player: &mut Player) {
         self.evaluate_frame(player);
         self.shared.borrow_mut().dap_frame(player);
-        // The game's scripts, timed while the profiler's panel shows them in Play (ADR 0114
-        // §11). At a stop the stage holds them, and their rows stay as they were.
-        if player.script_stop().is_none() {
+        // The game's scripts and audio DSP, timed while the profiler's panel is open
+        // (ADR 0114 §11, ADR 0107 E14.1). At a script stop the stage holds scripts, and
+        // their rows stay as they were.
+        {
+            let now = Instant::now();
             let mut shared = self.shared.borrow_mut();
-            let watched = shared.bottom == Some(PROFILER_TAB) && shared.play.is_some();
-            shared
-                .profile
-                .watch_scripts(player.scripts_mut(), watched, Instant::now());
+            let open = shared.bottom == Some(PROFILER_TAB);
+            let live = open && !shared.profile.paused;
+            if player.script_stop().is_none() {
+                let watched_scripts = live && shared.play.is_some();
+                shared
+                    .profile
+                    .watch_scripts(player.scripts_mut(), watched_scripts, now);
+            }
+            shared.profile.watch_audio(player, live, now);
         }
         // The game's window: closed by its button, Stop; ejected or not, the view there
         // or in the viewport.
@@ -31067,15 +31012,16 @@ impl<G> EditorGame<G> {
         shared.game_has_mouse() && shared.in_view_window
     }
 
-    /// A frame the player drew, for the profiler's panel (E6-5): its CPU stages, and the
-    /// GPU's last measured frame.
+    /// A frame the player drew, for the profiler's panel (E6-5, E14.1): its CPU stages,
+    /// GPU passes bound to their original frame number, and 3D/2D physics stats.
     pub fn note_frame(&mut self, report: &engine_app::FrameReport, player: &Player) {
-        let graph = player.graph();
-        self.shared.borrow_mut().profile.note(
-            report,
-            graph.gpu_pass_times(),
-            graph.gpu_frame_time(),
-        );
+        use engine_physics::PhysicsBackend as _;
+        let physics3d = player.physics().map(|p| p.backend().stats());
+        let physics2d = player.physics2d().map(engine_app::ScenePhysics2d::stats);
+        self.shared
+            .borrow_mut()
+            .profile
+            .note_graph(report, player.graph(), physics3d, physics2d);
     }
 
     /// Gives the player the asset paths of scenes the editor loaded, and learns the
@@ -31789,7 +31735,20 @@ impl<G> EditorGame<G> {
     /// The profiler panel's scripts as their rows read (the component or system, and its
     /// costs a frame); for tests.
     pub fn profiler_scripts(&self) -> Vec<(String, String)> {
-        self.shared.borrow().profiler_text.scripts.clone()
+        self.shared
+            .borrow()
+            .profiler_text
+            .scripts
+            .as_slice()
+            .iter()
+            .map(|r| (r.label.clone(), r.value.clone()))
+            .collect()
+    }
+
+    /// Selects a sub-tab of the Profiler panel (`0..5`: All, GPU, Physics, Audio, Scripts);
+    /// for tests.
+    pub fn set_profiler_tab(&mut self, tab: usize) {
+        self.shared.borrow_mut().profile.tab = tab.min(crate::profile::PROFILER_TABS.len() - 1);
     }
 
     /// The shown graph tab's bar as it reads (`2 states · 1 transition · 100 %`; in Play,

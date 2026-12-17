@@ -70,5 +70,6 @@ pub use build::{BUILD_VAR, GameCrate};
 pub use palette::{
     Chord, CommandId, CommandInfo, Commands, Conflict, Fuzzy, KeyContext, Keymap, Match,
 };
+pub use profile::RING_BYTES as PROFILER_RING_BYTES;
 pub use snap::{Quantity, Snapping};
 pub use undo::{History, Kept, PlayChange, PlayMark, Rewrite, Transaction, WorldSnapshot};

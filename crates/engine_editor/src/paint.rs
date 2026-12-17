@@ -31,8 +31,9 @@ const CACHE_SOFT_LIMIT: usize = 4096;
 /// A layout unused for this many frames (two seconds at 60 Hz) is laid out into again by
 /// the next new text, its buffers reused; one used more lately waits for its text.
 const STALE_FRAMES: u64 = 120;
-/// The text bytes and glyphs a layout has room for at least.
-const LAYOUT_ROOM: usize = 32;
+/// The text bytes and glyphs a layout has room for at least (64 fits dynamic profiler
+/// headers, GPU frame summaries, and row values without reallocating recycled spares).
+const LAYOUT_ROOM: usize = 64;
 /// Layouts out of use kept at hand: below this many, a frame that laid texts out takes back
 /// those long out of use, then those unused this frame and the last, then makes new ones,
 /// so a frame that needs several new texts at once (the numbers of a vector a clip moves
