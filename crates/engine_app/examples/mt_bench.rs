@@ -610,6 +610,84 @@ mod win {
         }
     }
 
+    fn test_assets_dir() -> PathBuf {
+        std::env::var_os("ENGINE_TEST_ASSETS")
+            .map_or_else(|| PathBuf::from("test-assets"), PathBuf::from)
+    }
+
+    /// RAII guard for the Vulkan timeline-semaphore latency watcher thread.
+    ///
+    /// Declared after `Player` so Rust drop order guarantees the thread stops and joins
+    /// before `Player::drop` destroys the `VkSemaphore`, even when unwinding from a panic.
+    struct TimelineWatcher {
+        done: Arc<std::sync::Mutex<Vec<(u64, Instant)>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TimelineWatcher {
+        fn start(player: &Player, capacity: usize) -> Self {
+            let device = player.device().raw().clone();
+            let timeline = player.frame_timeline();
+            let done = Arc::new(std::sync::Mutex::new(Vec::<(u64, Instant)>::with_capacity(
+                capacity,
+            )));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (done_t, stop_t) = (Arc::clone(&done), Arc::clone(&stop));
+            let handle = std::thread::Builder::new()
+                .name(String::from("mt-input-latency"))
+                .spawn(move || {
+                    // SAFETY: `TimelineWatcher::drop` stops and joins this thread before
+                    // `Player` drops and destroys `timeline`.
+                    let mut next =
+                        unsafe { device.get_semaphore_counter_value(timeline) }.unwrap_or(0) + 1;
+                    while !stop_t.load(Ordering::Relaxed) {
+                        let semaphores = [timeline];
+                        let values = [next];
+                        let info = vk::SemaphoreWaitInfo::default()
+                            .semaphores(&semaphores)
+                            .values(&values);
+                        // SAFETY: valid wait on live semaphore owned by `Player`.
+                        if unsafe { device.wait_semaphores(&info, 50_000_000) }.is_ok() {
+                            let now = Instant::now();
+                            // SAFETY: valid counter query on live semaphore.
+                            let reached = unsafe { device.get_semaphore_counter_value(timeline) }
+                                .unwrap_or(next)
+                                .max(next);
+                            if let Ok(mut guard) = done_t.lock() {
+                                guard.extend((next..=reached).map(|n| (n, now)));
+                            }
+                            next = reached + 1;
+                        }
+                    }
+                })
+                .unwrap();
+            Self {
+                done,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn finish(mut self) -> std::collections::HashMap<u64, Instant> {
+            self.stop_and_join();
+            self.done.lock().unwrap().iter().copied().collect()
+        }
+
+        fn stop_and_join(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for TimelineWatcher {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+
     struct NavWorkload {
         mesh: NavMesh,
         pairs: Vec<(Vec3, Vec3)>,
@@ -621,10 +699,16 @@ mod win {
     }
 
     impl NavWorkload {
-        fn build_sponza(queries_per_frame: usize) -> Option<Self> {
-            let gltf = Path::new("test-assets/Sponza/Sponza.gltf");
-            let bytes = std::fs::read(gltf).ok()?;
-            let scene = import_gltf(&bytes, gltf.parent()).ok()?;
+        fn build_sponza(assets_dir: &Path, queries_per_frame: usize) -> Result<Self, String> {
+            let gltf = assets_dir.join("Sponza/Sponza.gltf");
+            let bytes = std::fs::read(&gltf).map_err(|e| {
+                format!(
+                    "required Sponza glTF missing at {} (set ENGINE_TEST_ASSETS): {e}",
+                    gltf.display()
+                )
+            })?;
+            let scene = import_gltf(&bytes, gltf.parent())
+                .map_err(|e| format!("failed to import {}: {e}", gltf.display()))?;
             let instances: Vec<(u32, u32)> =
                 (0..scene.nodes.len() as u32).map(|i| (i, 1)).collect();
             let (colliders, bodies, _) =
@@ -635,8 +719,10 @@ mod win {
                 |(lo, hi), &v| (lo.min(v), hi.max(v)),
             );
             let jobs = ThreadPool::builder().workers(4).build().unwrap();
-            let data = bake(&vertices, &triangles, &BakeSettings::default(), Some(&jobs)).ok()?;
-            let mesh = NavMesh::new(&data).ok()?;
+            let data = bake(&vertices, &triangles, &BakeSettings::default(), Some(&jobs))
+                .map_err(|e| format!("failed to bake Sponza navmesh: {e}"))?;
+            let mesh = NavMesh::new(&data)
+                .map_err(|e| format!("failed to load baked Sponza navmesh: {e}"))?;
             let extent = engine_nav::DEFAULT_EXTENT;
             // Generate 256 valid deterministic start/goal pairs along the Sponza courtyard.
             let mut valid_pts = Vec::new();
@@ -655,7 +741,10 @@ mod win {
                 }
             }
             if valid_pts.len() < 4 {
-                return None;
+                return Err(format!(
+                    "Sponza navmesh yielded only {} walkable probe points (need >= 4)",
+                    valid_pts.len()
+                ));
             }
             let mut pairs = Vec::with_capacity(256);
             let n = valid_pts.len();
@@ -664,7 +753,7 @@ mod win {
                 let b = valid_pts[(i * 7 + n / 2 + (i % 11)) % n];
                 pairs.push((a, b));
             }
-            Some(Self {
+            Ok(Self {
                 mesh,
                 pairs,
                 queries_per_frame,
@@ -676,8 +765,8 @@ mod win {
         }
 
         /// Measures standalone synchronous Detour burst costs for 1, 10, 100, 500, 1000 queries
-        /// (MT-1 / MT-5 baseline).
-        fn benchmark_bursts(&mut self) -> Vec<(usize, f64, f64)> {
+        /// (MT-1 / MT-5 baseline). Returns `(batch, reps, p50_us, p99_us)`.
+        fn benchmark_bursts(&mut self) -> Vec<(usize, usize, f64, f64)> {
             let extent = engine_nav::DEFAULT_EXTENT;
             let mut results = Vec::new();
             for &batch in &[1usize, 10, 100, 500, 1000] {
@@ -706,7 +795,7 @@ mod win {
                 samples.sort_by(f64::total_cmp);
                 let p50 = samples[samples.len() / 2];
                 let p99 = samples[(samples.len() * 99 / 100).min(samples.len() - 1)];
-                results.push((batch, p50, p99));
+                results.push((batch, reps, p50, p99));
             }
             results
         }
@@ -991,15 +1080,26 @@ mod win {
             None
         };
 
+        let assets_dir = test_assets_dir();
+        let use_pack = scenario != Scenario::Light;
+        if use_pack && !pack_path.is_file() {
+            panic!(
+                "mt_bench: required scene pack missing at {} (pass --pack <path>)",
+                pack_path.display()
+            );
+        }
+
         // 2. Standalone navigation burst scaling (1 / 10 / 100 / 500 / 1000) for mixed scenarios.
         let mut nav_workload = if matches!(scenario, Scenario::Mixed | Scenario::MixedBg) {
-            NavWorkload::build_sponza(nav_queries)
+            Some(
+                NavWorkload::build_sponza(&assets_dir, nav_queries)
+                    .unwrap_or_else(|e| panic!("mt_bench: {e}")),
+            )
         } else {
             None
         };
         let nav_bursts = nav_workload.as_mut().map(NavWorkload::benchmark_bursts);
 
-        let use_pack = scenario != Scenario::Light;
         let movers: usize = match scenario {
             Scenario::Light => 16,
             Scenario::Sponza | Scenario::Mixed | Scenario::MixedBg => 2000,
@@ -1010,26 +1110,37 @@ mod win {
             _ => 64,
         };
 
-        // Cook Fox concurrently while Player starts (same as flight.rs).
+        // Cook Fox concurrently while Player starts (same as flight.rs); fail fast if missing.
+        let fox_assets = assets_dir.clone();
         let fox_thread = std::thread::Builder::new()
             .name(String::from("mt-fox-cook"))
-            .spawn(move || {
+            .spawn(move || -> Result<Option<_>, String> {
                 if character_count == 0 {
-                    return None;
+                    return Ok(None);
                 }
                 let jobs = ThreadPool::builder().build().unwrap();
-                let assets = std::env::var_os("ENGINE_TEST_ASSETS")
-                    .map_or_else(|| PathBuf::from("test-assets"), PathBuf::from);
-                let path = assets.join("Fox/Fox.gltf").canonicalize().ok()?;
-                let bytes = std::fs::read(&path).ok()?;
+                let fox_path = fox_assets.join("Fox/Fox.gltf");
+                let path = fox_path.canonicalize().map_err(|e| {
+                    format!(
+                        "required Fox glTF missing at {} (set ENGINE_TEST_ASSETS): {e}",
+                        fox_path.display()
+                    )
+                })?;
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
                 let dir = path.parent();
-                let scene = import_gltf(&bytes, dir).ok()?;
-                let cache = DerivedDataCache::new(path.parent()?.join("../.ddc")).ok()?;
-                Some(
+                let scene = import_gltf(&bytes, dir)
+                    .map_err(|e| format!("failed to import {}: {e}", path.display()))?;
+                let cache_dir = path
+                    .parent()
+                    .ok_or_else(|| String::from("Fox path has no parent directory"))?
+                    .join("../.ddc");
+                let cache = DerivedDataCache::new(cache_dir)
+                    .map_err(|e| format!("failed to open derived data cache: {e}"))?;
+                let (cooked, _) =
                     cook_scene(&scene, dir, Some(&cache), &jobs, &CookSettings::default())
-                        .ok()?
-                        .0,
-                )
+                        .map_err(|e| format!("failed to cook Fox: {e}"))?;
+                Ok(Some(cooked))
             })
             .unwrap();
 
@@ -1052,7 +1163,10 @@ mod win {
         };
         let mut player = Player::new(&settings).unwrap_or_else(|e| panic!("{e}"));
         player.set_frame_time(Some(dt));
-        let fox = fox_thread.join().unwrap();
+        let fox = fox_thread
+            .join()
+            .expect("mt-fox-cook thread panicked")
+            .unwrap_or_else(|e| panic!("mt_bench: {e}"));
 
         let adapter_name = player.device().adapter().summary();
         let extent = player.extent();
@@ -1261,43 +1375,9 @@ mod win {
             }
         };
 
-        // Timeline watcher for input-to-GPU-done latency (exact same method as flight.rs).
-        let device = player.device().raw().clone();
-        let timeline = player.frame_timeline();
-        let done_times = Arc::new(std::sync::Mutex::new(Vec::<(u64, Instant)>::with_capacity(
-            frames_to_run + 64,
-        )));
-        let watch_stop = Arc::new(AtomicBool::new(false));
-        let watcher = {
-            let (done, stop) = (Arc::clone(&done_times), Arc::clone(&watch_stop));
-            std::thread::Builder::new()
-                .name(String::from("mt-input-latency"))
-                .spawn(move || {
-                    // SAFETY: timeline semaphore belongs to live `player` joined before drop.
-                    let mut next =
-                        unsafe { device.get_semaphore_counter_value(timeline) }.unwrap_or(0) + 1;
-                    while !stop.load(Ordering::Relaxed) {
-                        let semaphores = [timeline];
-                        let values = [next];
-                        let info = vk::SemaphoreWaitInfo::default()
-                            .semaphores(&semaphores)
-                            .values(&values);
-                        // SAFETY: valid wait on live semaphore.
-                        if unsafe { device.wait_semaphores(&info, 50_000_000) }.is_ok() {
-                            let now = Instant::now();
-                            // SAFETY: valid counter query.
-                            let reached = unsafe { device.get_semaphore_counter_value(timeline) }
-                                .unwrap_or(next)
-                                .max(next);
-                            done.lock()
-                                .unwrap()
-                                .extend((next..=reached).map(|n| (n, now)));
-                            next = reached + 1;
-                        }
-                    }
-                })
-                .unwrap()
-        };
+        // RAII timeline watcher: declared after `player` so it always stops and joins
+        // before `player` destroys the Vulkan timeline semaphore, even on panic unwind.
+        let watcher = TimelineWatcher::start(&player, frames_to_run + 64);
 
         let mut log: Vec<FrameSample> = Vec::with_capacity(frames_to_run);
         let mut live_audio: Option<(Audio, Output)> = None;
@@ -1443,10 +1523,7 @@ mod win {
             )
         });
 
-        watch_stop.store(true, Ordering::Relaxed);
-        let _ = watcher.join();
-        let done_map: std::collections::HashMap<u64, Instant> =
-            done_times.lock().unwrap().iter().copied().collect();
+        let done_map = watcher.finish();
 
         // Determinism hash across final mover transforms + physics bodies + nav corners.
         let mut det = StableHasher::new();
@@ -1541,11 +1618,13 @@ mod win {
 
         if let Some(bursts) = &nav_bursts {
             println!("### Navigation Query Scaling (Sponza NavMesh, synchronous single-thread)\n");
-            println!("| Batch size | p50 total µs | p99 total µs | p50 µs/query | Queue depth |");
-            println!("|---:|---:|---:|---:|---:|");
-            for &(batch, p50, p99) in bursts {
+            println!(
+                "| Batch size (reps) | p50 total µs | p99 total µs | p50 µs/query | Queue depth |"
+            );
+            println!("|---|---:|---:|---:|---:|");
+            for &(batch, reps, p50, p99) in bursts {
                 println!(
-                    "| {batch} | {p50:.1} | {p99:.1} | {:.2} | 0 (sync) |",
+                    "| {batch} (n={reps}) | {p50:.1} | {p99:.1} | {:.2} | 0 (sync) |",
                     p50 / batch as f64
                 );
             }
@@ -1601,7 +1680,9 @@ mod win {
         let w_smt = worker_smt_hits.load(Ordering::Relaxed);
         let w_cores = worker_core_mask.load(Ordering::Relaxed).count_ones();
         let w_logicals = worker_logical_mask.load(Ordering::Relaxed).count_ones();
-        println!("### Thread Migrations, SMT Collisions, Allocations & Determinism\n");
+        println!(
+            "### Thread Migrations, Approximate SMT Overlap Proxy, Allocations & Determinism\n"
+        );
         println!(
             "- **Main thread:** logical CPU switches = **{logical_switches}** ({:.1}% frames), physical core migrations = **{core_migrations}** ({:.1}% frames), distinct logical CPUs = {}, distinct physical cores = {}.",
             logical_switches as f64 / n_frames as f64 * 100.0,
@@ -1611,13 +1692,13 @@ mod win {
         );
         if w_samples > 0 {
             println!(
-                "- **Job workers (`Player::jobs`, animation):** {w_samples} samples across {w_logicals} logical CPUs / {w_cores} physical cores; SMT sibling collisions with main thread = **{w_smt}** ({:.2}%).",
+                "- **Job workers (`Player::jobs`, animation):** {w_samples} samples across {w_logicals} logical CPUs / {w_cores} physical cores; last-sampled main-core SMT sibling overlap (proxy, not simultaneous co-execution) = **{w_smt}** ({:.2}%).",
                 w_smt as f64 / w_samples as f64 * 100.0,
             );
         }
         if let Some((bmask, bsmt, bsamples, bbatches)) = bg_stats {
             println!(
-                "- **Background load (`BelowNormal`/`Lowest`, 8 workers):** {bbatches} batches ({bsamples} chunk samples) across {} physical cores; SMT sibling collisions with main thread = **{bsmt}** ({:.2}%).",
+                "- **Background load (`BelowNormal`/`Lowest`, 8 workers):** {bbatches} batches ({bsamples} chunk samples) across {} physical cores; last-sampled main-core SMT sibling overlap (proxy, not simultaneous co-execution) = **{bsmt}** ({:.2}%).",
                 bmask.count_ones(),
                 bsmt as f64 / bsamples.max(1) as f64 * 100.0,
             );
