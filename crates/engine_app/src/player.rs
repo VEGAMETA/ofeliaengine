@@ -1415,6 +1415,7 @@ impl Player {
                 .as_ref()
                 .map_or(1, |physics| physics.collision_steps);
             let mut own = crate::ScenePhysics::with_collision_steps(physics, collision_steps)?;
+            own.physics().set_jobs(Some(Arc::clone(&player.jobs)));
             if let Some(pack) = &settings.pack {
                 let jobs = Arc::clone(&player.jobs);
                 let instances = player.scene_info.instances.clone();
@@ -1471,10 +1472,12 @@ impl Player {
             let next = project
                 .as_ref()
                 .map(|settings| {
-                    crate::ScenePhysics::with_collision_steps(
+                    let mut own = crate::ScenePhysics::with_collision_steps(
                         &settings.settings,
                         settings.collision_steps,
-                    )
+                    )?;
+                    own.physics().set_jobs(Some(Arc::clone(&self.jobs)));
+                    Ok::<_, AppError>(own)
                 })
                 .transpose()?;
             if let Some(old) = &mut self.own_physics {
@@ -2763,6 +2766,12 @@ impl Player {
     /// The device.
     pub fn device(&self) -> &Arc<Device> {
         &self.device
+    }
+
+    /// The player's foreground job pool, sized to available physical cores with the frame
+    /// thread registered as a participant.
+    pub fn jobs(&self) -> &Arc<ThreadPool> {
+        &self.jobs
     }
 
     /// The timeline semaphore that reaches a frame's number ([`FrameReport::number`]) when

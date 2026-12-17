@@ -519,9 +519,15 @@ mod win {
     }
 
     impl PhysicsArena {
-        fn new(body_count: usize) -> Self {
-            let settings = PhysicsSettings::default();
+        fn new(body_count: usize, jobs: Option<Arc<ThreadPool>>, single_thread_below: u32) -> Self {
+            let settings = PhysicsSettings {
+                single_thread_below,
+                ..PhysicsSettings::default()
+            };
             let mut jolt = JoltBackend::new(&settings).unwrap();
+            if let Some(pool) = jobs {
+                jolt.set_jobs(Some(pool));
+            }
             let floor_shape = jolt
                 .create_shape(&ShapeDesc::Box {
                     half_extents: Vec3::new(20.0, 0.5, 20.0),
@@ -1038,6 +1044,8 @@ mod win {
             .unwrap_or_else(|| PathBuf::from("target/audit/sponza.pack"));
         let nav_queries = number("--nav-queries", 64);
         let physics_bodies = number("--physics-bodies", 512);
+        let jolt_pool = option("--jolt-pool").unwrap_or("engine");
+        let jolt_st_below = number("--jolt-st-below", 300) as u32;
         let with_audio = !flag("--no-audio");
         let uncapped = option("--cap") == Some("off");
         let audio_idle_ms = number("--audio-idle-ms", 1500) as u64;
@@ -1338,7 +1346,11 @@ mod win {
         ));
 
         let physics = if matches!(scenario, Scenario::Mixed | Scenario::MixedBg) {
-            Some(PhysicsArena::new(physics_bodies))
+            let jobs = match jolt_pool {
+                "own" => None,
+                _ => Some(Arc::clone(player.jobs())),
+            };
+            Some(PhysicsArena::new(physics_bodies, jobs, jolt_st_below))
         } else {
             None
         };
