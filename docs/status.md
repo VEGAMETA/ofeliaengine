@@ -1914,6 +1914,16 @@ Left in the core: recording on the job system.
   - **E14.7** Localization
   - **E14.8** Save games
   - **E14.9** Multiplayer and network simulation
+  - **Editor follow-ups** Project-wide Luau symbol rename and find-all-references, then show Play-mode changes in the scene tree.
+  - **First test games** Build a small playable 2D game and a small playable 3D game. For each, check the workflow from editing through Play to a standalone build on the reference PC and fix any blockers.
+  - **COMP-1…COMP-7** Hardware compatibility comes last, once both standalone games run. Keep the [Vulkan baseline](adr/0006-vulkan-baseline-and-device.md) and routine checks on the two reference GPUs unchanged in the meantime.
+    - **COMP-1** Audit the Vulkan features, formats and limits actually required by each game.
+    - **COMP-2** Compare compatibility strategies in other engines against those requirements.
+    - **COMP-3** Add an `ofeliaengine doctor` report covering the Vulkan loader, adapters, drivers and missing capabilities.
+    - **COMP-4** Run both builds on clean Windows systems without a development SDK. Cover Intel, AMD and NVIDIA, including integrated, hybrid and older GPUs. Record launch failures, visual defects and frame times.
+    - **COMP-5** Use the results to assess lower requirements for 2D and less capable GPUs.
+    - **COMP-6** Document verified minimum hardware and driver requirements for each game.
+    - **COMP-7** Decide whether the measured coverage gap justifies a second backend such as Direct3D 12.
 - **Deferred (owner's request):** further tilemap features and external AI agent integration. §5 retains the historical queue.
 
 ## 5. Queue (in order)
