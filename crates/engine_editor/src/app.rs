@@ -4118,6 +4118,7 @@ struct Editor {
     nav_disk_checked: Option<(u32, Option<Base>)>,
     nav_test: crate::nav_test::NavTestPath,
     nav_job: Option<std::sync::mpsc::Receiver<Result<NavBaked, String>>>,
+    nav_writer: NavDiskWriter,
     nav_changed: Option<(Instant, NavBakeKey)>,
     /// The bakes' own workers, made with the first: the player's pool keeps its frames.
     nav_pool: Option<std::sync::Arc<engine_core::jobs::ThreadPool>>,
@@ -5128,6 +5129,7 @@ impl Editor {
             nav_disk_checked: None,
             nav_test: crate::nav_test::NavTestPath::default(),
             nav_job: None,
+            nav_writer: NavDiskWriter::new(),
             nav_changed: None,
             nav_pool: None,
             draw: None,
@@ -14022,7 +14024,7 @@ impl Editor {
             ("Making thumbnails", left(thumbnails)),
             (
                 "Baking the navigation",
-                self.nav_job.is_some().then(String::new),
+                (self.nav_job.is_some() || self.nav_writer.is_busy()).then(String::new),
             ),
             (
                 "Building the game's folder",
@@ -14161,7 +14163,7 @@ impl Editor {
         self.nav_changed = None;
         self.nav_force_bake = false;
         self.nav_disk_checked = None;
-        self.nav_gen = self.nav_gen.wrapping_add(1);
+        self.bump_nav_gen();
         self.nav_stats = crate::navigation::NavStats::default();
         self.nav_test.clear_points();
         self.nav_test.clear_play_lines();
@@ -20356,7 +20358,15 @@ impl Editor {
         self.nav_force_bake = true;
         self.nav_changed = None;
         self.nav_key = None;
+        self.bump_nav_gen();
+    }
+
+    /// Advances the navigation task generation and propagates it to the background `.navmesh`
+    /// writer so any superseded in-flight write aborts before touching disk.
+    fn bump_nav_gen(&mut self) -> u64 {
         self.nav_gen = self.nav_gen.wrapping_add(1);
+        self.nav_writer.advance_gen(self.nav_gen);
+        self.nav_gen
     }
 
     /// Interactive viewport Test Path tool (E14.2): places/drags A and B via `SurfaceRequest`
@@ -20558,6 +20568,38 @@ impl Editor {
         self.nav_test.clear_play_lines();
         self.check_nav_disk_status();
 
+        // Poll completions from the background `.navmesh` writer first; discard any stale
+        // generation so an old write can never overwrite newer editor state.
+        while let Some(done) = self.nav_writer.poll() {
+            if done.generation != self.nav_gen {
+                continue;
+            }
+            match done.outcome {
+                NavWriteOutcome::Saved { bytes } => {
+                    self.nav_stats.bytes = bytes;
+                    self.nav_stats.freshness = NavFreshness::UpToDate;
+                    let tiles = if done.tiles == 1 { "tile" } else { "tiles" };
+                    self.say(format!(
+                        "Navigation: {} {tiles}, {} polys from {} tris ({:.1} KiB) in {:.0} ms",
+                        done.tiles,
+                        done.polygons,
+                        done.triangles,
+                        bytes as f64 / 1024.0,
+                        done.ms
+                    ));
+                }
+                NavWriteOutcome::SkippedSceneChanged => {
+                    self.nav_stats.freshness = NavFreshness::Stale;
+                    self.say(String::from("Navigation not saved: scene changed on disk"));
+                }
+                NavWriteOutcome::Superseded => {}
+                NavWriteOutcome::Error(error) => {
+                    self.nav_stats.freshness = NavFreshness::PreviewOnly;
+                    self.say(format!("Navigation not saved: {error}"));
+                }
+            }
+        }
+
         let head = self.history.head_of(self.doc_key);
         let auto_bake = self.nav_settings.is_some_and(|settings| settings.enabled);
         let clean_saved = self
@@ -20571,7 +20613,8 @@ impl Editor {
             || self.nav_test.active
             || explicit_save
             || self.nav_force_bake
-            || self.nav_job.is_some();
+            || self.nav_job.is_some()
+            || self.nav_writer.is_busy();
 
         let settings = self.nav_settings.map_or_else(
             engine_nav::BakeSettings::default,
@@ -20591,7 +20634,8 @@ impl Editor {
         let current = key.is_some() && key == self.nav_key;
 
         // Poll in-flight background bake; validate task generation AND full live key before
-        // publishing to editor or writing `<scene>.navmesh` on disk (E14.2 race-free write).
+        // publishing to editor or dispatching the pre-compressed `.navmesh` payload to the
+        // background disk writer (E14.2 race-free off-UI-thread write).
         if let Some(job) = &self.nav_job {
             match job.try_recv() {
                 Ok(Ok(baked)) => {
@@ -20600,7 +20644,7 @@ impl Editor {
                         && key.as_ref().is_some_and(|k| *k == baked.key);
                     if valid {
                         self.nav_edges = baked.edges;
-                        self.nav_lines = nav_lines(&self.nav_edges);
+                        self.nav_lines = baked.lines;
                         self.nav_mesh = Some(baked.mesh);
                         if self.nav_test.has_points() || self.nav_test.active {
                             self.nav_test
@@ -20616,41 +20660,21 @@ impl Editor {
                             && clean_saved == baked.key.source
                             && self.scene_path.is_some();
                         if can_save_disk
-                            && let (Some(rel), Some(base)) =
-                                (self.scene_path.as_deref(), clean_saved)
+                            && let (Some(rel), Some(prepared)) =
+                                (self.scene_path.as_deref(), baked.prepared)
                         {
-                            let full = self.root.join(rel);
-                            match engine_assets::navigation::write_scene_navigation(
-                                &full,
-                                base.hash,
-                                &baked.data,
-                            ) {
-                                Ok(Some(_)) => {
-                                    let sidecar =
-                                        engine_assets::navigation::scene_navigation_path(&full);
-                                    self.nav_stats.bytes =
-                                        std::fs::metadata(&sidecar).map_or(0, |m| m.len());
-                                    self.nav_stats.freshness = NavFreshness::UpToDate;
-                                    let tiles = if baked.tiles == 1 { "tile" } else { "tiles" };
-                                    self.say(format!(
-                                        "Navigation: {} {tiles}, {} polys from {} tris ({:.1} KiB) in {:.0} ms",
-                                        baked.tiles,
-                                        baked.polygons,
-                                        baked.triangles,
-                                        self.nav_stats.bytes as f64 / 1024.0,
-                                        baked.ms
-                                    ));
-                                }
-                                Ok(None) => {
-                                    self.nav_stats.freshness = NavFreshness::Stale;
-                                    self.say(String::from(
-                                        "Navigation not saved: scene changed on disk",
-                                    ));
-                                }
-                                Err(error) => {
-                                    self.nav_stats.freshness = NavFreshness::PreviewOnly;
-                                    self.say(format!("Navigation not saved: {error}"));
-                                }
+                            let req = NavWriteRequest {
+                                generation: baked.generation,
+                                scene: self.root.join(rel),
+                                prepared,
+                                tiles: baked.tiles,
+                                polygons: baked.polygons,
+                                triangles: baked.triangles,
+                                ms: baked.ms,
+                            };
+                            if let Err(error) = self.nav_writer.enqueue(req) {
+                                self.nav_stats.freshness = NavFreshness::PreviewOnly;
+                                self.say(format!("Navigation not saved: {error}"));
                             }
                         } else {
                             // Preview only (unsaved edits, disk conflict, or View: Navigation
@@ -20694,6 +20718,9 @@ impl Editor {
                     || prev.colliders != player.assets().collider_epoch()
                     || prev.settings != settings;
                 if stale {
+                    if self.nav_writer.is_busy() {
+                        self.bump_nav_gen();
+                    }
                     if self.nav_stats.freshness == NavFreshness::UpToDate
                         || self.nav_stats.freshness == NavFreshness::PreviewOnly
                     {
@@ -20716,6 +20743,9 @@ impl Editor {
             return;
         }
         // Geometry, revision, colliders, or settings changed relative to last baked key.
+        if self.nav_writer.is_busy() {
+            self.bump_nav_gen();
+        }
         if self.nav_key.is_some()
             && self.nav_stats.freshness != NavFreshness::Baking
             && self.nav_stats.freshness != NavFreshness::None
@@ -20774,8 +20804,7 @@ impl Editor {
         let explicit_save = self.nav_force_bake || (auto_bake && clean_saved.is_some());
         self.nav_force_bake = false;
         let settings = key.settings;
-        self.nav_gen = self.nav_gen.wrapping_add(1);
-        let generation = self.nav_gen;
+        let generation = self.bump_nav_gen();
         let job_key = key.clone();
         self.nav_key = Some(key);
         self.nav_stats.freshness = NavFreshness::Baking;
@@ -20828,13 +20857,24 @@ impl Editor {
                         let polygons = mesh.poly_count();
                         let mut edges = Vec::new();
                         mesh.edges(&mut edges);
+                        let lines = nav_lines(&edges);
+                        let prepared = if explicit_save {
+                            job_key.source.map(|base| {
+                                engine_assets::navigation::prepare_scene_navigation(
+                                    base.hash, &data,
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         Ok(NavBaked {
                             generation,
                             key: job_key,
                             explicit_save,
-                            data,
+                            prepared,
                             mesh,
                             edges,
+                            lines,
                             tiles,
                             polygons,
                             triangles: triangles.len(),
@@ -32643,10 +32683,14 @@ impl<G> EditorGame<G> {
         )
     }
 
-    /// Whether a background navigation bake is currently in flight or debouncing.
+    /// Whether a background navigation bake or `.navmesh` disk write is currently in flight
+    /// or debouncing.
     pub fn nav_bake_busy(&self) -> bool {
         let shared = self.shared.borrow();
-        shared.nav_job.is_some() || shared.nav_changed.is_some() || shared.nav_force_bake
+        shared.nav_job.is_some()
+            || shared.nav_writer.is_busy()
+            || shared.nav_changed.is_some()
+            || shared.nav_force_bake
     }
 
     /// The entity under the pointer in the viewport, as the newest pick saw it (ADR 0109).
@@ -34838,20 +34882,175 @@ struct NavBakeKey {
 }
 
 /// A navigation mesh baked in the background: retained [`engine_nav::NavMesh`] for
-/// interactive Test Path, raw [`engine_nav::NavMeshData`] for race-free disk write on the
-/// UI thread, polygon edges, counts, and elapsed bake time.
+/// interactive Test Path, pre-compressed [`engine_assets::navigation::PreparedSceneNavigation`]
+/// for off-UI-thread disk writing after UI freshness validation, polygon edges, draw lines,
+/// counts, and elapsed bake time.
 #[derive(Debug)]
 struct NavBaked {
     generation: u64,
     key: NavBakeKey,
     explicit_save: bool,
-    data: engine_nav::NavMeshData,
+    prepared: Option<engine_assets::navigation::PreparedSceneNavigation>,
     mesh: engine_nav::NavMesh,
     edges: Vec<(Vec3, Vec3, bool)>,
+    lines: [Vec<[Vec3; 2]>; 2],
     tiles: usize,
     polygons: usize,
     triangles: usize,
     ms: f64,
+}
+
+struct NavWriteRequest {
+    generation: u64,
+    scene: PathBuf,
+    prepared: engine_assets::navigation::PreparedSceneNavigation,
+    tiles: usize,
+    polygons: usize,
+    triangles: usize,
+    ms: f64,
+}
+
+enum NavWriteOutcome {
+    Saved { bytes: u64 },
+    SkippedSceneChanged,
+    Superseded,
+    Error(String),
+}
+
+struct NavWriteDone {
+    generation: u64,
+    tiles: usize,
+    polygons: usize,
+    triangles: usize,
+    ms: f64,
+    outcome: NavWriteOutcome,
+}
+
+/// Dedicated single-threaded background writer for `<scene>.navmesh` sidecars: keeps
+/// serialization/compression (already done on the bake worker), scene-hash checks, `sync_all`,
+/// and atomic rename off the UI thread while preventing concurrent writes and aborting stale
+/// generations right before atomic commit.
+struct NavDiskWriter {
+    latest_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    tx: Option<std::sync::mpsc::Sender<NavWriteRequest>>,
+    rx: Option<std::sync::mpsc::Receiver<NavWriteDone>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    pending_gen: Option<u64>,
+}
+
+impl NavDiskWriter {
+    fn new() -> Self {
+        Self {
+            latest_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            tx: None,
+            rx: None,
+            handle: None,
+            pending_gen: None,
+        }
+    }
+
+    fn advance_gen(&mut self, generation: u64) {
+        self.latest_gen
+            .store(generation, std::sync::atomic::Ordering::Release);
+        if self.pending_gen.is_some_and(|g| g != generation) {
+            self.pending_gen = None;
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending_gen.is_some()
+    }
+
+    fn ensure_started(&mut self) -> Result<(), String> {
+        if self.tx.is_some() {
+            return Ok(());
+        }
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<NavWriteRequest>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<NavWriteDone>();
+        let latest_gen = std::sync::Arc::clone(&self.latest_gen);
+        let handle = std::thread::Builder::new()
+            .name(String::from("ofelia-navigation-writer"))
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let is_current =
+                        || latest_gen.load(std::sync::atomic::Ordering::Acquire) == req.generation;
+                    let outcome = if !is_current() {
+                        NavWriteOutcome::Superseded
+                    } else {
+                        match engine_assets::navigation::write_prepared_scene_navigation_if(
+                            &req.scene,
+                            &req.prepared,
+                            is_current,
+                        ) {
+                            Ok(Some(stats)) => NavWriteOutcome::Saved {
+                                bytes: stats.file_bytes,
+                            },
+                            Ok(None) => {
+                                if is_current() {
+                                    NavWriteOutcome::SkippedSceneChanged
+                                } else {
+                                    NavWriteOutcome::Superseded
+                                }
+                            }
+                            Err(error) => NavWriteOutcome::Error(error.to_string()),
+                        }
+                    };
+                    let _ = done_tx.send(NavWriteDone {
+                        generation: req.generation,
+                        tiles: req.tiles,
+                        polygons: req.polygons,
+                        triangles: req.triangles,
+                        ms: req.ms,
+                        outcome,
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.tx = Some(req_tx);
+        self.rx = Some(done_rx);
+        self.handle = Some(handle);
+        Ok(())
+    }
+
+    fn enqueue(&mut self, req: NavWriteRequest) -> Result<(), String> {
+        self.ensure_started()?;
+        let generation = req.generation;
+        if let Some(tx) = &self.tx {
+            tx.send(req).map_err(|e| e.to_string())?;
+            self.pending_gen = Some(generation);
+            Ok(())
+        } else {
+            Err(String::from("navigation writer unavailable"))
+        }
+    }
+
+    fn poll(&mut self) -> Option<NavWriteDone> {
+        let rx = self.rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(done) => {
+                if self.pending_gen == Some(done.generation) {
+                    self.pending_gen = None;
+                }
+                Some(done)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.tx = None;
+                self.rx = None;
+                self.pending_gen = None;
+                None
+            }
+        }
+    }
+}
+
+impl Drop for NavDiskWriter {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// How long the brushes stay as they are before their navigation is baked again.

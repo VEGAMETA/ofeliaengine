@@ -1888,12 +1888,12 @@ Left in the core: recording on the job system.
   - Bloom stays at 11 separate passes (Codex 4A); compile-time compute-pass merging deferred.
 - **Open PRs awaiting merge (not yet in `main`):**
   - **E14.1 Built-in Profiler & "Open in Tracy" (`#550`–`#553`):** GPU scopes & frame-number binding, 3D/2D `PhysicsStats` (`#550`), opt-in lock-free audio DSP profiling (`#551`), 240-frame interactive panel with 0 steady-state allocs (`#552`), and "Open in Tracy" `tracy-ondemand` handover (`#553`).
-  - **E14.2 Navigation Tools (`feat/nav-tools`, this PR):** Advanced Recast settings in `settings/navigation.settings` (9 parameters with cross-field validation, Undo/Redo, Reset Defaults, default skipping), race-free background bake publication & manual `Navigation: Bake Scene` with freshness/stats (`Freshness unverified` after restart), interactive viewport `Navigation: Test Path`, Play-mode `View → Navigation` bounded query debug ring, `nav.raycast` in Luau & `script_types.rs`, and truncated-path `Partial` fix.
+  - **E14.2 Navigation Tools (`#554`, `feat/nav-tools`, this PR):** Advanced Recast settings in `settings/navigation.settings` (9 parameters with cross-field validation, Undo/Redo, Reset Defaults, default skipping), race-free off-UI-thread `.navmesh` preparation & background disk writer with freshness validation + manual `Navigation: Bake Scene` and freshness/stats (`Freshness unverified` after restart), interactive viewport `Navigation: Test Path`, Play-mode `View → Navigation` bounded query debug ring, `nav.raycast` in Luau & `script_types.rs`, re-entrancy-safe `Cell` scratch buffer in `nav.path`, and truncated-path `Partial` fix.
   - **Project Settings S3 (`#533`):** player input rebinding & capture.
 - **Approved roadmap order (owner & Codex, 2026-12-17):**
   - **E14.1** Built-in profiler and Open in Tracy *(PRs `#550`–`#553` open, awaiting merge)*
-  - **E14.2** Navigation tools *(in PR)*
-  - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(next priority after E14.2: baseline Tracy/release profile → topology/jobs → locality → core contention → parallel nav queries → Jolt/Box2D → Vulkan recording → audio DSP → ECS/anim → background budgets → core-count scaling)*
+  - **E14.2** Navigation tools *(PR `#554` open, awaiting merge)*
+  - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(next priority after E14.2: baseline Tracy/release profile → topology/jobs → locality → core contention → parallel nav queries incl. TLS/fixed/context-owned buffer & Detour context-pool study + Luau batching → Jolt/Box2D → Vulkan recording → audio DSP → ECS/anim → background budgets → core-count scaling)*
   - **E14.3** Physics joints and constraints
   - **E14.4** Lighting and GI
   - **E14.5** Camera and post-processing

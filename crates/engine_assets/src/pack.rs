@@ -476,7 +476,18 @@ impl PackWriter {
     }
 
     /// Writes the table and the header, and puts the pack in place.
-    pub fn finish(mut self) -> Result<PackStats, PackError> {
+    pub fn finish(self) -> Result<PackStats, PackError> {
+        self.finish_if(|| Ok(true))?
+            .ok_or_else(|| invalid("pack commit aborted"))
+    }
+
+    /// Writes the table and header to the temporary file, syncs it, and atomically moves it
+    /// into place only if `should_commit()` returns `Ok(true)`. On `Ok(false)` (or error),
+    /// removes the temporary file without touching the existing destination.
+    pub fn finish_if(
+        mut self,
+        should_commit: impl FnOnce() -> Result<bool, PackError>,
+    ) -> Result<Option<PackStats>, PackError> {
         let mut toc: Vec<u8> = bytemuck::cast_slice(&self.entries).to_vec();
         toc.extend_from_slice(bytemuck::cast_slice(&self.chunks));
         self.file.write_all(&toc)?;
@@ -500,9 +511,21 @@ impl PackWriter {
         let file = self.file.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&self.temporary, &self.path)?;
-        self.stats.file_bytes = end;
-        Ok(self.stats)
+        match should_commit() {
+            Ok(true) => {
+                std::fs::rename(&self.temporary, &self.path)?;
+                self.stats.file_bytes = end;
+                Ok(Some(self.stats))
+            }
+            Ok(false) => {
+                let _ = std::fs::remove_file(&self.temporary);
+                Ok(None)
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&self.temporary);
+                Err(error)
+            }
+        }
     }
 }
 

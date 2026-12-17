@@ -148,6 +148,5 @@ match nav.path(from, to, extent, &mut corners) {
 - **Doors and moving obstacles:** carving them out while the game runs.
 - **Jumps, ladders and teleports** (off-mesh links), areas that cost more to cross (mud,
   water), agents of other sizes.
-- **Seeing paths** in the editor (the mesh itself shows: View: Navigation, over brushes).
 
 They come in that order (ADR 0103).

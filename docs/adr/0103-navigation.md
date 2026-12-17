@@ -129,12 +129,17 @@ existing mesh are scoped to MT-5.
   omission in `settings/navigation.settings`. Added **Navigation → Bake Scene**
   (`navigation.bake`) independent of `Auto Bake`, plus live stats (freshness state, tiles,
   polygons, triangles, `.navmesh` size, bake time).
-- **Race-free background publication (`engine_editor::app`, `engine_assets::navigation`):**
-  The background worker no longer writes `<scene>.navmesh` directly; it returns `NavMeshData`
-  and the live `NavMesh` tagged with a monotonic task generation (`nav_gen`) and full
-  `NavBakeKey` (`doc`, `head`, `source`, `brushes`, `colliders`, `settings`). Publication to
-  the editor and disk write happen on the UI thread only when generation and key match, and
-  disk writes occur only for clean saved revisions without disk conflicts. Unsaved changes
+- **Race-free off-UI-thread preparation & disk publication (`engine_editor::app`, `engine_assets::navigation`, `pack`):**
+  The bake worker (`ofelia-navigation-bake`) performs collider triangulation, Recast baking,
+  `NavMesh` creation, draw-line generation, and (for eligible clean saved scenes) `.navmesh`
+  entry serialization + zstd compression (`prepare_scene_navigation`), returning the result
+  tagged with a monotonic task generation (`nav_gen`) and full `NavBakeKey` (`doc`, `head`,
+  `source`, `brushes`, `colliders`, `settings`). The UI thread validates generation and key
+  first, publishes the live `NavMesh` immediately with zero compression or file I/O, and
+  dispatches eligible pre-compressed payloads to a dedicated single-threaded background
+  writer (`NavDiskWriter`). That writer re-checks both the shared atomic `latest_gen` and
+  on-disk scene content hash before creating the temp file and again right before
+  `PackWriter::finish_if`'s atomic rename (removing `.tmp` if superseded). Unsaved changes
   preview without touching `<scene>.navmesh`. On scene open/restart with `Auto Bake` off, an
   on-disk `.navmesh` whose scene hash matches reports **Freshness unverified** because the
   scene content hash does not prove unchanged settings or external model colliders.
@@ -146,21 +151,27 @@ existing mesh are scoped to MT-5.
   During Play, toggling **View → Navigation** enables a bounded pre-allocated `NavDebugLog`
   ring (`32` entries × `64` inline corners, 0 copies/allocs when off) showing recent
   `nav.path` and `nav.raycast` calls.
-- **Luau `nav.raycast` & zero-alloc Rust scratch in `nav.path` (`engine_app::scripts`, `script_types.rs`):** Added
+- **Luau `nav.raycast` & re-entrancy-safe zero-alloc Rust scratch in `nav.path` (`engine_app::scripts`, `script_types.rs`):** Added
   `nav.raycast(from: vector, to: vector) -> (number?, "reached" | "blocked" | "off_mesh")`
   returning `(1, "reached")`, `(fraction, "blocked")`, or `(nil, "off_mesh")` (including
   missing mesh and non-finite inputs). Replaced the per-call temporary `Vec::new()` in
-  `nav_path` with a thread-local reusable `NAV_CORNERS` buffer (`0` Rust heap allocations per
-  call in steady state; only the returned Luau sequence table allocates on the Luau heap,
-  preserving the synchronous contract).
+  `nav_path` with a thread-local `Cell<Vec<Vec3>>` (`NAV_CORNERS`) checked out via an RAII
+  `NavCornersGuard` so no dynamic borrow is held across Luau table construction (`0` Rust
+  heap allocations per call in steady state, safe against re-entry; only the returned Luau
+  sequence table allocates on the Luau heap, preserving the synchronous contract).
 
 **Measurements (ref-1, release, 2026-12-17):**
 - `nav.path` breakdown (`measure_nav_path_rust_vec_vs_luau_table_overhead`, 6 corners,
-  5,000 iterations, median of 3 runs): Detour into reused Rust `Vec` **`720 ns`** |
-  hypothetical temporary Rust `Vec::new()` **`792 ns`** (**`~89 ns`** saved per call via
-  thread-local `NAV_CORNERS` reuse, 0 Rust heap allocations) | full Luau `nav.path`
-  **`1,793 ns`** (Luau sequence table + FFI delta **`+1,090 ns`**, 60.8%; down from
-  `2,071 ns` before removing the temporary `Vec::new()`).
+  5,000 iterations, 3 runs; median run by total `nav.path` with 3-run range in parentheses):
+  - Detour into reused Rust `Vec`: **`725 ns`** (`714–750 ns`)
+  - Hypothetical fresh `Vec::new()` per call: **`797 ns`** (`778–824 ns`; **`+73 ns`**
+    saved via `Cell<Vec<Vec3>>` reuse, range `+64–74 ns`, 0 Rust heap allocations)
+  - Full Luau `nav.path`: **`1,838 ns`** (`1,836–1,842 ns`; Luau sequence table + FFI
+    overhead **`+1,114 ns`** / 60.6%, range `+1,092–1,122 ns`; earlier single-run baseline
+    before removing temporary `Vec::new()` was `2,071 ns`).
+  - MT-5 will perform a comparative study of TLS, fixed buffer, query-context-owned buffer,
+    and a pool of independent Detour query contexts, plus Luau result-construction cost and
+    batch query options.
 - Zero steady-state allocations (`nav_zero_alloc`, 120 frames after 240-frame warm-up) with
   `View: Navigation` and `Test Path` active: **`0` allocations** on both RTX 4060 Ti and
   Radeon 2-CU.
@@ -172,8 +183,11 @@ existing mesh are scoped to MT-5.
   `Auto Bake` off + manual `Bake Scene`, live on-the-fly navmesh rebuild + automatic Test
   Path recomputation (`Partial → Complete → Partial` on wall move/undo and mid-bake
   settings change without re-placing A/B), unsaved preview-only, reopen `Freshness unverified`,
-  mid-bake settings change race, 3-way parity (Editor Test Path == Play Luau == standalone
-  `Player::load_scene_navigation`), and Play debug ring off/on.
+  mid-bake settings change race, pre-rename abort of superseded `.navmesh` writes
+  (`prepared_scene_navigation_aborts_before_rename_when_superseded`), re-entrancy of the
+  `NAV_CORNERS` scratch buffer during live Luau `nav.path` calls, 3-way parity (Editor Test
+  Path == Play Luau == standalone `Player::load_scene_navigation`), and Play debug ring
+  off/on.
 - **Known limitations:**
   1. Detour's `raycast` evaluates 2D XZ walkability along connected polygons and ignores
      `to.y`; `Reached` does not confirm 3D line of sight or arrival on a different floor

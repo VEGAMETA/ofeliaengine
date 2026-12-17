@@ -434,8 +434,9 @@ thread_local! {
     /// called returns.
     static CATEGORY: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
     /// Reusable scratch corner buffer for `nav.path` so queries make zero Rust heap allocations
-    /// in steady state (only the returned Luau sequence table allocates on the Luau heap).
-    static NAV_CORNERS: RefCell<Vec<Vec3>> = const { RefCell::new(Vec::new()) };
+    /// in steady state. Held in a `Cell` and temporarily taken out via [`NavCornersGuard`] so
+    /// no dynamic `RefCell` borrow is ever held across Luau table construction (re-entry safe).
+    static NAV_CORNERS: core::cell::Cell<Vec<Vec3>> = const { core::cell::Cell::new(Vec::new()) };
 }
 
 /// The hooks the profiler names (ADR 0114 §11: `script Door.on_tick`).
@@ -3719,6 +3720,34 @@ fn nav_closest(lua: &Lua, point: Vector) -> mlua::Result<Option<Vector>> {
         .map(|point| Vector::new(point.x, point.y, point.z)))
 }
 
+/// Temporarily checks out the thread-local [`NAV_CORNERS`] scratch buffer and returns it on
+/// drop (even across early returns, Luau errors, or re-entrant calls), keeping the larger
+/// capacity if a nested call also allocated a buffer.
+struct NavCornersGuard(Vec<Vec3>);
+
+impl NavCornersGuard {
+    fn take() -> Self {
+        let mut corners = NAV_CORNERS.with(core::cell::Cell::take);
+        corners.clear();
+        Self(corners)
+    }
+}
+
+impl Drop for NavCornersGuard {
+    fn drop(&mut self) {
+        let mut mine = core::mem::take(&mut self.0);
+        mine.clear();
+        NAV_CORNERS.with(|cell| {
+            let prev = cell.take();
+            if prev.capacity() > mine.capacity() {
+                cell.set(prev);
+            } else {
+                cell.set(mine);
+            }
+        });
+    }
+}
+
 fn nav_path(
     lua: &Lua,
     (from, to): (Vector, Vector),
@@ -3730,31 +3759,29 @@ fn nav_path(
     if !from.is_finite() || !to.is_finite() {
         return Ok((None, "none"));
     }
-    NAV_CORNERS.with_borrow_mut(|corners| {
-        corners.clear();
-        let status = {
-            // SAFETY: the host's world for this stage, with the borrow ending before any Lua
-            // values are made.
-            let world = unsafe { &mut *world_ptr(lua)? };
-            let Some(mesh) = world.resource_mut::<engine_nav::NavMesh>() else {
-                return Ok((None, "none"));
-            };
-            let status = mesh.path(from, to, NAV_EXTENT, corners);
-            if let Some(log) = world.resource_mut::<crate::NavDebugLog>()
-                && log.is_enabled()
-            {
-                log.record_path(from, to, status, corners);
-            }
-            status
+    let mut corners = NavCornersGuard::take();
+    let status = {
+        // SAFETY: the host's world for this stage, with the borrow ending before any Lua
+        // values are made.
+        let world = unsafe { &mut *world_ptr(lua)? };
+        let Some(mesh) = world.resource_mut::<engine_nav::NavMesh>() else {
+            return Ok((None, "none"));
         };
-        let status = match status {
-            PathStatus::Complete => "complete",
-            PathStatus::Partial => "partial",
-            PathStatus::None => return Ok((None, "none")),
-        };
-        let table = lua.create_sequence_from(corners.iter().map(|p| Vector::new(p.x, p.y, p.z)))?;
-        Ok((Some(table), status))
-    })
+        let status = mesh.path(from, to, NAV_EXTENT, &mut corners.0);
+        if let Some(log) = world.resource_mut::<crate::NavDebugLog>()
+            && log.is_enabled()
+        {
+            log.record_path(from, to, status, &corners.0);
+        }
+        status
+    };
+    let status = match status {
+        PathStatus::Complete => "complete",
+        PathStatus::Partial => "partial",
+        PathStatus::None => return Ok((None, "none")),
+    };
+    let table = lua.create_sequence_from(corners.0.iter().map(|p| Vector::new(p.x, p.y, p.z)))?;
+    Ok((Some(table), status))
 }
 
 fn nav_raycast(
@@ -7074,7 +7101,44 @@ return Probe
             read_f32(&world, &scripts, probe, "NavigationProbe", "done"),
             3.0
         );
+        // Re-entrancy check: hold the TLS scratch buffer checked out (simulating an outer
+        // `nav.path` in progress) while Luau calls `nav.path` again; must succeed without panic
+        // and leave outer's corners untouched.
+        {
+            let mut outer = NavCornersGuard::take();
+            outer.0.push(Vec3::new(42.0, 1.0, -7.0));
+            scripts.tick(&mut world, 0.1);
+            assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+            assert_eq!(outer.0, &[Vec3::new(42.0, 1.0, -7.0)]);
+        }
+        assert_eq!(
+            read_f32(&world, &scripts, probe, "NavigationProbe", "done"),
+            4.0
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nav_corners_scratch_is_reentrant_and_reuses_capacity() {
+        let mut outer = NavCornersGuard::take();
+        outer.0.reserve(32);
+        let outer_cap = outer.0.capacity();
+        outer.0.push(Vec3::new(1.0, 2.0, 3.0));
+        {
+            let mut inner = NavCornersGuard::take();
+            assert!(inner.0.is_empty());
+            inner.0.push(Vec3::new(9.0, 8.0, 7.0));
+            assert_eq!(outer.0, &[Vec3::new(1.0, 2.0, 3.0)]);
+        }
+        drop(outer);
+
+        let next = NavCornersGuard::take();
+        assert!(next.0.is_empty());
+        assert!(
+            next.0.capacity() >= outer_cap,
+            "expected TLS buffer to retain outer capacity ({outer_cap}), got {}",
+            next.0.capacity()
+        );
     }
 
     #[test]
