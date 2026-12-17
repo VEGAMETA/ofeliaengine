@@ -40,8 +40,8 @@ mod wav;
 
 pub use clip::{Clip, ClipError};
 pub use engine::{
-    Audio, AudioClock, AudioConfig, AudioError, BusId, EffectId, PlayParams, SendId, SendTap,
-    VoiceHandle,
+    Audio, AudioClock, AudioConfig, AudioDspProfile, AudioError, BusDspLoad, BusId, EffectDspLoad,
+    EffectId, PlayParams, SendId, SendTap, VoiceHandle,
 };
 pub use mixer::{MAX_BLOCK, Renderer};
 pub use spatial::{Emitter, Listener, Rolloff};

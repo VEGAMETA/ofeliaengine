@@ -1433,3 +1433,44 @@ fn a_long_preview_streams_from_where_it_is_asked() {
         .preview(&bed.folder.join("missing.ogg"), 0.0, false);
     bed.until(|b| b.sound.preview_state().is_some_and(|p| p.failed.is_some()));
 }
+
+#[test]
+fn sound_take_profile_reports_buses_effects_and_reuses_buffers() {
+    let mut bed = Bed::new("profile", AudioSettings::default());
+    let mut layout = MixerFile::builtin();
+    layout
+        .buses
+        .get_mut("music")
+        .unwrap()
+        .effects
+        .push(EffectLayout::new("low_pass"));
+    bed.sound.set_layout(&layout);
+    bed.sound.set_profiling(true);
+    bed.frame(20);
+
+    let mut profile = AudioProfile::default();
+    assert!(bed.sound.take_profile(&mut profile));
+    assert!(profile.active);
+    assert!(profile.frames > 0);
+    assert!(profile.blocks > 0);
+    assert_eq!(profile.stream_underruns, 0);
+    assert!(profile.buses.iter().any(|b| b.name == "master"));
+    assert!(profile.buses.iter().any(|b| b.name == "music"));
+    assert!(
+        profile
+            .effects
+            .iter()
+            .any(|e| e.bus == "music" && e.kind == "low_pass")
+    );
+    for b in &profile.buses {
+        assert_eq!(b.total_ns, b.own_ns + b.effects_ns);
+    }
+
+    // Reusing the same AudioProfile keeps existing Vec capacities on subsequent intervals.
+    let bus_cap = profile.buses.capacity();
+    let fx_cap = profile.effects.capacity();
+    bed.frame(20);
+    assert!(bed.sound.take_profile(&mut profile));
+    assert_eq!(profile.buses.capacity(), bus_cap);
+    assert_eq!(profile.effects.capacity(), fx_cap);
+}

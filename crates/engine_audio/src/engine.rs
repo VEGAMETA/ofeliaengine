@@ -213,6 +213,89 @@ struct VoiceSlot {
     looping: bool,
 }
 
+/// DSP processing time of one bus over a profiling interval ([`Audio::take_dsp_profile`]).
+///
+/// `own_ns` (sends, fader, meters, parent mix) and `effects_ns` (sum of the bus's live
+/// effects) are disjoint, and `total_ns == own_ns + effects_ns` with no double counting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusDspLoad {
+    /// Bus identifier.
+    pub bus: BusId,
+    /// Bus processing time excluding its effects, in nanoseconds.
+    pub own_ns: u64,
+    /// Sum of its live effects' processing time, in nanoseconds.
+    pub effects_ns: u64,
+    /// Total bus time (`own_ns + effects_ns`), in nanoseconds.
+    pub total_ns: u64,
+}
+
+/// DSP processing time of one effect or plugin slot over a profiling interval
+/// ([`Audio::take_dsp_profile`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectDspLoad {
+    /// Generational effect handle (covers built-in effects and future VST3 plugins).
+    pub id: EffectId,
+    /// Bus the effect runs on.
+    pub bus: BusId,
+    /// Effect `process()` time over the interval, in nanoseconds.
+    pub dsp_ns: u64,
+}
+
+/// Consistent snapshot of audio-thread DSP work over one profiling interval
+/// ([`Audio::take_dsp_profile`]). Reuse one instance across intervals to avoid allocating.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioDspProfile {
+    /// Audio sample frames rendered during the interval.
+    pub frames: u64,
+    /// Mixer sub-blocks processed during the interval (separate from `frames`).
+    pub blocks: u64,
+    /// Output sample rate in Hz active during the interval.
+    pub sample_rate: u32,
+    /// Per-bus DSP timings for every live bus.
+    pub buses: Vec<BusDspLoad>,
+    /// Per-effect / per-plugin DSP timings for every live effect matching its generation.
+    pub effects: Vec<EffectDspLoad>,
+}
+
+impl AudioDspProfile {
+    /// Real-time audio duration represented by [`Self::frames`] at [`Self::sample_rate`],
+    /// in nanoseconds.
+    pub fn budget_ns(&self) -> f64 {
+        if self.frames == 0 || self.sample_rate == 0 {
+            return 0.0;
+        }
+        self.frames as f64 / f64::from(self.sample_rate) * 1e9
+    }
+
+    /// Share of the real-time audio budget consumed by `dsp_ns`, in percent (`0..=100+`).
+    pub fn load_pct(&self, dsp_ns: u64) -> f32 {
+        let budget = self.budget_ns();
+        if budget <= 0.0 {
+            0.0
+        } else {
+            (dsp_ns as f64 / budget * 100.0) as f32
+        }
+    }
+
+    /// Average microseconds per processed sub-block for `dsp_ns`.
+    pub fn us_per_block(&self, dsp_ns: u64) -> f32 {
+        if self.blocks == 0 {
+            0.0
+        } else {
+            (dsp_ns as f64 / self.blocks as f64 / 1e3) as f32
+        }
+    }
+
+    /// Clears the counters while keeping the vectors' capacities for reuse.
+    pub fn clear(&mut self) {
+        self.frames = 0;
+        self.blocks = 0;
+        self.sample_rate = 0;
+        self.buses.clear();
+        self.effects.clear();
+    }
+}
+
 /// The game-thread half of the mixer: plays sounds and edits buses, sends and effects.
 /// Every call returns immediately; the audio thread applies the changes at its next block.
 /// Call [`Audio::update`] once per frame to reclaim finished voices.
@@ -230,6 +313,9 @@ pub struct Audio {
     send_limit: usize,
     effect_limit: usize,
     shared: Arc<Shared>,
+    /// Bank swapped off the audio thread that was still mid-`render()` at swap time:
+    /// `(bank_index, odd_audio_epoch)`. Drained non-blockingly on the next call.
+    draining_bank: Option<(usize, u64)>,
     stream_frames_ms: u32,
     /// The stream thread, started with the first stream.
     streamer: Option<Streamer>,
@@ -275,6 +361,7 @@ impl Audio {
             send_limit: max_sends,
             effect_limit: max_effects,
             shared,
+            draining_bank: None,
             stream_frames_ms: config.stream_buffer_ms.max(20),
             streamer: None,
             stream_errors: Arc::new(AtomicU64::new(0)),
@@ -808,16 +895,18 @@ impl Audio {
         if let Some(node) = self.graph.buses[usize::from(bus.0)].as_mut() {
             node.effects.push(index as u32);
         }
+        let generation = self.effect_generations[index];
         // The effect must exist on the audio side before a schedule refers to it.
         self.send(Command::AddEffect {
             slot: index as u32,
+            generation,
             effect,
             sample_rate,
         });
         self.compile_and_send();
         Ok(EffectId {
             index: index as u32,
-            generation: self.effect_generations[index],
+            generation,
         })
     }
 
@@ -975,5 +1064,98 @@ impl Audio {
             self.shared.real_voices.load(Ordering::Relaxed),
             self.shared.virtual_voices.load(Ordering::Relaxed),
         )
+    }
+
+    /// Turns opt-in per-bus and per-effect DSP timing on or off on the audio thread.
+    ///
+    /// When off (the default), the audio thread checks a single relaxed atomic flag per
+    /// render call and performs zero timer reads.
+    pub fn set_profiling(&mut self, enabled: bool) {
+        self.shared.profiling.store(enabled, Ordering::Release);
+    }
+
+    /// Whether opt-in DSP timing is enabled.
+    pub fn is_profiling(&self) -> bool {
+        self.shared.profiling.load(Ordering::Relaxed)
+    }
+
+    /// Takes a consistent interval of per-bus and per-effect DSP timings into `out`,
+    /// reusing `out`'s vector capacities (zero steady-state allocations).
+    ///
+    /// Returns `true` when `out` was updated with a completed interval, or `false` if the
+    /// audio thread is currently mid-`render()` on the swapped bank (non-blocking: call
+    /// again on the next frame to finish draining the same bank).
+    pub fn take_dsp_profile(&mut self, out: &mut AudioDspProfile) -> bool {
+        let bank_idx = if let Some((idx, odd_epoch)) = self.draining_bank {
+            if self.shared.audio_epoch.load(Ordering::SeqCst) == odd_epoch {
+                return false;
+            }
+            self.draining_bank = None;
+            idx
+        } else {
+            let prev = self.shared.active_bank.fetch_xor(1, Ordering::SeqCst) & 1;
+            let epoch = self.shared.audio_epoch.load(Ordering::SeqCst);
+            if epoch & 1 == 1 {
+                self.draining_bank = Some((prev, epoch));
+                return false;
+            }
+            prev
+        };
+
+        let bank = &self.shared.dsp_banks[bank_idx];
+        out.clear();
+        out.frames = bank.frames.load(Ordering::Relaxed);
+        out.blocks = bank.blocks.load(Ordering::Relaxed);
+        out.sample_rate = bank.sample_rate.load(Ordering::Relaxed);
+
+        for (bus_idx, bus_node) in self.graph.buses.iter().enumerate() {
+            let Some(bus_node) = bus_node else {
+                continue;
+            };
+            let own_ns = bank
+                .bus_own_ns
+                .get(bus_idx)
+                .map_or(0, |v| v.load(Ordering::Relaxed));
+            let mut effects_ns = 0u64;
+            for &slot in &bus_node.effects {
+                let s = slot as usize;
+                let Some(generation) = self.effect_generations.get(s).copied() else {
+                    continue;
+                };
+                if self.graph.effects.get(s).and_then(Option::as_ref).is_none() {
+                    continue;
+                }
+                let expected_tag = u64::from(generation) + 1;
+                let recorded_tag = bank
+                    .effect_gen
+                    .get(s)
+                    .map_or(0, |v| v.load(Ordering::Relaxed));
+                let dsp_ns = if recorded_tag == expected_tag {
+                    bank.effect_ns
+                        .get(s)
+                        .map_or(0, |v| v.load(Ordering::Relaxed))
+                } else {
+                    0
+                };
+                effects_ns = effects_ns.saturating_add(dsp_ns);
+                out.effects.push(EffectDspLoad {
+                    id: EffectId {
+                        index: slot,
+                        generation,
+                    },
+                    bus: BusId(bus_idx as u16),
+                    dsp_ns,
+                });
+            }
+            out.buses.push(BusDspLoad {
+                bus: BusId(bus_idx as u16),
+                own_ns,
+                effects_ns,
+                total_ns: own_ns.saturating_add(effects_ns),
+            });
+        }
+
+        bank.clear();
+        true
     }
 }

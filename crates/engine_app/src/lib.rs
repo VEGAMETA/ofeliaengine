@@ -147,10 +147,11 @@ pub use saves::{Autosave, QUICK_SLOT, SaveSettings, Saves};
 pub use settings::{DebuggerSettings, FrameCap, PlayerSettings, Window};
 pub use skins::{Rig, RigClip};
 pub use sound::{
-    AcousticSettings, AudioListener, AudioSettings, AudioSource, AudioSource3D, BusLayout,
-    EffectLayout, Falloff, MIXER_FILE_EXTENSION, MasterLayout, Mixer, MixerFile, PlacedBus,
-    PlayMode, PreviewState, ReverbZone, Room, RoomFrom, RoomHeard, RoomLayout, Routes, SendLayout,
-    SnapshotLayout, SnapshotTarget, SoundFiles, Waveform, snapshot_target, waveform,
+    AcousticSettings, AudioListener, AudioProfile, AudioSettings, AudioSource, AudioSource3D,
+    BusAudioProfile, BusLayout, EffectAudioProfile, EffectLayout, Falloff, MIXER_FILE_EXTENSION,
+    MasterLayout, Mixer, MixerFile, PlacedBus, PlayMode, PreviewState, ReverbZone, Room, RoomFrom,
+    RoomHeard, RoomLayout, Routes, SendLayout, SnapshotLayout, SnapshotTarget, SoundFiles,
+    Waveform, snapshot_target, waveform,
 };
 pub use sprites::{SORTING_FILE_EXTENSION, SortGroup, SortingFile, SortingLayer, Sprite};
 pub use text::TextSource;

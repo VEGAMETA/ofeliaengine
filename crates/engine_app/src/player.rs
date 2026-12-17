@@ -1904,6 +1904,20 @@ impl Player {
         self.sound.take_reduction(bus, effect)
     }
 
+    /// Turns opt-in audio-thread per-bus and per-effect DSP profiling on or off.
+    ///
+    /// When off (the default), the audio thread does zero timer reads.
+    pub fn set_audio_profiling(&mut self, enabled: bool) {
+        self.sound.set_profiling(enabled);
+    }
+
+    /// Reads the latest consistent audio profiling interval into `out` (reusing its buffers
+    /// for zero steady-state allocations). Returns `false` if the audio thread is mid-render
+    /// on the swapped bank (retry on the next frame without blocking).
+    pub fn take_audio_profile(&mut self, out: &mut crate::AudioProfile) -> bool {
+        self.sound.take_profile(out)
+    }
+
     /// The blockout brushes' meshes (ADR 0110).
     pub fn blockout(&self) -> &crate::Blockout {
         &self.blockout

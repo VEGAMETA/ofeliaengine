@@ -105,6 +105,7 @@ pub(crate) enum Command {
     /// A new effect in `slot`, prepared for `sample_rate`.
     AddEffect {
         slot: u32,
+        generation: u32,
         effect: Box<dyn Effect>,
         sample_rate: u32,
     },
