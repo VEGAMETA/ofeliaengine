@@ -354,6 +354,7 @@ declare physics: {
 declare nav: {
     closest: (point: vector) -> vector?,
     path: (from: vector, to: vector) -> ({ vector }?, "complete" | "partial" | "none"),
+    raycast: (from: vector, to: vector) -> (number?, "reached" | "blocked" | "off_mesh"),
 }
 
 -- The game's input, by its actions' names (the game's input map): in tick hooks the

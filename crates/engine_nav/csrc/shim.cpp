@@ -255,6 +255,25 @@ unsigned int engine_nav_add_tile(EngineNavMesh* nav, const unsigned char* bytes,
 	return status;
 }
 
+// Number of walkable (non-offmesh) polygons across all loaded tiles.
+int engine_nav_poly_count(const EngineNavMesh* nav)
+{
+	const dtNavMesh* mesh = nav->mesh;
+	int count = 0;
+	for (int i = 0; i < mesh->getMaxTiles(); ++i)
+	{
+		const dtMeshTile* tile = mesh->getTile(i);
+		if (!tile || !tile->header)
+			continue;
+		for (int p = 0; p < tile->header->polyCount; ++p)
+		{
+			if (tile->polys[p].getType() != DT_POLYTYPE_OFFMESH_CONNECTION)
+				++count;
+		}
+	}
+	return count;
+}
+
 // The mesh's polygons' edges, for drawing: up to `max` of them as their two ends (6 floats
 // each) into `out`, and into `boundary` 1 for an edge no other polygon shares (a wall, a
 // drop) or 0. Returns how many there are: more than `max` asks for more room.
@@ -328,10 +347,13 @@ int engine_nav_path(EngineNavMesh* nav, const float* start, const float* end, co
 	if (path[npolys - 1] != end_ref)
 		nav->query->closestPointOnPoly(path[npolys - 1], b, target, nullptr);
 	int n = 0;
-	if (dtStatusFailed(nav->query->findStraightPath(a, target, path, npolys, out, nullptr, nullptr, &n, max_points)))
+	dtStatus straight_status = nav->query->findStraightPath(a, target, path, npolys, out, nullptr, nullptr, &n, max_points);
+	if (dtStatusFailed(straight_status) || n <= 0)
 		return 0;
+	const bool truncated = dtStatusDetail(status, DT_BUFFER_TOO_SMALL)
+		|| dtStatusDetail(straight_status, DT_BUFFER_TOO_SMALL);
 	*count = n;
-	return partial ? 2 : 1;
+	return (partial || truncated) ? 2 : 1;
 }
 
 // Walks a straight line along the mesh from `start` (snapped within `extent`) towards `end`:

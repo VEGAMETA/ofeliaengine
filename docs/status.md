@@ -8,7 +8,7 @@ Last updated: 2026-12-17.
 
 ## 0. Now (2026-12-17)
 
-- **Built-in Profiler & "Open in Tracy" (E14.1, ADRs 0003 and 0107, PRs #550–#552 + Tracy PR).**
+- **Built-in Profiler & "Open in Tracy" (E14.1, ADRs 0003 and 0107, PRs #550–#553).**
   240-frame fixed ring buffer (`343,680 B` / `335.6 KiB`) with exact `FrameReport.number`
   GPU readback binding, per-viewport GPU scopes (`SYSTEM_SCOPE_BIT` disjoint from
   `ViewportId::raw()`), `[async]` pass tags, `gpu_frame_time()`, 3D & 2D `PhysicsStats`,
@@ -1899,16 +1899,21 @@ Left in the core: recording on the job system.
   - `#547` (`perf/gpu-scene-upload`): bulk `copy_nonoverlapping` for `GpuScene` motion slot words (−19.6 µs RTX 20k, −28.6 µs Radeon 20k).
   - `#548` (`perf/local-shadow-invalidate`): lazy chunk unions and early-out in `ShadowCache::invalidate` (−14.8 µs RTX 20k, −18.2 µs Radeon 20k).
   - Bloom stays at 11 separate passes (Codex 4A); compile-time compute-pass merging deferred.
-- **Next priority — E14 remaining tools (Codex-approved order):**
-  1. ~~Built-in profiler and Open in Tracy~~ *(E14.1 done, PRs #550–#552 + `feat/profiler-tracy` awaiting merge)*
-  2. **Navigation tools** *(next)*
-  3. Physics joints and constraints
-  4. Lighting and GI
-  5. Camera and post-processing
-  6. Video
-  7. Localization
-  8. Save games
-  9. Multiplayer and network simulation
+- **Editor milestones completed on 2026-12-17**
+  - **E14.1 Built-in Profiler & "Open in Tracy" (`#550`–`#553`):** GPU scopes & frame-number binding, 3D/2D `PhysicsStats` (`#550`), opt-in lock-free audio DSP profiling (`#551`), 240-frame interactive panel with 0 steady-state allocs (`#552`), and "Open in Tracy" `tracy-ondemand` handover (`#553`).
+  - **E14.2 Navigation Tools (`#554`):** Advanced Recast settings in `settings/navigation.settings` (9 parameters with cross-field validation, Undo/Redo, Reset Defaults, default skipping), race-free off-UI-thread `.navmesh` preparation & background disk writer with freshness validation + manual `Navigation: Bake Scene` and freshness/stats (`Freshness unverified` after restart), interactive viewport `Navigation: Test Path`, Play-mode `View → Navigation` bounded query debug ring, `nav.raycast` in Luau & `script_types.rs`, re-entrancy-safe `Cell` scratch buffer in `nav.path`, and truncated-path `Partial` fix.
+- **Separate open PR** — Project Settings S3 (`#533`), player input rebinding and capture.
+- **Approved roadmap order (owner & Codex, 2026-12-17):**
+  - **E14.1** Built-in profiler and Open in Tracy (done in #550–#553)
+  - **E14.2** Navigation tools (done in #554)
+  - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(next priority after E14.2: baseline Tracy/release profile → topology/jobs → locality → core contention → parallel nav queries incl. TLS/fixed/context-owned buffer & Detour context-pool study + Luau batching → Jolt/Box2D → Vulkan recording → audio DSP → ECS/anim → background budgets → core-count scaling)*
+  - **E14.3** Physics joints and constraints
+  - **E14.4** Lighting and GI
+  - **E14.5** Camera and post-processing
+  - **E14.6** Video
+  - **E14.7** Localization
+  - **E14.8** Save games
+  - **E14.9** Multiplayer and network simulation
 - **Deferred (owner's request):** further tilemap features and external AI agent integration. §5 retains the historical queue.
 
 ## 5. Queue (in order)

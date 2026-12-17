@@ -219,6 +219,143 @@ fn a_floors_edges_lie_on_it_and_its_rim_is_a_boundary_all_round() {
     assert!(rim > 45.0, "around the wall too: {rim}");
 }
 
+#[test]
+fn multi_story_ramp_connects_floors_and_raycast_ignores_target_height() {
+    // Floor 1 at y = 0, Floor 2 at y = 3, connected by a walkable ramp (~22° slope).
+    let mut level = Level::default();
+    level.floor([-6.0, 6.0], [-4.0, 4.0], 0.0);
+    level.floor([-6.0, 6.0], [-4.0, 4.0], 3.0);
+    // Ramp on +X side from x = 6 (y = 0) to x = 14 (y = 3), then landing returning to floor 2.
+    let base = level.vertices.len() as u32;
+    level.vertices.extend([
+        Vec3::new(5.5, 0.0, -2.0),
+        Vec3::new(5.5, 0.0, 2.0),
+        Vec3::new(13.5, 3.0, 2.0),
+        Vec3::new(13.5, 3.0, -2.0),
+    ]);
+    level
+        .triangles
+        .extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+    // Bridge back from top of ramp at x = 13.5..15.5, z = -2..4, then over to floor 2 at z = 2..4.
+    level.floor([13.0, 16.0], [-2.0, 6.0], 3.0);
+    level.floor([5.5, 16.0], [2.5, 6.0], 3.0);
+    level.floor([-2.0, 6.0], [3.5, 6.0], 3.0);
+
+    let data = bake(
+        &level.vertices,
+        &level.triangles,
+        &BakeSettings::default(),
+        None,
+    )
+    .unwrap();
+    let mut nav = NavMesh::new(&data).unwrap();
+    assert!(nav.poly_count() > 0);
+    let from = Vec3::new(-3.0, 0.0, 0.0);
+    let to = Vec3::new(-3.0, 3.0, 0.0);
+    let mut path = Vec::new();
+    assert_eq!(nav.path(from, to, EXTENT, &mut path), PathStatus::Complete);
+    assert!(path.first().unwrap().y.abs() < 0.3);
+    assert!((path.last().unwrap().y - 3.0).abs() < 0.3);
+    // Must climb out along the ramp (x > 10) to reach the upper floor.
+    assert!(
+        path.iter().any(|p| p.x > 10.0),
+        "expected ramp climb: {path:?}"
+    );
+
+    // Detour's raycast evaluates 2D XZ along connected polygons and ignores target.y:
+    // casting from floor 1 to a point directly above floor 1 reports Reached even though
+    // the straight 2D walk stays on floor 1!
+    assert_eq!(
+        nav.raycast(from, Vec3::new(2.0, 3.0, 0.0), EXTENT),
+        Raycast::Reached
+    );
+}
+
+#[test]
+fn narrow_passage_opens_or_closes_with_agent_radius_and_cell_size() {
+    // Two rooms separated by a wall with a 1.0 m doorway (z in [-0.5, 0.5]).
+    let mut level = Level::default();
+    level.floor([-8.0, 8.0], [-6.0, 6.0], 0.0);
+    level.block(Vec3::new(-0.3, 0.0, -6.0), Vec3::new(0.3, 3.0, -0.5));
+    level.block(Vec3::new(-0.3, 0.0, 0.5), Vec3::new(0.3, 3.0, 6.0));
+
+    let from = Vec3::new(-4.0, 0.0, 0.0);
+    let to = Vec3::new(4.0, 0.0, 0.0);
+    let mut path = Vec::new();
+
+    // Wide agent (radius 0.6 m -> diameter 1.2 m > 1.0 m gap): passage is closed (Partial).
+    let wide = BakeSettings {
+        agent_radius: 0.6,
+        ..BakeSettings::default()
+    };
+    let wide_data = bake(&level.vertices, &level.triangles, &wide, None).unwrap();
+    let mut wide_nav = NavMesh::new(&wide_data).unwrap();
+    assert_eq!(
+        wide_nav.path(from, to, EXTENT, &mut path),
+        PathStatus::Partial
+    );
+    assert!(path.last().unwrap().x < -0.2);
+
+    // Narrow agent (radius 0.25 m, fine cell_size 0.1 m): passage opens (Complete).
+    let narrow = BakeSettings {
+        agent_radius: 0.25,
+        cell_size: 0.1,
+        ..BakeSettings::default()
+    };
+    let narrow_data = bake(&level.vertices, &level.triangles, &narrow, None).unwrap();
+    let mut narrow_nav = NavMesh::new(&narrow_data).unwrap();
+    assert_eq!(
+        narrow_nav.path(from, to, EXTENT, &mut path),
+        PathStatus::Complete
+    );
+    assert!(path.last().unwrap().distance(to) < 0.3);
+}
+
+#[test]
+fn serpentine_corridor_exceeding_256_corners_never_reports_complete() {
+    // Build a serpentine switchback corridor with > 150 hairpins (> 300 corners), exceeding
+    // NavMesh's internal MAX_CORNERS = 256 limit, so the returned path MUST be Partial.
+    let mut level = Level::default();
+    let rows = 155;
+    let lane_w = 2.0f32;
+    let wall_t = 0.4f32;
+    let pitch = lane_w + wall_t;
+    let x_len = 8.0f32;
+    let z_max = rows as f32 * pitch + 2.0;
+    level.floor([0.0, x_len], [0.0, z_max], 0.0);
+    for r in 0..rows {
+        let z0 = (r as f32 + 1.0) * pitch - wall_t;
+        let z1 = z0 + wall_t;
+        if r % 2 == 0 {
+            // Gap on the +X side (x in [6, 8]).
+            level.block(Vec3::new(0.0, 0.0, z0), Vec3::new(x_len - 2.2, 2.5, z1));
+        } else {
+            // Gap on the -X side (x in [0, 2]).
+            level.block(Vec3::new(2.2, 0.0, z0), Vec3::new(x_len, 2.5, z1));
+        }
+    }
+    let settings = BakeSettings {
+        cell_size: 0.2,
+        agent_radius: 0.3,
+        tile_cells: 64,
+        ..BakeSettings::default()
+    };
+    let jobs = ThreadPool::builder().workers(4).build().unwrap();
+    let data = bake(&level.vertices, &level.triangles, &settings, Some(&jobs)).unwrap();
+    let mut nav = NavMesh::new(&data).unwrap();
+    let from = Vec3::new(1.0, 0.0, 1.0);
+    let to = Vec3::new(1.0, 0.0, z_max - 1.0);
+    let mut path = Vec::new();
+    let status = nav.path(from, to, EXTENT, &mut path);
+    assert_eq!(
+        status,
+        PathStatus::Partial,
+        "a path truncated by MAX_CORNERS or MAX_POLYS must be Partial, never Complete (got {} corners)",
+        path.len()
+    );
+    assert!(!path.is_empty());
+}
+
 /// How long a large blockout bakes (ADR 0110 E2b-4b): 400 rooms of 10.4 × 8.4 m, walls 3 m
 /// high and a ceiling each, on a ground of 240 × 200 m; on one thread and on pools of 2, 4
 /// and 8 workers. Run it with `--ignored --nocapture` (release).

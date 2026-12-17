@@ -38,25 +38,60 @@ world.insert_resource(engine_nav::NavMesh::new(&data)?);
 
 ## Baking a scene in the editor
 
-Turn on **Auto Bake** in **Project Settings → Navigation** to bake when a saved scene
-is opened or saved again. The page writes `settings/navigation.settings`. The fields
-below show the defaults. Heights, radius and climb are in metres, and slope is in
-degrees.
+Open **Project Settings → Navigation** to configure the project's single agent profile and
+Recast bake parameters in `settings/navigation.settings`. Only non-default values are
+written to disk.
+
+- **Agent settings:** `agent_height` (m), `agent_radius` (m), `agent_max_climb` (m), and
+  `agent_max_slope` (degrees).
+- **Advanced (Recast):** `cell_size` (m), `cell_height` (m), `tile_cells` (cells),
+  `region_min_cells`, `region_merge_cells`, `edge_max_length` (m), `edge_max_error`
+  (cells), `detail_sample_distance` (cells; `0` disables detail sampling), and
+  `detail_sample_max_error` (cells). Range and cross-field constraints (such as Recast's
+  voxel height/radius limits and `region_merge_cells >= region_min_cells`) are validated on
+  edit, with **Undo / Redo** and **Reset Defaults**.
 
 ```text
 [navigation version=1]
 
-enabled = true
-agent_height = 1.8
-agent_radius = 0.4
-agent_max_climb = 0.4
-agent_max_slope = 45
+agent_radius = 0.6
+cell_size = 0.1
 ```
 
-Baking uses colliding blockout surfaces and static model colliders. **View → Navigation**
-previews the current geometry, including unsaved edits. The editor saves the bake of
-`level.scene` in `level.navmesh` beside it. Commit the two files together. The game build
-copies the bake with its scene. Play and the startup scene load the mesh for the saved
+- **Auto Bake** saves `<scene>.navmesh` automatically when a clean saved scene is opened or
+  saved.
+- **Navigation → Bake Scene** (`navigation.bake`, or the **Bake Scene** button) bakes on
+  demand even when **Auto Bake** is off. Unsaved edits update the live preview without
+  overwriting `<scene>.navmesh` on disk (`Preview only (unsaved)`); only a clean saved
+  revision without disk conflicts writes `<scene>.navmesh` (`Up to date`).
+- **Freshness & stats:** The Navigation page shows the freshness state (`Up to date`,
+  `Preview only (unsaved)`, `Out of date`, `Freshness unverified`, `Not baked`, `Baking…`),
+  tile/polygon/triangle counts, `.navmesh` size, and bake time. After reopening a scene or
+  restarting the editor with **Auto Bake** off, an existing `<scene>.navmesh` whose scene
+  hash matches reports **Freshness unverified** because the scene hash alone does not prove
+  that `settings/navigation.settings` or external model colliders are unchanged since the
+  sidecar was baked.
+- **View → Navigation** previews the current geometry (including unsaved edits) and, during
+  **Play**, also draws recent `nav.path` / `nav.raycast` calls from a bounded pre-allocated
+  debug ring (zero copies and zero overhead when **View → Navigation** is off).
+
+### Testing paths in the viewport
+
+Run **Navigation → Test Path** (`navigation.test_path`) to test reachability interactively:
+
+- Click a surface in the viewport to place **A** (start) and **B** (target), drag either
+  handle to update live, and press **Escape** to clear points (and **Escape** again to exit).
+- Uses the exact same snap extent (`1.0 × 2.0 × 1.0 m`) as **Play** and built games.
+- Shows snapped mesh projections, the path polyline, `Complete` / `Partial` / `None`, path
+  length, corner count, straight distance, and the real reachable endpoint (`!` marker +
+  dashed gap) on `Partial` paths. Automatically recomputes whenever the navmesh rebakes.
+- Also reports Detour's 2D XZ straight-walkability check (`nav.raycast`). Note that Detour
+  evaluates `raycast` in 2D XZ across connected polygons and ignores the target's Y height,
+  so it does not prove 3D line of sight or arrival on a different floor.
+
+Baking uses colliding blockout surfaces and static model colliders. The editor saves the
+bake of `level.scene` in `level.navmesh` beside it. Commit the two files together. The game
+build copies the bake with its scene. Play and the startup scene load the mesh for the saved
 scene revision after the bake completes.
 
 Rust tools can write a bake with
@@ -67,10 +102,16 @@ Rust tools can write a bake with
 
 `Player::load_navigation()` can also load the navigation entry from a cooked pack.
 
-Luau hooks use `nav.closest(point)` for the nearest walkable point and
-`nav.path(from, to)` for the path corners. The second return value from
-`nav.path` is `"complete"`, `"partial"` or `"none"`. With no path, the first value
-is `nil`. Both calls search within 1 metre horizontally and 2 metres vertically
+Luau hooks use:
+- `nav.closest(point)` -> `vector?`: nearest walkable point.
+- `nav.path(from, to)` -> `({ vector }?, "complete" | "partial" | "none")`: path corners
+  (truncated path buffers always report `"partial"`, never `"complete"`).
+- `nav.raycast(from, to)` -> `(number?, "reached" | "blocked" | "off_mesh")`: `1, "reached"`
+  when the 2D XZ walk across polygons reaches `(to.x, to.z)`, `fraction, "blocked"` when it
+  hits a mesh boundary, and `nil, "off_mesh"` when `from` is off the mesh, no mesh is
+  loaded, or coordinates are non-finite.
+
+All calls search within 1 metre horizontally and 2 metres vertically (`engine_nav::DEFAULT_EXTENT`)
 of each requested point.
 
 ```rust
@@ -107,6 +148,5 @@ match nav.path(from, to, extent, &mut corners) {
 - **Doors and moving obstacles:** carving them out while the game runs.
 - **Jumps, ladders and teleports** (off-mesh links), areas that cost more to cross (mud,
   water), agents of other sizes.
-- **Seeing paths** in the editor (the mesh itself shows: View: Navigation, over brushes).
 
 They come in that order (ADR 0103).

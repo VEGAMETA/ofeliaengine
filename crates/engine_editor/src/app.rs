@@ -1381,6 +1381,10 @@ struct CommandIds {
     docks_beside_code: CommandId,
     /// The navigation mesh baked from the brushes, over the viewport (E2b-4b).
     navigation: CommandId,
+    /// Bakes the current scene's navigation mesh on demand, regardless of Auto Bake (E14.2).
+    nav_bake: CommandId,
+    /// Interactive viewport Test Path tool for the baked navigation mesh (E14.2).
+    nav_test_path: CommandId,
     /// Which keys the editor uses: Blender's or Godot's.
     keys: CommandId,
     /// Whether clicks pick transparent surfaces or through them.
@@ -1653,6 +1657,8 @@ fn commands() -> (Commands, CommandIds) {
         sound_ranges: c.register("view.sound_ranges", "View", "Sound Ranges"),
         docks_beside_code: c.register("view.docks_beside_code", "View", "Scene Docks Beside Code"),
         navigation: c.register("view.navigation", "View", "Navigation"),
+        nav_bake: c.register("navigation.bake", "Navigation", "Bake Scene"),
+        nav_test_path: c.register("navigation.test_path", "Navigation", "Test Path"),
         keys: c.register("editor.keys", "Editor", "Key Map…"),
         pick_transparent: c.register(
             "viewport.pick_transparent",
@@ -4133,7 +4139,14 @@ struct Editor {
     nav_settings: Option<crate::navigation::Agent>,
     nav_brushes: BlockoutKey,
     nav_key: Option<NavBakeKey>,
+    nav_gen: u64,
+    nav_mesh: Option<engine_nav::NavMesh>,
+    nav_stats: crate::navigation::NavStats,
+    nav_force_bake: bool,
+    nav_disk_checked: Option<(u32, Option<Base>)>,
+    nav_test: crate::nav_test::NavTestPath,
     nav_job: Option<std::sync::mpsc::Receiver<Result<NavBaked, String>>>,
+    nav_writer: NavDiskWriter,
     nav_changed: Option<(Instant, NavBakeKey)>,
     /// The bakes' own workers, made with the first: the player's pool keeps its frames.
     nav_pool: Option<std::sync::Arc<engine_core::jobs::ThreadPool>>,
@@ -5139,7 +5152,14 @@ impl Editor {
             nav_settings,
             nav_brushes: Vec::new(),
             nav_key: None,
+            nav_gen: 0,
+            nav_mesh: None,
+            nav_stats: crate::navigation::NavStats::default(),
+            nav_force_bake: false,
+            nav_disk_checked: None,
+            nav_test: crate::nav_test::NavTestPath::default(),
             nav_job: None,
+            nav_writer: NavDiskWriter::new(),
             nav_changed: None,
             nav_pool: None,
             draw: None,
@@ -5476,6 +5496,7 @@ impl Editor {
     fn update_frame(&mut self, world: &mut World) {
         if let Some(page) = self.project_settings.as_mut().filter(|p| p.active) {
             page.poll();
+            page.navigation.set_stats(&self.nav_stats);
         }
         // The frame's time, for flying: at most a tenth of a second, so a stall does not
         // throw the camera.
@@ -5537,6 +5558,10 @@ impl Editor {
         // So does a brush being drawn.
         if self.draw.is_some() {
             self.draw_frame(world);
+        }
+        // Interactive Navigation Test Path tool (E14.2): clicks & handle drags before picking.
+        if self.nav_test.active && !self.game_view() {
+            self.nav_test_frame();
         }
         // Painting a tile map (E13-3c): its buttons before the camera's and the picking's.
         if self.tile_paint.is_some() {
@@ -6729,6 +6754,9 @@ impl Editor {
         }
         if self.draw.is_some() {
             let _ = write!(self.status, "{}  ·  ", draw::HELP);
+        }
+        if !self.nav_test.hud.is_empty() && !self.game_view() {
+            let _ = write!(self.status, "{}  ·  ", self.nav_test.hud);
         }
         if let Some(trace) = &self.collider_trace {
             trace.status(&mut self.status);
@@ -13981,7 +14009,7 @@ impl Editor {
             ("Making thumbnails", left(thumbnails)),
             (
                 "Baking the navigation",
-                self.nav_job.is_some().then(String::new),
+                (self.nav_job.is_some() || self.nav_writer.is_busy()).then(String::new),
             ),
             (
                 "Building the game's folder",
@@ -14122,6 +14150,15 @@ impl Editor {
         self.prefab_bases.clear();
         self.nav_edges.clear();
         self.nav_lines = Default::default();
+        self.nav_mesh = None;
+        self.nav_key = None;
+        self.nav_changed = None;
+        self.nav_force_bake = false;
+        self.nav_disk_checked = None;
+        self.bump_nav_gen();
+        self.nav_stats = crate::navigation::NavStats::default();
+        self.nav_test.clear_points();
+        self.nav_test.clear_play_lines();
     }
 
     /// Tab record `doc` put in the world as the scene shown: its entities, file, autosave,
@@ -15527,7 +15564,15 @@ impl Editor {
             if edit == Edit::Close {
                 page.close();
             } else if page.active {
+                let is_nav = matches!(edit, Edit::Navigation(_));
+                let nav_bake = edit == Edit::Navigation(crate::navigation::Edit::BakeScene);
                 page.edit(edit, self.ui.edited_text());
+                if is_nav {
+                    self.nav_settings = Some(page.navigation.agent);
+                }
+                if nav_bake {
+                    self.request_nav_bake();
+                }
             }
         }
     }
@@ -20296,51 +20341,353 @@ impl Editor {
         }
     }
 
-    /// Previews navigation while editing and bakes saved scenes for Play and builds.
-    fn navigation_frame(&mut self, player: &mut Player) {
+    /// Triggers an explicit scene navigation bake regardless of `Auto Bake` (E14.2).
+    fn request_nav_bake(&mut self) {
+        if self.play.is_some() {
+            self.say(String::from("Stop Play before baking navigation"));
+            return;
+        }
+        self.nav_force_bake = true;
+        self.nav_changed = None;
+        self.nav_key = None;
+        self.bump_nav_gen();
+    }
+
+    /// Advances the navigation task generation and propagates it to the background `.navmesh`
+    /// writer so any superseded in-flight write aborts before touching disk.
+    fn bump_nav_gen(&mut self) -> u64 {
+        self.nav_gen = self.nav_gen.wrapping_add(1);
+        self.nav_writer.advance_gen(self.nav_gen);
+        self.nav_gen
+    }
+
+    /// Interactive viewport Test Path tool (E14.2): places/drags A and B via `SurfaceRequest`
+    /// and clears points / exits mode on Escape.
+    fn nav_test_frame(&mut self) {
+        const ESCAPE: u16 = 0x1B;
+        let Some(rect) = self.view_rect else {
+            return;
+        };
+        if self.command_palette.is_some()
+            || self.ui.editing().is_some()
+            || self.project_settings_active()
+            || self.active_script.is_some()
+            || self.active_graph.is_some()
+            || self.active_sheet.is_some()
+        {
+            return;
+        }
+        if self.input.letters().contains(&ESCAPE) {
+            self.input.consume_keys();
+            if self.nav_test.has_points() {
+                self.nav_test.clear_points();
+                self.nav_test.recompute(
+                    self.nav_mesh.as_mut(),
+                    self.nav_settings
+                        .map_or(engine_nav::BakeSettings::default().agent_height, |a| {
+                            a.agent_height
+                        }),
+                );
+                self.say(String::from("Test Path cleared (Esc again to exit)"));
+            } else {
+                self.nav_test.active = false;
+                self.nav_test.clear_points();
+                self.say(String::from("Test Path exited"));
+            }
+            return;
+        }
+        let view = ViewProj::new(&self.orbit, rect);
+        let cursor = self.input.cursor().map(|[x, y]| Vec2::new(x, y));
+        let over = cursor.is_some_and(|at| view.contains(at));
+        if over {
+            let at = cursor.unwrap_or(Vec2::ZERO);
+            if self.nav_test.start.is_none()
+                || self.nav_test.goal.is_none()
+                || self.nav_test.dragging.is_some()
+            {
+                let local = (at - Vec2::new(rect[0] as f32, rect[1] as f32)).max(Vec2::ZERO);
+                self.surface_request = Some(SurfaceRequest {
+                    x: (local.x * self.view_scale[0]) as u32,
+                    y: (local.y * self.view_scale[1]) as u32,
+                    transparent: self.pick_transparent,
+                });
+            }
+            self.nav_test.hovered = self.nav_test.hit_handle(at, self.scale, |p| view.screen(p));
+        } else {
+            self.nav_test.hovered = None;
+        }
+
+        let pick_world =
+            |fallback_y: f32, at: Vec2, surfaced: Option<SurfaceResult>| -> Option<Vec3> {
+                if let Some(hit) = surfaced.and_then(|r| r.hit) {
+                    return Some(hit.point);
+                }
+                let (origin, dir) = view.ray(at);
+                if dir.y.abs() > 1e-5 {
+                    let t = (fallback_y - origin.y) / dir.y;
+                    if t > 0.0 {
+                        return Some(origin + dir * t);
+                    }
+                }
+                None
+            };
+
+        let agent_height = self
+            .nav_settings
+            .map_or(engine_nav::BakeSettings::default().agent_height, |a| {
+                a.agent_height
+            });
+        let mut changed = false;
+
+        if self.input.released(Button::Left) {
+            self.nav_test.dragging = None;
+        }
+        if over
+            && !self.camera_drag
+            && !self.input.held(Button::Right)
+            && !self.input.held(Button::Middle)
+            && let Some(at) = cursor
+        {
+            if self.input.pressed(Button::Left) {
+                if let Some(handle) = self.nav_test.hovered {
+                    self.nav_test.dragging = Some(handle);
+                } else if let Some(pt) = pick_world(0.0, at, self.surfaced) {
+                    if self.nav_test.start.is_none() {
+                        self.nav_test.start = Some(pt);
+                        self.nav_test.dragging = Some(0);
+                    } else if self.nav_test.goal.is_none() {
+                        self.nav_test.goal = Some(pt);
+                        self.nav_test.dragging = Some(1);
+                    } else {
+                        self.nav_test.start = Some(pt);
+                        self.nav_test.goal = None;
+                        self.nav_test.dragging = Some(0);
+                    }
+                    changed = true;
+                }
+                self.input.consume_press(Button::Left);
+            } else if let Some(handle) = self.nav_test.dragging {
+                let prev_y = match handle {
+                    0 => self.nav_test.start.map_or(0.0, |p| p.y),
+                    _ => self.nav_test.goal.map_or(0.0, |p| p.y),
+                };
+                if let Some(pt) = pick_world(prev_y, at, self.surfaced) {
+                    if handle == 0 {
+                        if self.nav_test.start != Some(pt) {
+                            self.nav_test.start = Some(pt);
+                            changed = true;
+                        }
+                    } else if self.nav_test.goal != Some(pt) {
+                        self.nav_test.goal = Some(pt);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed || (self.nav_test.active && self.nav_test.hud.is_empty()) {
+            self.nav_test
+                .recompute(self.nav_mesh.as_mut(), agent_height);
+        }
+    }
+
+    /// Inspects `<scene>.navmesh` on disk once per `(doc_key, saved_base)` to establish
+    /// initial freshness (`Unverified` after restart when hash matches, `Stale`, or `None`).
+    fn check_nav_disk_status(&mut self) {
+        let saved_base = self.session.as_ref().and_then(|s| s.base);
+        let token = (self.doc_key, saved_base);
+        if self.nav_disk_checked == Some(token) {
+            return;
+        }
+        self.nav_disk_checked = Some(token);
+        let Some(rel) = self.scene_path.as_deref() else {
+            if self.nav_mesh.is_none() {
+                self.nav_stats = crate::navigation::NavStats::default();
+            }
+            return;
+        };
+        let full = self.root.join(rel);
         let head = self.history.head_of(self.doc_key);
-        let source = self
+        let unsaved = head != self.saved_head || self.session.as_ref().is_some_and(|s| s.conflict);
+        match engine_assets::navigation::scene_navigation_status(&full) {
+            Ok(status) if status.exists => {
+                // Only seed initial disk status when this session has not already verified a bake.
+                if self.nav_stats.freshness != crate::navigation::NavFreshness::UpToDate
+                    && self.nav_stats.freshness != crate::navigation::NavFreshness::PreviewOnly
+                {
+                    self.nav_stats.tiles = status.tiles;
+                    self.nav_stats.bytes = status.bytes;
+                    self.nav_stats.freshness = if !status.hash_matches || unsaved {
+                        crate::navigation::NavFreshness::Stale
+                    } else {
+                        crate::navigation::NavFreshness::Unverified
+                    };
+                }
+            }
+            Ok(_) => {
+                if self.nav_mesh.is_none() {
+                    self.nav_stats = crate::navigation::NavStats::default();
+                }
+            }
+            Err(error) => {
+                log::warn!(target: "engine_editor", "navigation status {}: {error}", full.display());
+            }
+        }
+    }
+
+    /// Previews navigation while editing, bakes saved scenes (race-free via task generation +
+    /// full key verification before disk publication), and syncs Play-mode query debug lines.
+    fn navigation_frame(&mut self, player: &mut Player) {
+        use crate::navigation::NavFreshness;
+
+        // Play mode: keep navmesh overlay and sync opt-in bounded query debug ring buffer.
+        if self.play.is_some() {
+            player.set_nav_debug(self.show_nav);
+            if self.show_nav {
+                if self.nav_edges.is_empty()
+                    && let Some(mesh) = player.world().resource::<engine_nav::NavMesh>()
+                {
+                    mesh.edges(&mut self.nav_edges);
+                    self.nav_lines = nav_lines(&self.nav_edges);
+                }
+                if let Some(log) = player.nav_debug() {
+                    self.nav_test.rebuild_play_lines(log);
+                }
+            } else {
+                self.nav_test.clear_play_lines();
+            }
+            return;
+        }
+        self.nav_test.clear_play_lines();
+        self.check_nav_disk_status();
+
+        // Poll completions from the background `.navmesh` writer first; discard any stale
+        // generation so an old write can never overwrite newer editor state.
+        while let Some(done) = self.nav_writer.poll() {
+            if done.generation != self.nav_gen {
+                continue;
+            }
+            match done.outcome {
+                NavWriteOutcome::Saved { bytes } => {
+                    self.nav_stats.bytes = bytes;
+                    self.nav_stats.freshness = NavFreshness::UpToDate;
+                    let tiles = if done.tiles == 1 { "tile" } else { "tiles" };
+                    self.say(format!(
+                        "Navigation: {} {tiles}, {} polys from {} tris ({:.1} KiB) in {:.0} ms",
+                        done.tiles,
+                        done.polygons,
+                        done.triangles,
+                        bytes as f64 / 1024.0,
+                        done.ms
+                    ));
+                }
+                NavWriteOutcome::SkippedSceneChanged => {
+                    self.nav_stats.freshness = NavFreshness::Stale;
+                    self.say(String::from("Navigation not saved: scene changed on disk"));
+                }
+                NavWriteOutcome::Superseded => {}
+                NavWriteOutcome::Error(error) => {
+                    self.nav_stats.freshness = NavFreshness::PreviewOnly;
+                    self.say(format!("Navigation not saved: {error}"));
+                }
+            }
+        }
+
+        let head = self.history.head_of(self.doc_key);
+        let auto_bake = self.nav_settings.is_some_and(|settings| settings.enabled);
+        let clean_saved = self
             .session
             .as_ref()
-            .filter(|s| {
-                self.nav_settings.is_some_and(|settings| settings.enabled)
-                    && self.scene_path.is_some()
-                    && head == self.saved_head
-                    && !s.conflict
-            })
+            .filter(|s| self.scene_path.is_some() && head == self.saved_head && !s.conflict)
             .and_then(|s| s.base);
-        let active = self.play.is_none() && (self.show_nav || source.is_some());
+        let save_source = clean_saved.filter(|_| auto_bake || self.nav_force_bake);
+        let explicit_save = save_source.is_some();
+        let active = self.show_nav
+            || self.nav_test.active
+            || explicit_save
+            || self.nav_force_bake
+            || self.nav_job.is_some()
+            || self.nav_writer.is_busy();
+
+        let settings = self.nav_settings.map_or_else(
+            engine_nav::BakeSettings::default,
+            crate::navigation::Agent::bake_settings,
+        );
         let key = active.then(|| {
             fill_blockout_key(&mut self.nav_brushes, player.blockout(), player.world());
             NavBakeKey {
                 doc: self.doc_key,
                 head,
-                source,
+                source: clean_saved,
                 brushes: core::mem::take(&mut self.nav_brushes),
                 colliders: player.assets().collider_epoch(),
-                settings: self.nav_settings.map_or_else(
-                    engine_nav::BakeSettings::default,
-                    crate::navigation::Agent::bake_settings,
-                ),
+                settings,
             }
         });
         let current = key.is_some() && key == self.nav_key;
+
+        // Poll in-flight background bake; validate task generation AND full live key before
+        // publishing to editor or dispatching the pre-compressed `.navmesh` payload to the
+        // background disk writer (E14.2 race-free off-UI-thread write).
         if let Some(job) = &self.nav_job {
             match job.try_recv() {
                 Ok(Ok(baked)) => {
                     self.nav_job = None;
-                    if current {
-                        if let Err(error) = baked.saved {
-                            self.say(format!("Navigation not saved: {error}"));
-                        } else {
-                            let tiles = if baked.tiles == 1 { "tile" } else { "tiles" };
-                            self.say(format!(
-                                "Navigation: {} {tiles} from {} triangles in {:.0} ms",
-                                baked.tiles, baked.triangles, baked.ms
-                            ));
-                        }
+                    let valid = baked.generation == self.nav_gen
+                        && key.as_ref().is_some_and(|k| *k == baked.key);
+                    if valid {
                         self.nav_edges = baked.edges;
-                        self.nav_lines = nav_lines(&self.nav_edges);
+                        self.nav_lines = baked.lines;
+                        self.nav_mesh = Some(baked.mesh);
+                        if self.nav_test.has_points() || self.nav_test.active {
+                            self.nav_test
+                                .recompute(self.nav_mesh.as_mut(), baked.key.settings.agent_height);
+                        }
+                        self.nav_stats.tiles = baked.tiles;
+                        self.nav_stats.polygons = baked.polygons;
+                        self.nav_stats.triangles = baked.triangles;
+                        self.nav_stats.bake_ms = Some(baked.ms);
+
+                        let can_save_disk = baked.explicit_save
+                            && clean_saved.is_some()
+                            && clean_saved == baked.key.source
+                            && self.scene_path.is_some();
+                        if can_save_disk
+                            && let (Some(rel), Some(prepared)) =
+                                (self.scene_path.as_deref(), baked.prepared)
+                        {
+                            let req = NavWriteRequest {
+                                generation: baked.generation,
+                                scene: self.root.join(rel),
+                                prepared,
+                                tiles: baked.tiles,
+                                polygons: baked.polygons,
+                                triangles: baked.triangles,
+                                ms: baked.ms,
+                            };
+                            if let Err(error) = self.nav_writer.enqueue(req) {
+                                self.nav_stats.freshness = NavFreshness::PreviewOnly;
+                                self.say(format!("Navigation not saved: {error}"));
+                            }
+                        } else {
+                            // Preview only (unsaved edits, disk conflict, or View: Navigation
+                            // preview while Auto Bake is off): never overwrite `.navmesh`.
+                            if clean_saved.is_none() {
+                                self.nav_stats.freshness = NavFreshness::PreviewOnly;
+                            }
+                            if baked.explicit_save && clean_saved.is_none() {
+                                let tiles = if baked.tiles == 1 { "tile" } else { "tiles" };
+                                self.say(format!(
+                                    "Navigation preview (unsaved, not written to disk): {} {tiles}, {} polys in {:.0} ms",
+                                    baked.tiles, baked.polygons, baked.ms
+                                ));
+                            } else {
+                                let tiles = if baked.tiles == 1 { "tile" } else { "tiles" };
+                                self.say(format!(
+                                    "Navigation preview: {} {tiles}, {} polys from {} tris in {:.0} ms",
+                                    baked.tiles, baked.polygons, baked.triangles, baked.ms
+                                ));
+                            }
+                        }
                     }
                 }
                 Ok(Err(e)) => {
@@ -20353,19 +20700,49 @@ impl Editor {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.nav_job = None,
             }
         }
+
         let Some(key) = key else {
             self.nav_changed = None;
-            self.nav_key = None;
-            self.nav_edges.clear();
-            for lines in &mut self.nav_lines {
-                lines.clear();
+            if let Some(prev) = &self.nav_key {
+                let stale = prev.doc != self.doc_key
+                    || prev.head != head
+                    || prev.source != clean_saved
+                    || prev.colliders != player.assets().collider_epoch()
+                    || prev.settings != settings;
+                if stale {
+                    if self.nav_writer.is_busy() {
+                        self.bump_nav_gen();
+                    }
+                    if self.nav_stats.freshness == NavFreshness::UpToDate
+                        || self.nav_stats.freshness == NavFreshness::PreviewOnly
+                    {
+                        self.nav_stats.freshness = NavFreshness::Stale;
+                    }
+                    self.nav_key = None;
+                }
+            }
+            if !self.show_nav && !self.nav_test.active {
+                self.nav_edges.clear();
+                for lines in &mut self.nav_lines {
+                    lines.clear();
+                }
             }
             return;
         };
-        if current {
+        if current && !self.nav_force_bake {
             self.nav_changed = None;
             self.nav_brushes = key.brushes;
             return;
+        }
+        // Geometry, revision, colliders, or settings changed relative to last baked key.
+        if self.nav_writer.is_busy() {
+            self.bump_nav_gen();
+        }
+        if self.nav_key.is_some()
+            && self.nav_stats.freshness != NavFreshness::Baking
+            && self.nav_stats.freshness != NavFreshness::None
+        {
+            self.nav_stats.freshness = NavFreshness::Stale;
         }
         if self.nav_changed.as_ref().is_none_or(|(_, k)| *k != key) {
             if let Some((_, stale)) = self.nav_changed.replace((Instant::now(), key)) {
@@ -20374,10 +20751,11 @@ impl Editor {
         } else {
             self.nav_brushes = key.brushes;
         }
-        let due = self
-            .nav_changed
-            .as_ref()
-            .is_some_and(|(at, _)| at.elapsed() >= NAV_WAIT);
+        let due = self.nav_force_bake
+            || self
+                .nav_changed
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() >= NAV_WAIT);
         if self.nav_job.is_some() || !due || self.gesture() {
             return;
         }
@@ -20415,12 +20793,13 @@ impl Editor {
                 ColliderState::None => {}
             }
         }
-        let source = key
-            .source
-            .zip(self.scene_path.as_deref())
-            .map(|(base, path)| (self.root.join(path), base.hash));
+        let explicit_save = self.nav_force_bake || (auto_bake && clean_saved.is_some());
+        self.nav_force_bake = false;
         let settings = key.settings;
+        let generation = self.bump_nav_gen();
+        let job_key = key.clone();
         self.nav_key = Some(key);
+        self.nav_stats.freshness = NavFreshness::Baking;
         // Half the cores, at most four: 400 rooms (357 tiles) bake in 0.15 s on four
         // workers, 0.61 s on one (`engine_nav` tests, ADR 0110).
         let pool = match &self.nav_pool {
@@ -20466,19 +20845,32 @@ impl Editor {
                     .install(|| engine_nav::bake(&vertices, &triangles, &settings, Some(&pool)))
                     .and_then(|data| {
                         let mesh = engine_nav::NavMesh::new(&data)?;
+                        let tiles = data.tiles.len();
+                        let polygons = mesh.poly_count();
                         let mut edges = Vec::new();
                         mesh.edges(&mut edges);
-                        let saved = source.map_or(Ok(()), |(path, hash)| {
-                            engine_assets::navigation::write_scene_navigation(&path, hash, &data)
-                                .map(|_| ())
-                                .map_err(|error| format!("{}: {error}", path.display()))
-                        });
+                        let lines = nav_lines(&edges);
+                        let prepared = if explicit_save {
+                            job_key.source.map(|base| {
+                                engine_assets::navigation::prepare_scene_navigation(
+                                    base.hash, &data,
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         Ok(NavBaked {
+                            generation,
+                            key: job_key,
+                            explicit_save,
+                            prepared,
+                            mesh,
                             edges,
-                            tiles: data.tiles.len(),
+                            lines,
+                            tiles,
+                            polygons,
                             triangles: triangles.len(),
                             ms: start.elapsed().as_secs_f64() * 1e3,
-                            saved,
                         })
                     })
                     .map_err(|e| e.to_string());
@@ -20486,7 +20878,10 @@ impl Editor {
             });
         match spawned {
             Ok(_) => self.nav_job = Some(answer),
-            Err(e) => self.say(format!("Navigation not baked: {e}")),
+            Err(e) => {
+                self.nav_stats.freshness = NavFreshness::Stale;
+                self.say(format!("Navigation not baked: {e}"));
+            }
         }
     }
 
@@ -20694,6 +21089,9 @@ impl Editor {
         if let Some(page) = self.project_settings.as_mut().filter(|page| page.active) {
             if id == ids.undo || id == ids.redo {
                 page.history(id == ids.undo);
+                if page.page == crate::project_input::Page::Navigation {
+                    self.nav_settings = Some(page.navigation.agent);
+                }
                 return;
             }
             if id == ids.close_scene {
@@ -21333,6 +21731,27 @@ impl Editor {
             } else {
                 "Navigation hidden"
             }));
+        } else if id == ids.nav_bake {
+            self.request_nav_bake();
+        } else if id == ids.nav_test_path {
+            self.nav_test.active = !self.nav_test.active;
+            if self.nav_test.active {
+                self.show_nav = true;
+                self.draw = None;
+                self.nav_test.recompute(
+                    self.nav_mesh.as_mut(),
+                    self.nav_settings
+                        .map_or(engine_nav::BakeSettings::default().agent_height, |a| {
+                            a.agent_height
+                        }),
+                );
+                self.say(String::from(
+                    "Navigation Test Path: click surfaces for A and B, drag handles, Esc clears",
+                ));
+            } else {
+                self.nav_test.clear_points();
+                self.say(String::from("Navigation Test Path off"));
+            }
         } else if id == ids.docks_beside_code {
             self.docks_beside_code = !self.docks_beside_code;
             self.say(String::from(if self.docks_beside_code {
@@ -31103,7 +31522,9 @@ impl<G> EditorGame<G> {
             let mut shared = self.shared.borrow_mut();
             shared.in_view_window = false;
             shared.view_window = None;
+            shared.nav_test.clear_play_lines();
         }
+        player.set_nav_debug(false);
         player.end_run();
         player.set_simulating(false);
         // The material types' entry points drawn so far, merged into the game's PSO record
@@ -32340,6 +32761,79 @@ impl<G> EditorGame<G> {
         }
     }
 
+    /// Current navigation freshness label and `(tiles, polygons, triangles, bytes, bake_ms)`.
+    pub fn navigation_stats(&self) -> (&'static str, usize, usize, usize, u64, Option<f64>) {
+        let s = self.shared.borrow().nav_stats;
+        (
+            s.freshness.label(),
+            s.tiles,
+            s.polygons,
+            s.triangles,
+            s.bytes,
+            s.bake_ms,
+        )
+    }
+
+    /// Sets Test Path A/B endpoints programmatically and recomputes against the live baked
+    /// mesh (for automated tests). Returns `(status, path_length, corners, hud)`.
+    pub fn set_nav_test_points(
+        &self,
+        start: Option<Vec3>,
+        goal: Option<Vec3>,
+    ) -> (engine_nav::PathStatus, f32, Vec<Vec3>, String) {
+        let mut shared = self.shared.borrow_mut();
+        shared.nav_test.active = start.is_some() || goal.is_some();
+        shared.nav_test.start = start;
+        shared.nav_test.goal = goal;
+        let agent_height = shared
+            .nav_settings
+            .map_or(engine_nav::BakeSettings::default().agent_height, |a| {
+                a.agent_height
+            });
+        let Editor {
+            nav_test, nav_mesh, ..
+        } = &mut *shared;
+        nav_test.recompute(nav_mesh.as_mut(), agent_height);
+        (
+            nav_test.status,
+            nav_test.path_length,
+            nav_test.corners.clone(),
+            nav_test.hud.clone(),
+        )
+    }
+
+    /// Reads the current Test Path state without triggering recomputation (for verifying
+    /// automatic on-the-fly recomputation after live navmesh rebakes).
+    pub fn navigation_test_path(&self) -> (engine_nav::PathStatus, f32, Vec<Vec3>, String) {
+        let shared = self.shared.borrow();
+        (
+            shared.nav_test.status,
+            shared.nav_test.path_length,
+            shared.nav_test.corners.clone(),
+            shared.nav_test.hud.clone(),
+        )
+    }
+
+    /// Latest Play-mode debug line counts `(complete, partial, raycast)` for tests.
+    pub fn nav_play_debug_counts(&self) -> (usize, usize, usize) {
+        let shared = self.shared.borrow();
+        (
+            shared.nav_test.play_complete_lines.len(),
+            shared.nav_test.play_partial_lines.len(),
+            shared.nav_test.play_ray_lines.len(),
+        )
+    }
+
+    /// Whether a background navigation bake or `.navmesh` disk write is currently in flight
+    /// or debouncing.
+    pub fn nav_bake_busy(&self) -> bool {
+        let shared = self.shared.borrow();
+        shared.nav_job.is_some()
+            || shared.nav_writer.is_busy()
+            || shared.nav_changed.is_some()
+            || shared.nav_force_bake
+    }
+
     /// The entity under the pointer in the viewport, as the newest pick saw it (ADR 0109).
     pub fn hovered(&self) -> Option<Entity> {
         self.shared.borrow().hovered.and_then(|(_, e)| e)
@@ -32896,6 +33390,84 @@ fn draw_drawing(editor: &mut Editor, rect: [u32; 4], glyphs: &GlyphTexture, canv
             canvas.draw(&Quad::circle(at, 5.0 * scale).color(red).order(order));
             canvas.draw(&Quad::circle(at, 2.5 * scale).color(dark).order(order));
         }
+    }
+    canvas.set_clip(None);
+}
+
+/// Interactive Navigation Test Path badges (A, B, partial End) and HUD banner (E14.2),
+/// drawn with zero steady-state allocations.
+fn draw_nav_test(editor: &mut Editor, rect: [u32; 4], glyphs: &GlyphTexture, canvas: &mut Canvas) {
+    let scale = editor.scale.max(0.5);
+    let view = ViewProj::new(&editor.orbit, rect);
+    let order = Order::layer(-1);
+    canvas.set_clip(Some(clip_of(rect)));
+
+    let a_pt = editor.nav_test.snapped_start.or(editor.nav_test.start);
+    let b_pt = editor.nav_test.snapped_goal.or(editor.nav_test.goal);
+    let reached = (editor.nav_test.status == engine_nav::PathStatus::Partial)
+        .then_some(editor.nav_test.reached_end)
+        .flatten();
+    let hovered = editor.nav_test.hovered;
+    let dragging = editor.nav_test.dragging;
+
+    let draw_pin = |editor: &mut Editor,
+                    canvas: &mut Canvas,
+                    world: Vec3,
+                    tag: &str,
+                    color: Vec4,
+                    lit: bool| {
+        if let Some(at) = view.screen(world + Vec3::Y * 0.85) {
+            let r = (if lit { 11.0 } else { 9.0 }) * scale;
+            canvas.draw(
+                &Quad::circle(at, r + 1.5 * scale)
+                    .color(Vec4::new(0.06, 0.06, 0.08, 0.92))
+                    .order(order),
+            );
+            canvas.draw(&Quad::circle(at, r).color(color).order(order));
+            editor.text.draw_centered(
+                canvas,
+                glyphs,
+                tag,
+                11.0 * scale,
+                at,
+                Vec4::new(0.05, 0.05, 0.08, 1.0),
+                order,
+            );
+        }
+    };
+
+    if let Some(a) = a_pt {
+        let lit = hovered == Some(0) || dragging == Some(0);
+        draw_pin(
+            editor,
+            canvas,
+            a,
+            "A",
+            Vec4::new(0.22, 0.92, 0.55, 1.0),
+            lit,
+        );
+    }
+    if let Some(b) = b_pt {
+        let lit = hovered == Some(1) || dragging == Some(1);
+        draw_pin(editor, canvas, b, "B", Vec4::new(0.25, 0.78, 1.0, 1.0), lit);
+    }
+    if let Some(end) = reached {
+        draw_pin(
+            editor,
+            canvas,
+            end,
+            "!",
+            Vec4::new(1.0, 0.65, 0.15, 1.0),
+            false,
+        );
+    }
+
+    if !editor.nav_test.hud.is_empty() {
+        let [x, y, w, _] = rect.map(|v| v as f32);
+        let at = Vec2::new(x + w * 0.5, y + 22.0 * scale);
+        let hud = core::mem::take(&mut editor.nav_test.hud);
+        label(&mut editor.text, glyphs, canvas, at, &hud, scale);
+        editor.nav_test.hud = hud;
     }
     canvas.set_clip(None);
 }
@@ -34440,7 +35012,7 @@ fn baked_models(world: &World, group: Entity, files: &[AssetId]) -> Vec<Entity> 
         .collect()
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct NavBakeKey {
     doc: u32,
     head: u64,
@@ -34450,15 +35022,176 @@ struct NavBakeKey {
     settings: engine_nav::BakeSettings,
 }
 
-/// A navigation mesh baked in the background: its edges (ends, a boundary or not), how
-/// many tiles, from how many triangles, in how long.
+/// A navigation mesh baked in the background: retained [`engine_nav::NavMesh`] for
+/// interactive Test Path, pre-compressed [`engine_assets::navigation::PreparedSceneNavigation`]
+/// for off-UI-thread disk writing after UI freshness validation, polygon edges, draw lines,
+/// counts, and elapsed bake time.
 #[derive(Debug)]
 struct NavBaked {
+    generation: u64,
+    key: NavBakeKey,
+    explicit_save: bool,
+    prepared: Option<engine_assets::navigation::PreparedSceneNavigation>,
+    mesh: engine_nav::NavMesh,
     edges: Vec<(Vec3, Vec3, bool)>,
+    lines: [Vec<[Vec3; 2]>; 2],
     tiles: usize,
+    polygons: usize,
     triangles: usize,
     ms: f64,
-    saved: Result<(), String>,
+}
+
+struct NavWriteRequest {
+    generation: u64,
+    scene: PathBuf,
+    prepared: engine_assets::navigation::PreparedSceneNavigation,
+    tiles: usize,
+    polygons: usize,
+    triangles: usize,
+    ms: f64,
+}
+
+enum NavWriteOutcome {
+    Saved { bytes: u64 },
+    SkippedSceneChanged,
+    Superseded,
+    Error(String),
+}
+
+struct NavWriteDone {
+    generation: u64,
+    tiles: usize,
+    polygons: usize,
+    triangles: usize,
+    ms: f64,
+    outcome: NavWriteOutcome,
+}
+
+/// Dedicated single-threaded background writer for `<scene>.navmesh` sidecars: keeps
+/// serialization/compression (already done on the bake worker), scene-hash checks, `sync_all`,
+/// and atomic rename off the UI thread while preventing concurrent writes and aborting stale
+/// generations right before atomic commit.
+struct NavDiskWriter {
+    latest_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    tx: Option<std::sync::mpsc::Sender<NavWriteRequest>>,
+    rx: Option<std::sync::mpsc::Receiver<NavWriteDone>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    pending_gen: Option<u64>,
+}
+
+impl NavDiskWriter {
+    fn new() -> Self {
+        Self {
+            latest_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            tx: None,
+            rx: None,
+            handle: None,
+            pending_gen: None,
+        }
+    }
+
+    fn advance_gen(&mut self, generation: u64) {
+        self.latest_gen
+            .store(generation, std::sync::atomic::Ordering::Release);
+        if self.pending_gen.is_some_and(|g| g != generation) {
+            self.pending_gen = None;
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending_gen.is_some()
+    }
+
+    fn ensure_started(&mut self) -> Result<(), String> {
+        if self.tx.is_some() {
+            return Ok(());
+        }
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<NavWriteRequest>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<NavWriteDone>();
+        let latest_gen = std::sync::Arc::clone(&self.latest_gen);
+        let handle = std::thread::Builder::new()
+            .name(String::from("ofelia-navigation-writer"))
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let is_current =
+                        || latest_gen.load(std::sync::atomic::Ordering::Acquire) == req.generation;
+                    let outcome = if !is_current() {
+                        NavWriteOutcome::Superseded
+                    } else {
+                        match engine_assets::navigation::write_prepared_scene_navigation_if(
+                            &req.scene,
+                            &req.prepared,
+                            is_current,
+                        ) {
+                            Ok(Some(stats)) => NavWriteOutcome::Saved {
+                                bytes: stats.file_bytes,
+                            },
+                            Ok(None) => {
+                                if is_current() {
+                                    NavWriteOutcome::SkippedSceneChanged
+                                } else {
+                                    NavWriteOutcome::Superseded
+                                }
+                            }
+                            Err(error) => NavWriteOutcome::Error(error.to_string()),
+                        }
+                    };
+                    let _ = done_tx.send(NavWriteDone {
+                        generation: req.generation,
+                        tiles: req.tiles,
+                        polygons: req.polygons,
+                        triangles: req.triangles,
+                        ms: req.ms,
+                        outcome,
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.tx = Some(req_tx);
+        self.rx = Some(done_rx);
+        self.handle = Some(handle);
+        Ok(())
+    }
+
+    fn enqueue(&mut self, req: NavWriteRequest) -> Result<(), String> {
+        self.ensure_started()?;
+        let generation = req.generation;
+        if let Some(tx) = &self.tx {
+            tx.send(req).map_err(|e| e.to_string())?;
+            self.pending_gen = Some(generation);
+            Ok(())
+        } else {
+            Err(String::from("navigation writer unavailable"))
+        }
+    }
+
+    fn poll(&mut self) -> Option<NavWriteDone> {
+        let rx = self.rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(done) => {
+                if self.pending_gen == Some(done.generation) {
+                    self.pending_gen = None;
+                }
+                Some(done)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.tx = None;
+                self.rx = None;
+                self.pending_gen = None;
+                None
+            }
+        }
+    }
+}
+
+impl Drop for NavDiskWriter {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// How long the brushes stay as they are before their navigation is baked again.
@@ -35010,6 +35743,26 @@ impl Overlay for EditorOverlay {
                             color: [0.35, 1.0, 0.45, 0.3],
                             hidden: 0.1,
                         },
+                        // Interactive Navigation Test Path lines, markers, and partial gaps (E14.2).
+                        LineBatch {
+                            lines: &editor.nav_test.path_lines,
+                            color: if editor.nav_test.status == engine_nav::PathStatus::Partial {
+                                [1.0, 0.72, 0.18, 1.0]
+                            } else {
+                                [0.18, 0.92, 1.0, 1.0]
+                            },
+                            hidden: 0.4,
+                        },
+                        LineBatch {
+                            lines: &editor.nav_test.gap_lines,
+                            color: [1.0, 0.42, 0.22, 0.95],
+                            hidden: 0.35,
+                        },
+                        LineBatch {
+                            lines: &editor.nav_test.marker_lines,
+                            color: [1.0, 0.95, 0.35, 1.0],
+                            hidden: 0.45,
+                        },
                         // The characters' skeletons, in front of their meshes (E12-1c).
                         LineBatch {
                             lines: other_bones,
@@ -35054,6 +35807,44 @@ impl Overlay for EditorOverlay {
                         outline_2d(1),
                         outline_2d(2),
                         outline_2d(3),
+                    ];
+                    self.line_lists.add_passes(
+                        pass.fg,
+                        pass.ring,
+                        pass.bindless,
+                        &wire_view(Some(view.frame.depth)),
+                        &batches,
+                    );
+                } else if editor.show_nav {
+                    // Play-mode View -> Navigation debug overlay (E14.2): navmesh edges plus
+                    // recent bounded query ring entries (0 cost when View -> Navigation is off).
+                    let [boundary, inner] = &editor.nav_lines;
+                    let batches = [
+                        LineBatch {
+                            lines: boundary,
+                            color: [0.35, 1.0, 0.45, 0.9],
+                            hidden: 0.25,
+                        },
+                        LineBatch {
+                            lines: inner,
+                            color: [0.35, 1.0, 0.45, 0.3],
+                            hidden: 0.1,
+                        },
+                        LineBatch {
+                            lines: &editor.nav_test.play_complete_lines,
+                            color: [0.18, 0.92, 1.0, 1.0],
+                            hidden: 0.4,
+                        },
+                        LineBatch {
+                            lines: &editor.nav_test.play_partial_lines,
+                            color: [1.0, 0.72, 0.18, 1.0],
+                            hidden: 0.4,
+                        },
+                        LineBatch {
+                            lines: &editor.nav_test.play_ray_lines,
+                            color: [1.0, 0.35, 0.85, 0.95],
+                            hidden: 0.4,
+                        },
                     ];
                     self.line_lists.add_passes(
                         pass.fg,
@@ -35140,6 +35931,9 @@ impl Overlay for EditorOverlay {
                 draw_joints(editor, rect, &self.glyphs, &mut self.canvas);
                 if editor.draw.is_some() {
                     draw_drawing(editor, rect, &self.glyphs, &mut self.canvas);
+                }
+                if editor.nav_test.active || editor.nav_test.has_points() {
+                    draw_nav_test(editor, rect, &self.glyphs, &mut self.canvas);
                 }
             }
             if let Some(b) = &editor.box_drag

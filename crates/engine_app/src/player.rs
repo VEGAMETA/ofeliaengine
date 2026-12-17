@@ -2579,6 +2579,35 @@ impl Player {
         }
     }
 
+    /// Enables or disables Play-mode navigation query debug recording (bounded ring buffer).
+    /// When disabled, navigation queries perform zero copies and zero allocations.
+    pub fn set_nav_debug(&mut self, enabled: bool) {
+        if enabled {
+            if let Some(log) = self.runtime.world.resource_mut::<crate::NavDebugLog>() {
+                log.set_enabled(true);
+            } else {
+                let mut log = crate::NavDebugLog::default();
+                log.set_enabled(true);
+                self.runtime.world.insert_resource(log);
+            }
+        } else if let Some(log) = self.runtime.world.resource_mut::<crate::NavDebugLog>() {
+            log.set_enabled(false);
+        }
+    }
+
+    /// Clears recorded navigation debug entries while keeping the ring allocation.
+    pub fn clear_nav_debug(&mut self) {
+        if let Some(log) = self.runtime.world.resource_mut::<crate::NavDebugLog>() {
+            log.clear();
+        }
+    }
+
+    /// Reads the Play-mode navigation query debug ring, if created.
+    #[must_use]
+    pub fn nav_debug(&self) -> Option<&crate::NavDebugLog> {
+        self.runtime.world.resource::<crate::NavDebugLog>()
+    }
+
     fn install_navigation(
         &mut self,
         data: Option<engine_nav::NavMeshData>,

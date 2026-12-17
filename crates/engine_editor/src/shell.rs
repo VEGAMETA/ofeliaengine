@@ -2713,7 +2713,7 @@ fn project_navigation(
     p: &Palette,
     request: &mut crate::project_input::Edits,
 ) {
-    use crate::navigation::Edit;
+    use crate::navigation::{ADVANCED_FIELDS, AGENT_FIELDS, Edit};
     use crate::project_input::Edit::Navigation;
 
     ui.container(
@@ -2731,23 +2731,58 @@ fn project_navigation(
             if !page.error.is_empty() {
                 text(ui, "navigation error", &page.error, TEXT, p.warning);
             }
-            if project_button(ui, "auto bake", "Auto Bake", page.agent.enabled, p) {
-                request.button = Some(Navigation(Edit::Enable));
+            if !page.summary.is_empty() {
+                text(ui, "navigation status", &page.summary, TEXT, p.text_dim);
             }
-            for (index, (label, unit)) in [
-                ("Agent height", "m"),
-                ("Agent radius", "m"),
-                ("Step height", "m"),
-                ("Slope limit", "degrees"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ui.row(
+                "navigation actions",
+                Style {
+                    size: [Size::Grow(1.0), Size::Fit],
+                    gap: 6.0,
+                    align_cross: Align::Center,
+                    ..Style::default()
+                },
+                |ui| {
+                    if project_button(ui, "auto bake", "Auto Bake", page.agent.enabled, p) {
+                        request.button = Some(Navigation(Edit::Enable));
+                    }
+                    if project_button(ui, "bake scene", "Bake Scene", false, p) {
+                        request.button = Some(Navigation(Edit::BakeScene));
+                    }
+                    if project_button(
+                        ui,
+                        "reset nav defaults",
+                        "Reset Defaults",
+                        page.agent.has_custom_params(),
+                        p,
+                    ) {
+                        request.button = Some(Navigation(Edit::ResetDefaults));
+                    }
+                },
+            );
+            for &(index, label, unit) in AGENT_FIELDS {
                 ui.push_id(index as u64);
                 if project_field(ui, "agent", label, &page.fields[index], unit, p) {
                     request.field = Some(Navigation(Edit::Field(index)));
                 }
                 ui.pop_id();
+            }
+            let adv_label = if page.advanced_open {
+                "▾ Advanced (Recast)"
+            } else {
+                "▸ Advanced (Recast)"
+            };
+            if project_button(ui, "nav advanced toggle", adv_label, page.advanced_open, p) {
+                request.button = Some(Navigation(Edit::ToggleAdvanced));
+            }
+            if page.advanced_open {
+                for &(index, label, unit) in ADVANCED_FIELDS {
+                    ui.push_id(index as u64);
+                    if project_field(ui, "recast", label, &page.fields[index], unit, p) {
+                        request.field = Some(Navigation(Edit::Field(index)));
+                    }
+                    ui.pop_id();
+                }
             }
         },
     );

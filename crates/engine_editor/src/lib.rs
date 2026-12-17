@@ -38,6 +38,7 @@ mod lighting;
 mod marked;
 mod material;
 mod mixer;
+mod nav_test;
 mod navigation;
 mod node_functions;
 mod outline;

@@ -165,6 +165,48 @@ fn scene_hash_matches(scene: &Path, hash: u64) -> Result<bool, PackError> {
     }
 }
 
+/// Pre-serialized and zstd-compressed scene navigation payload ready to write to disk on a
+/// background thread without blocking the UI thread.
+#[derive(Debug, Clone)]
+pub struct PreparedSceneNavigation {
+    source_hash: u64,
+    entry: PreparedEntry,
+}
+
+/// Serializes and compresses `mesh` for `source_hash` (the `state_hash64` of the saved scene
+/// bytes). Run this on a worker thread, then commit with
+/// [`write_prepared_scene_navigation_if`] after validating freshness.
+pub fn prepare_scene_navigation(source_hash: u64, mesh: &NavMeshData) -> PreparedSceneNavigation {
+    engine_profiler::zone!("assets::prepare_scene_navigation");
+    let (mut meta, data) = nav_entry(mesh);
+    meta[1] = source_hash as u32;
+    meta[2] = (source_hash >> 32) as u32;
+    let entry = PreparedEntry::new(EntryKind::NavMesh, meta, &data, 3, DEFAULT_CHUNK_SHIFT);
+    PreparedSceneNavigation { source_hash, entry }
+}
+
+/// Writes a [`PreparedSceneNavigation`] to `<scene>.navmesh` only if `should_commit()` and
+/// the on-disk scene hash both still match right before creating the temp file and again right
+/// before atomically replacing the destination.
+///
+/// # Errors
+///
+/// The file system refuses the read or write.
+pub fn write_prepared_scene_navigation_if(
+    scene: &Path,
+    prepared: &PreparedSceneNavigation,
+    mut should_commit: impl FnMut() -> bool,
+) -> Result<Option<PackStats>, PackError> {
+    engine_profiler::zone!("assets::write_scene_navigation");
+    if !should_commit() || !scene_hash_matches(scene, prepared.source_hash)? {
+        return Ok(None);
+    }
+    let path = scene_navigation_path(scene);
+    let mut writer = PackWriter::create(&path, DEFAULT_CHUNK_SHIFT)?;
+    writer.add(&prepared.entry)?;
+    writer.finish_if(|| Ok(should_commit() && scene_hash_matches(scene, prepared.source_hash)?))
+}
+
 /// Saves the mesh baked for `source_hash`, the `state_hash64` of the saved scene bytes.
 /// Returns `None` if the scene changed before the mesh could be saved. The pack writer
 /// replaces the previous file once the new one is complete.
@@ -177,18 +219,54 @@ pub fn write_scene_navigation(
     source_hash: u64,
     mesh: &NavMeshData,
 ) -> Result<Option<PackStats>, PackError> {
-    engine_profiler::zone!("assets::write_scene_navigation");
-    if !scene_hash_matches(scene, source_hash)? {
-        return Ok(None);
-    }
+    let prepared = prepare_scene_navigation(source_hash, mesh);
+    write_prepared_scene_navigation_if(scene, &prepared, || true)
+}
+
+/// On-disk metadata for a scene's adjacent `<scene>.navmesh` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SceneNavStatus {
+    /// Whether the `.navmesh` sidecar exists on disk.
+    pub exists: bool,
+    /// Whether the sidecar's recorded scene content hash matches the saved scene bytes.
+    /// Note: this does not prove that project navigation settings or external model colliders
+    /// are unchanged since the sidecar was baked.
+    pub hash_matches: bool,
+    /// Size of the `.navmesh` file on disk in bytes.
+    pub bytes: u64,
+    /// Tile count recorded in the navigation entry header.
+    pub tiles: usize,
+}
+
+/// Inspects a scene's adjacent `<scene>.navmesh` header without decompressing its tiles.
+///
+/// # Errors
+///
+/// The file exists on disk but cannot be opened, is damaged, or contains no navigation entry.
+pub fn scene_navigation_status(scene: &Path) -> Result<SceneNavStatus, PackError> {
     let path = scene_navigation_path(scene);
-    let (mut meta, data) = nav_entry(mesh);
-    meta[1] = source_hash as u32;
-    meta[2] = (source_hash >> 32) as u32;
-    let entry = PreparedEntry::new(EntryKind::NavMesh, meta, &data, 3, DEFAULT_CHUNK_SHIFT);
-    let mut writer = PackWriter::create(&path, DEFAULT_CHUNK_SHIFT)?;
-    writer.add(&entry)?;
-    writer.finish().map(Some)
+    let bytes = match std::fs::metadata(&path) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SceneNavStatus::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let pack = Pack::open(&path)?;
+    let [entry] = pack.entries() else {
+        return Err(invalid("a scene navigation file must contain one entry"));
+    };
+    if entry.kind() != EntryKind::NavMesh {
+        return Err(invalid("the scene's navigation file has no mesh"));
+    }
+    let source_hash = u64::from(entry.meta[1]) | (u64::from(entry.meta[2]) << 32);
+    let hash_matches = scene_hash_matches(scene, source_hash)?;
+    Ok(SceneNavStatus {
+        exists: true,
+        hash_matches,
+        bytes,
+        tiles: entry.meta[0] as usize,
+    })
 }
 
 /// Reads the scene's baked navigation mesh if it exists for the current scene bytes.
@@ -481,5 +559,69 @@ mod tests {
         ] {
             assert!(cook(settings).0.navigation.is_none());
         }
+    }
+
+    #[test]
+    fn prepared_scene_navigation_aborts_before_rename_when_superseded() {
+        let dir =
+            std::env::temp_dir().join(format!("ofelia-nav-prepared-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = dir.join("level.scene");
+        let scene_bytes = b"[scene version=4]\n";
+        std::fs::write(&scene, scene_bytes).unwrap();
+        let source_hash = state_hash64(scene_bytes);
+        let data = NavMeshData {
+            origin: [0.0; 3],
+            tile_width: 12.0,
+            tiles: vec![NavTile {
+                x: 0,
+                y: 0,
+                bytes: vec![1, 2, 3, 4],
+            }],
+        };
+        let prepared = prepare_scene_navigation(source_hash, &data);
+        let sidecar = scene_navigation_path(&scene);
+        let mut tmp = sidecar.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+
+        // First commit succeeds.
+        let stats = write_prepared_scene_navigation_if(&scene, &prepared, || true)
+            .unwrap()
+            .expect("initial write must commit");
+        assert!(stats.file_bytes > 0);
+        let original = std::fs::read(&sidecar).unwrap();
+
+        // Simulate a newer generation superseding the write right before atomic rename:
+        // first check returns true (enters writer), second check returns false (aborts).
+        let other = NavMeshData {
+            origin: [1.0; 3],
+            tile_width: 12.0,
+            tiles: vec![NavTile {
+                x: 1,
+                y: 2,
+                bytes: vec![9, 9, 9, 9],
+            }],
+        };
+        let other_prepared = prepare_scene_navigation(source_hash, &other);
+        let mut calls = 0u32;
+        let aborted = write_prepared_scene_navigation_if(&scene, &other_prepared, || {
+            calls += 1;
+            calls == 1
+        })
+        .unwrap();
+        assert!(
+            aborted.is_none(),
+            "superseded write must abort before rename"
+        );
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            original,
+            "aborted write must leave existing .navmesh untouched"
+        );
+        assert!(!tmp.exists(), "aborted write must remove its .tmp file");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

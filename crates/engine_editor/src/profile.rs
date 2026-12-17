@@ -43,7 +43,7 @@ pub(crate) const BUDGET_120_MS: f32 = 1000.0 / 120.0;
 /// Exact byte size of the pre-allocated 240-frame ring buffer.
 pub const RING_BYTES: usize = core::mem::size_of::<[FrameSnapshot; FRAMES]>();
 
-/// One rendered key/value row owned by [`ProfilerText`] and reused across frames without
+/// One row of the profiler panel, reused across frames without
 /// reallocating its [`String`] buffers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProfilerRow {
