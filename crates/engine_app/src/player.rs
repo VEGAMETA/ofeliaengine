@@ -666,6 +666,18 @@ pub struct Player {
     sprites: crate::sprites::Sprites,
     /// Active 2D lights and shadow occluders extracted for orthographic views (ADR 0125 E13-6).
     lights2d: crate::lights2d::Lights2d,
+    /// RAII guard unregistering the frame thread from `jobs` on drop or early `Player::new`
+    /// failure (MT-2).
+    _main_thread_jobs: MainThreadJobGuard,
+}
+
+/// Detaches the creating thread from the player's foreground job pool on drop.
+struct MainThreadJobGuard(Arc<ThreadPool>);
+
+impl Drop for MainThreadJobGuard {
+    fn drop(&mut self) {
+        self.0.unregister_current_thread();
+    }
 }
 
 /// The view in a window of its own (ADR 0107 E3-4: the editor's Play): the scene drawn
@@ -861,11 +873,10 @@ impl Player {
             (None, None)
         };
         let phase = Instant::now();
-        let jobs = Arc::new(
-            ThreadPool::builder()
-                .build()
-                .map_err(AppError::at("the job system"))?,
-        );
+        let (jobs, main_thread_jobs, jobs_note) = build_player_jobs()?;
+        if let Some(note) = jobs_note {
+            startup.notes.push(note);
+        }
         startup.phases.push(("job system", ms(phase)));
         let gpu = gpu
             .join()
@@ -1335,6 +1346,7 @@ impl Player {
             physics_error: None,
             sprites,
             lights2d,
+            _main_thread_jobs: main_thread_jobs,
             assets: assets(settings),
             blockout: crate::Blockout::new(),
             physics2d: None,
@@ -5747,6 +5759,46 @@ pub(crate) fn load_layout(path: &Path) -> crate::MixerFile {
         log::warn!(target: "engine_app::sound", "{e}: the built-in buses play");
         crate::MixerFile::builtin()
     })
+}
+
+/// Builds the player's foreground job pool and registers the frame thread as an external
+/// participant (ADR 0002 / MT-2).
+///
+/// Sizes workers to `avail_physical - 1` (clamped to `1..=(MAX_PARTICIPANTS - 2)`) based on
+/// `CpuTopology::available_for_process()` so foreground threads match available physical
+/// cores (1 registered main thread + `P - 1` workers) without hard affinity or overriding
+/// Windows' default SMT-aware scheduler.
+fn build_player_jobs() -> Result<(Arc<ThreadPool>, MainThreadJobGuard, Option<String>), AppError> {
+    const EXTERNAL_SLOTS: usize = 2;
+    let max_workers = ThreadPool::max_participants().saturating_sub(EXTERNAL_SLOTS);
+    let fallback_logical =
+        std::thread::available_parallelism().map_or(2, core::num::NonZeroUsize::get);
+
+    #[cfg(windows)]
+    let (avail_physical, avail_logical) = engine_platform::cpu::CpuTopology::query()
+        .ok()
+        .map(|t| t.available_for_process())
+        .map_or((fallback_logical.max(1), fallback_logical.max(1)), |t| {
+            (t.physical_cores(None).max(1), t.sets().len().max(1))
+        });
+    #[cfg(not(windows))]
+    let (avail_physical, avail_logical) = (fallback_logical.max(1), fallback_logical.max(1));
+
+    let workers = avail_physical.saturating_sub(1).clamp(1, max_workers);
+    let jobs = Arc::new(
+        ThreadPool::builder()
+            .workers(workers)
+            .external_participants(EXTERNAL_SLOTS)
+            .build()
+            .map_err(AppError::at("the job system"))?,
+    );
+    let _ = jobs.register_current_thread();
+    let guard = MainThreadJobGuard(Arc::clone(&jobs));
+    let note = Some(format!(
+        "job pool: {workers} workers (P={avail_physical}, L={avail_logical}), \
+         main thread registered, default OS scheduling"
+    ));
+    Ok((jobs, guard, note))
 }
 
 #[cfg(test)]
