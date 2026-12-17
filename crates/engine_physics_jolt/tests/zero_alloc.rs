@@ -168,4 +168,36 @@ fn steady_state_physics_does_not_allocate() {
         w.stats().bodies,
         snapshot.len()
     );
+
+    // Multithreaded steps routed through `engine_core::jobs::ThreadPool` (`set_jobs`, MT-6):
+    // zero Rust heap allocations once warmed up.
+    let pool = std::sync::Arc::new(
+        engine_core::jobs::ThreadPool::builder()
+            .workers(3)
+            .build()
+            .unwrap(),
+    );
+    pool.register_current_thread().unwrap();
+    let mut mt = JoltBackend::new(&PhysicsSettings {
+        threads: 3,
+        single_thread_below: 0,
+        ..PhysicsSettings::default()
+    })
+    .unwrap();
+    mt.set_jobs(Some(std::sync::Arc::clone(&pool)));
+    scenes::pile(&mut mt, 512).unwrap();
+    // Warm-up: let the pile land and collide so `events` reaches steady-state capacity.
+    for _ in 0..150 {
+        mt.step(DT, 1).unwrap();
+    }
+    assert_eq!(mt.stats().step_threads, 4);
+    let (rust_mt, _) = allocations(|| {
+        for _ in 0..60 {
+            mt.step(DT, 1).unwrap();
+        }
+    });
+    println!("60 multithreaded set_jobs steps (512 bodies): {rust_mt} Rust allocations");
+    assert_eq!(rust_mt, 0, "multithreaded set_jobs steps allocate in Rust");
+    drop(mt);
+    pool.unregister_current_thread();
 }
