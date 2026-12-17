@@ -24,6 +24,14 @@
 /// Whether profiling support is compiled in.
 pub const ENABLED: bool = cfg!(feature = "tracy-base");
 
+/// Whether profiling was built in on-demand mode (`tracy-ondemand`): collects only while a
+/// profiler is attached. Full [`ENABLED`] without `ON_DEMAND` captures from process start
+/// and keeps script fiber zones balanced across debugger stops.
+pub const ON_DEMAND: bool = cfg!(feature = "tracy-ondemand");
+
+/// Tracy profiler GUI version matching the bundled `tracy-client` protocol.
+pub const TRACY_VERSION: &str = "0.14.1";
+
 #[doc(hidden)]
 pub mod __private {
     #[cfg(feature = "tracy-base")]
@@ -131,6 +139,11 @@ mod fiber_zones {
 /// A fiber's job starts or goes on (ADR 0119): the zones it had open are opened again,
 /// and those it opens are noted until [`leave_fiber`]. Nothing without the `tracy`
 /// feature.
+///
+/// Note: in `tracy-ondemand` mode (`ON_DEMAND == true`), Tracy's C API does not expose the
+/// connection state needed to close/reopen fiber zones across debugger stops, so fiber
+/// zones are left as-is there. Use full `engine_profiler/tracy` (`cargo profiling`) for
+/// exact fiber-zone diagnostics across script debugger pauses.
 #[inline]
 pub fn enter_fiber() {
     #[cfg(feature = "tracy-base")]

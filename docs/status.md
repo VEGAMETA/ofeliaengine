@@ -4,9 +4,22 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-12-16.
+Last updated: 2026-12-17.
 
-## 0. Now (2026-12-16)
+## 0. Now (2026-12-17)
+
+- **Built-in Profiler & "Open in Tracy" (E14.1, ADRs 0003 and 0107, PRs #550–#552 + Tracy PR).**
+  240-frame fixed ring buffer (`343,680 B` / `335.6 KiB`) with exact `FrameReport.number`
+  GPU readback binding, per-viewport GPU scopes (`SYSTEM_SCOPE_BIT` disjoint from
+  `ViewportId::raw()`), `[async]` pass tags, `gpu_frame_time()`, 3D & 2D `PhysicsStats`,
+  opt-in lock-free audio DSP profiling (per-bus own vs effects time, slot-generation safe,
+  `+1.3 µs` p50 / `+1.4 µs` p99 on 128 voices / 9 buses / 26 effects, 0 underruns), Pause /
+  Resume, clickable 240-frame history with 60/120 Hz lines, 5 sub-tabs (`All`, `GPU`,
+  `Physics`, `Audio`, `Scripts`), overflow counters, and "Open in Tracy" (direct launch in
+  Tracy builds or background `profiling` + `tracy-ondemand` rebuild, session save, and
+  seamless handover in standard builds). Zero steady-state allocations closed and open on
+  both RTX 4060 Ti (`0.130` → `0.165 ms/frame`, cold start `0.46 s`) and Radeon 2-CU
+  (cold start `0.47 s`).
 
 - **2D lighting — scenes, editor, build and Luau (#539, #541, ADR 0125, E13-6 Stage 1 + Stage 2).**
   Opt-in 2D lights (`Light2d` `Pod` component: point, spot, directional, ambient; hard and
@@ -1887,8 +1900,8 @@ Left in the core: recording on the job system.
   - `#548` (`perf/local-shadow-invalidate`): lazy chunk unions and early-out in `ShadowCache::invalidate` (−14.8 µs RTX 20k, −18.2 µs Radeon 20k).
   - Bloom stays at 11 separate passes (Codex 4A); compile-time compute-pass merging deferred.
 - **Next priority — E14 remaining tools (Codex-approved order):**
-  1. Built-in profiler and Open in Tracy
-  2. Navigation tools
+  1. ~~Built-in profiler and Open in Tracy~~ *(E14.1 done, PRs #550–#552 + `feat/profiler-tracy` awaiting merge)*
+  2. **Navigation tools** *(next)*
   3. Physics joints and constraints
   4. Lighting and GI
   5. Camera and post-processing

@@ -2503,3 +2503,63 @@ scenarios) still asked of E11-4 after E11-4b.
   one step) and one onto the floor (a new `hum` at the surface point, selected); then
   drops into the tree (a plain source, `hum 2`), onto a row (its sound replaced), from
   outside the sounds folder (refused), and undo taking each back.
+
+## As built (E14.1, 2026-12-17): built-in profiler and "Open in Tracy"
+
+Expanded E6-5's 120-frame live strip into the full E14 profiler panel and "Open in Tracy"
+workflow (Codex decisions 1A + 2A + 3A, also recorded in ADR 0003).
+
+- **GPU scopes, frame binding, and 3D/2D physics (`engine_render`, `engine_physics2d`,
+  `engine_app`):**
+  - `RenderGraph` retains per-slot `Frame::number` (`gpu_times_frame()`) and scope label
+    tables (`gpu_scope_label(id)`), reusing internal buffers with zero steady-state
+    allocations. System scopes (`Main View`, `Game Window`, `Previews`, `UI / Overlay`)
+    use `SYSTEM_SCOPE_BIT = 1 << 31`, disjoint from `ViewportId::raw()` whose generation
+    clears bit 31.
+  - `FrameReport` exposes `physics3d` and `physics2d` (`Physics3dStats`, `Physics2dStats`)
+    as `simulate` sub-stages summed across all fixed ticks of a frame.
+- **Opt-in lock-free audio DSP profiling (`engine_audio`, `engine_app`):**
+  - Enabled only while the Profiler tab is visible (`Audio::set_profiling`,
+    `Player::set_audio_profiling`). Double-buffered pre-allocated `DspBank`s with a
+    `SeqCst` `active_bank` + `audio_epoch` handshake: zero locks, zero waits, zero
+    allocations on the audio thread, and zero timer reads while disabled.
+  - Counts processed sub-blocks separately from audio frames, separates bus `own_ns` from
+    `effects_ns` (no double counting), and tags per-effect timings with slot generation
+    so slot reuse (including future VST3 plugins) never mixes generations.
+  - Measured (`cargo bench -p engine_audio --bench mixer`, 256-frame block = 5,333 µs
+    budget, 128 voices / 9 buses / 26 effects / 8 sends / sidechain / limiter):
+    `p50 72.8 → 74.1 µs` (`+1.3 µs`), `p99 86.8 → 88.2 µs` (`+1.4 µs`, +0.03% of budget),
+    0 underruns.
+- **Interactive 240-frame Profiler panel (`engine_editor::profile`, `shell.rs`, `paint.rs`):**
+  - Fixed-size 240-frame `Copy` ring buffer (`PROFILER_RING_BYTES = 343,680` bytes /
+    `335.6 KiB`). GPU readbacks bind to the exact `FrameReport.number` instead of shifting
+    by readback latency; async-compute passes are tagged `[async]` and overall GPU time
+    uses `gpu_frame_time()`.
+  - Pause / Resume, clickable 240-frame bar chart with 60 Hz (16.7 ms) and 120 Hz
+    (8.3 ms) budget reference lines, frame inspection, 5 sub-tabs (`All`, `GPU`,
+    `Physics`, `Audio`, `Scripts`), clickable GPU viewport filter, explicit interval
+    labels for 500 ms audio/Luau windows, and overflow indicators (`+N omitted`).
+  - Zero steady-state allocations (`profiler_zero_alloc`) both closed and open across all
+    5 tabs, using pre-allocated `ProfilerText` buffers, `LAYOUT_ROOM = 64`, and a
+    `SPARE_ALLOC = SPARE_LOW / 2` hysteresis band in `LayoutCache::end_frame`.
+- **"Open in Tracy" (`engine_editor::tracy`, `engine_profiler`):**
+  - Standard editor builds stay Tracy-free. In Tracy builds (`engine_profiler::ENABLED`),
+    clicking **Open in Tracy** (`profiler.open_tracy`) launches `tracy-profiler.exe -a
+    127.0.0.1` (resolved via `TRACY_PROFILER`, `target/tools/`, `PATH`) and shows live
+    connection status.
+  - In standard builds, spawns a background `--profile profiling --features
+    ...engine_profiler/tracy-ondemand` build (supporting both Rust game crates and
+    standalone editor projects), copies the executable into `.ofelia/run/`, saves the
+    session, hands over with `ENGINE_EDITOR_OPEN_TRACY=1`, and auto-connects on startup.
+    Build or handover failures preserve the running session.
+  - Documents the `fiber_zones` no-op limitation under `tracy-ondemand` in `engine_profiler`,
+    ADR 0003, and `docs/dev-guide/profiling.md`.
+- **Measured (ref-1, release, 2026-12-17):**
+  - Cold start (`editor.exe --frames 1`, empty project, median of 3): **0.46 s** on RTX 4060
+    Ti (120 frames: 0.99 s total), **0.47 s** on Radeon 2-CU (120 frames: 1.02 s total) —
+    well within the ≤ 2 s budget.
+  - Steady-state Profiler panel (`profiler_zero_alloc --release`, 120 frames):
+    - RTX 4060 Ti: **0 allocs** closed (`0.130 ms/frame`), **0 allocs** open across all 5
+      tabs (`0.165 ms/frame`, `+35 µs/frame`).
+    - Radeon 2-CU: **0 allocs** closed (`1.228 ms/frame`), **0 allocs** open across all 5
+      tabs (`0.699 ms/frame`, smaller 3D viewport while the bottom dock is open).

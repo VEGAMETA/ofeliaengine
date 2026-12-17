@@ -22,6 +22,22 @@ and Tracy enabled. Normal `dev`, `release` and `shipping` builds contain no prof
 
 ## 3. Profile
 
+### From the editor ("Open in Tracy")
+
+Open the **Profiler** tab in the editor (`View: Profiler`) and click **Open in Tracy** (or
+run `Profiler: Open in Tracy` from the command palette):
+
+- In a Tracy-enabled build (`engine_profiler/tracy` or `engine_profiler/tracy-ondemand`),
+  the editor launches `tracy-profiler.exe -a 127.0.0.1` and displays connection status.
+- In a standard (Tracy-free) editor build, the editor builds a `profiling` binary with
+  `engine_profiler/tracy-ondemand` in the background (for both Rust game projects and
+  standalone editor projects), saves your session, restarts seamlessly into it, and opens
+  Tracy automatically. On build error your current session stays untouched.
+- The editor looks for `tracy-profiler.exe` (v0.14.1) in `TRACY_PROFILER` (file or
+  directory), `<root>/target/tools/`, and `PATH`.
+
+### Manually from the command line
+
 1. Start your game (or the editor) from the `profiling` build.
 2. Start `tracy-profiler.exe` and connect to `localhost`. The game records from process
    start, so you can connect after launch and still see start-up.
@@ -68,7 +84,7 @@ fn update_enemies(enemies: &mut [Enemy]) {
 | Feature | When to use it |
 |---|---|
 | `engine_profiler/tracy` (default for `cargo profiling`) | Normal profiling sessions. Accepts connections from this machine only. |
-| `engine_profiler/tracy-ondemand` | Long sessions (for example a whole day in the editor) where Tracy is attached only occasionally. Data is collected only while connected, so start-up is not captured. |
+| `engine_profiler/tracy-ondemand` | Long sessions (for example a whole day in the editor, or via "Open in Tracy") where Tracy is attached only occasionally. Data is collected only while connected, so start-up is not captured, and script `fiber_zones` are not closed/reopened across Luau debugger stops (use full `engine_profiler/tracy` for exact startup and debugger-stop fiber traces). |
 | `engine_profiler/tracy-remote` | Profiling a game on another PC (for example a test machine) from yours. The game accepts connections from the network, so use it on trusted networks only. |
 
 Example: `cargo build --profile profiling --features engine_profiler/tracy-ondemand`.

@@ -300,6 +300,13 @@ pub struct ProfilerView<'a> {
     pub scripts_header: &'a str,
     /// Luau scripts per-frame cost rows.
     pub scripts: &'a [ProfilerRow],
+    /// Label of the "Open in Tracy" button (`Open in Tracy`, `Building Tracy…`,
+    /// `Tracy: Connected`).
+    pub tracy_label: &'a str,
+    /// Whether Tracy is currently connected to this editor process.
+    pub tracy_connected: bool,
+    /// Whether a background profiling build with Tracy is currently running.
+    pub tracy_busy: bool,
 }
 
 /// A row of the Tasks panel (ADR 0107 E6-3): background work under way.
@@ -1686,6 +1693,8 @@ pub struct ShellResponse {
     pub profiler_tab: Option<usize>,
     /// A viewport row in the Profiler's GPU tab was clicked (`0` = All viewports).
     pub profiler_viewport: Option<usize>,
+    /// The Profiler's "Open in Tracy" button was clicked.
+    pub profiler_open_tracy: bool,
     /// Play (F5).
     pub play: bool,
     /// Pause (F7).
@@ -6894,6 +6903,44 @@ fn profiler_panel(ui: &mut Ui, view: &ProfilerView<'_>, p: &Palette, out: &mut S
                 }
                 ui.spacer("gap");
                 text(ui, "header", view.header, SMALL, p.text);
+                ui.container(
+                    "tracy gap",
+                    Style {
+                        size: [Size::Fixed(10.0), Size::Fixed(1.0)],
+                        ..Style::default()
+                    },
+                    |_| {},
+                );
+                let tracy_bg = if view.tracy_connected {
+                    p.playing
+                } else if view.tracy_busy {
+                    p.header
+                } else {
+                    p.field
+                };
+                let tracy_fg = if view.tracy_connected {
+                    p.window
+                } else if view.tracy_busy {
+                    p.text_dim
+                } else {
+                    p.text
+                };
+                let tracy_id = ui.container(
+                    "open_tracy",
+                    Style {
+                        padding: [8.0, 2.0, 8.0, 2.0],
+                        radius: 3.0,
+                        background: Some(tracy_bg),
+                        align_cross: Align::Center,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        text(ui, "label", view.tracy_label, SMALL, tracy_fg);
+                    },
+                );
+                if !view.tracy_busy && ui.sense(tracy_id, false).clicked {
+                    out.profiler_open_tracy = true;
+                }
             },
         );
 
