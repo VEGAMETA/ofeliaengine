@@ -20803,29 +20803,21 @@ impl Editor {
         let job_key = key.clone();
         self.nav_key = Some(key);
         self.nav_stats.freshness = NavFreshness::Baking;
-        // Half the cores, at most four: 400 rooms (357 tiles) bake in 0.15 s on four
-        // workers, 0.61 s on one (`engine_nav` tests, ADR 0110).
+        // Share the player's unified `BelowNormal` background CPU pool (`clamp(P / 2, 1, 4)`,
+        // MT-10) so navmesh baking shares one bounded CPU budget with texture compression and
+        // collider cooking instead of spawning an extra Normal-priority worker pool.
         let pool = match &self.nav_pool {
             Some(pool) => std::sync::Arc::clone(pool),
-            None => {
-                let workers =
-                    std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
-                match engine_core::jobs::ThreadPool::builder()
-                    .workers(workers)
-                    .thread_name("ofelia-navigation")
-                    .build()
-                {
-                    Ok(pool) => {
-                        let pool = std::sync::Arc::new(pool);
-                        self.nav_pool = Some(std::sync::Arc::clone(&pool));
-                        pool
-                    }
-                    Err(e) => {
-                        self.say(format!("Navigation not baked: {e}"));
-                        return;
-                    }
+            None => match player.background_jobs() {
+                Ok(pool) => {
+                    self.nav_pool = Some(std::sync::Arc::clone(&pool));
+                    pool
                 }
-            }
+                Err(e) => {
+                    self.say(format!("Navigation not baked: {e}"));
+                    return;
+                }
+            },
         };
         let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
         player
@@ -20835,6 +20827,12 @@ impl Editor {
         let spawned = std::thread::Builder::new()
             .name(String::from("ofelia-navigation-bake"))
             .spawn(move || {
+                #[cfg(windows)]
+                {
+                    let _ = engine_platform::thread::set_current_thread_priority(
+                        engine_platform::thread::ThreadPriority::BelowNormal,
+                    );
+                }
                 let start = Instant::now();
                 for (model, place) in geometry {
                     engine_assets::navigation::append_collider_triangles(
