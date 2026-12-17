@@ -35,11 +35,14 @@ const STALE_FRAMES: u64 = 120;
 /// headers, GPU frame summaries, and row values without reallocating recycled spares).
 const LAYOUT_ROOM: usize = 64;
 /// Layouts out of use kept at hand: below this many, a frame that laid texts out takes back
-/// those long out of use, then those unused this frame and the last, then makes new ones,
-/// so a frame that needs several new texts at once (the numbers of a vector a clip moves
-/// every frame) never runs out halfway, and texts that change every frame make none in
-/// steady state.
+/// those long out of use, then those unused this frame and the last. Only when the spare
+/// pool drops below [`SPARE_ALLOC`] are new layouts allocated up to [`SPARE_LOW`], giving a
+/// hysteresis band so switching tabs or transient per-frame label bursts do not allocate
+/// while last frame's labels wait one frame to be reclaimed.
 const SPARE_LOW: usize = 64;
+/// Hysteresis floor below [`SPARE_LOW`] at which [`LayoutCache::end_frame`] allocates new
+/// spare layouts.
+const SPARE_ALLOC: usize = SPARE_LOW / 2;
 
 /// Fonts, laid-out strings and the glyph atlas of the UI.
 pub struct UiText {
@@ -303,8 +306,10 @@ impl LayoutCache {
                     false
                 });
             }
-            while self.spare.len() < SPARE_LOW {
-                self.spare.push(CachedLayout::with_room());
+            if self.spare.len() < SPARE_ALLOC {
+                while self.spare.len() < SPARE_LOW {
+                    self.spare.push(CachedLayout::with_room());
+                }
             }
         }
         self.missed = false;

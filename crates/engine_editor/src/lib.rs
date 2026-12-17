@@ -62,6 +62,7 @@ mod sprite_masks;
 mod text_highlight;
 mod thumbnails;
 mod tiles;
+mod tracy;
 mod transform;
 mod undo;
 

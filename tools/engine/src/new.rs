@@ -467,6 +467,11 @@ opt-level = 3
 debug = false
 incremental = false
 
+# Release + full debug info for Tracy callstacks and symbol resolution (ADR 0003, E14.1).
+[profile.profiling]
+inherits = "release"
+debug = "full"
+
 # What players get: `cargo build --profile shipping`. It unwinds as every other profile
 # (ADR 0118): Luau's errors are C++ exceptions, and under `abort` one raised through the
 # engine's callbacks would end the game where it stops one script instance.
@@ -606,6 +611,8 @@ mod tests {
         }
         // A shipped game unwinds (ADR 0118): a script's error stops its instance.
         assert!(manifest.contains("[profile.shipping]") && !manifest.contains("panic = \"abort\""));
+        // Profiling profile is available for Tracy ("Open in Tracy", ADR 0003 / E14.1).
+        assert!(manifest.contains("[profile.profiling]"));
         assert!(!manifest.contains('\\'));
         let main = read("src/main.rs");
         assert!(

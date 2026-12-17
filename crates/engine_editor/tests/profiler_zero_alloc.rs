@@ -178,9 +178,11 @@ fn profiler_panel_closed_and_open_allocate_zero_in_steady_state() {
     }
     ALLOCATIONS.store(0, Ordering::Relaxed);
     COUNTING.with(|c| c.set(true));
+    let closed_start = std::time::Instant::now();
     for n in 0..120 {
         step(n, &mut player, &mut game, &mut overlay);
     }
+    let closed_ms = closed_start.elapsed().as_secs_f64() * 1e3 / 120.0;
     COUNTING.with(|c| c.set(false));
     println!(
         "Profiler 240-frame ring buffer footprint: {} bytes ({:.1} KiB)",
@@ -188,7 +190,9 @@ fn profiler_panel_closed_and_open_allocate_zero_in_steady_state() {
         engine_editor::PROFILER_RING_BYTES as f64 / 1024.0
     );
     let closed_allocs = ALLOCATIONS.load(Ordering::Relaxed);
-    println!("{closed_allocs} allocations in 120 frames with Profiler CLOSED");
+    println!(
+        "{closed_allocs} allocations in 120 frames with Profiler CLOSED ({closed_ms:.3} ms/frame)"
+    );
     dump_traces("closed", closed_allocs);
 
     // 2. Profiler OPEN: warm up all 5 sub-tabs so RowBuf & text cache reach steady state.
@@ -207,15 +211,19 @@ fn profiler_panel_closed_and_open_allocate_zero_in_steady_state() {
 
     ALLOCATIONS.store(0, Ordering::Relaxed);
     COUNTING.with(|c| c.set(true));
+    let open_start = std::time::Instant::now();
     for tab in 0..5 {
         game.set_profiler_tab(tab);
         for n in 0..24 {
             step(n, &mut player, &mut game, &mut overlay);
         }
     }
+    let open_ms = open_start.elapsed().as_secs_f64() * 1e3 / 120.0;
     COUNTING.with(|c| c.set(false));
     let open_allocs = ALLOCATIONS.load(Ordering::Relaxed);
-    println!("{open_allocs} allocations in 120 frames with Profiler OPEN (all 5 tabs)");
+    println!(
+        "{open_allocs} allocations in 120 frames with Profiler OPEN (all 5 tabs, {open_ms:.3} ms/frame)"
+    );
     dump_traces("open", open_allocs);
 
     overlay.destroy(&mut player).unwrap();
