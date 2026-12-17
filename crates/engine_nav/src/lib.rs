@@ -118,6 +118,9 @@ mod ffi {
     }
 }
 
+pub mod queue;
+pub use queue::{NavPathQueue, NavPathQueueConfig, PathTicket, PollResult, SubmitError};
+
 /// Default search half-extents (metres) used to snap query points onto the navigation mesh
 /// in the player, Luau scripts, and the editor's Test Path tool.
 pub const DEFAULT_EXTENT: Vec3 = Vec3::new(1.0, 2.0, 1.0);
@@ -409,7 +412,10 @@ const MAX_CORNERS: usize = 256;
 const MAX_SEARCH_NODES: i32 = 4096;
 
 /// Owned immutable `dtNavMesh` (tiles added during construction, read-only thereafter).
+static NEXT_MESH_ID: AtomicU64 = AtomicU64::new(1);
+
 struct RawNavMesh {
+    id: u64,
     raw: *mut ffi::EngineNavMesh,
     tiles: usize,
 }
@@ -457,6 +463,7 @@ impl SharedNavMesh {
             return Err(NavError::Create);
         }
         let inner = Arc::new(RawNavMesh {
+            id: NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed),
             raw,
             tiles: data.tiles.len(),
         });
@@ -526,6 +533,12 @@ impl SharedNavMesh {
     /// `1..=64`).
     pub fn query_pool(&self, capacity: usize) -> Result<NavQueryPool, NavError> {
         NavQueryPool::new(self.clone(), capacity)
+    }
+
+    /// Monotonic identifier unique to this loaded navigation mesh instance (never reused).
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.inner.id
     }
 
     /// Whether two handles point to the same underlying navigation mesh allocation.
@@ -747,8 +760,13 @@ pub struct PathBatchOut {
 impl PathBatchOut {
     /// Creates an empty output buffer.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            statuses: Vec::new(),
+            ranges: Vec::new(),
+            corners: Vec::new(),
+            remap: Vec::new(),
+        }
     }
 
     /// Number of path results stored from the most recent batch.
@@ -949,6 +967,31 @@ impl NavQueryPool {
         QuerySlotPtr(self.slots[idx].get())
     }
 
+    /// Single-threaded inline batch evaluation using one claimed context (fallback when no
+    /// [`ThreadPool`] is supplied).
+    pub fn find_paths_batch_inline(&self, requests: &[PathRequest], out: &mut PathBatchOut) {
+        engine_profiler::zone!("nav::find_paths_batch_inline");
+        out.clear();
+        let n = requests.len();
+        if n == 0 {
+            return;
+        }
+        let mut indices = [0usize; 64];
+        let (mask, _claimed) = self.claim_for_batch(1, &mut indices);
+        let _guard = ClaimGuard { pool: self, mask };
+        // SAFETY: `indices[0]` is exclusively claimed by `_guard`.
+        let q = unsafe { &mut *self.slots[indices[0]].get() };
+        out.statuses.reserve(n);
+        out.ranges.reserve(n);
+        for req in requests {
+            let off = out.corners.len() as u32;
+            let st = q.path_append(req.from, req.to, req.extent, &mut out.corners);
+            let len = out.corners.len() as u32 - off;
+            out.statuses.push(st);
+            out.ranges.push((off, len));
+        }
+    }
+
     /// Computes paths for `requests` in parallel on `jobs`, writing results into `out` in
     /// exact input order (`0..requests.len()`).
     ///
@@ -1102,11 +1145,21 @@ impl NavMesh {
         Ok(Self { shared, query })
     }
 
+    /// Monotonic identifier unique to this loaded navigation mesh instance (never reused).
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.shared.id()
+    }
+
     /// Returns a cheaply cloneable immutable handle to the underlying navigation mesh for
     /// independent [`NavQuery`] contexts or a [`NavQueryPool`].
     #[must_use]
     pub fn share(&self) -> SharedNavMesh {
         self.shared.clone()
+    }
+
+    pub(crate) fn shared_ref(&self) -> &SharedNavMesh {
+        &self.shared
     }
 
     /// Tiles loaded.

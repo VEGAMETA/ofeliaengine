@@ -427,16 +427,63 @@ thread_local! {
     static OPEN_WORLD: core::cell::Cell<*mut World> = const { core::cell::Cell::new(core::ptr::null_mut()) };
     /// The physics world scripts query in this stage (null: none).
     static OPEN_PHYSICS: core::cell::Cell<*const crate::ScenePhysics> = const { core::cell::Cell::new(core::ptr::null()) };
+    /// The engine's foreground worker pool open for this stage (null: run inline).
+    static OPEN_JOBS: core::cell::Cell<*const engine_core::jobs::ThreadPool> = const { core::cell::Cell::new(core::ptr::null()) };
     /// The editor's profiler watches the scripts ([`Scripts::set_profiling`]): their hooks
     /// are timed, and what they allocate counted.
     static PROFILING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     /// The memory category of the hook running now (0: none), put back when a hook a hook
     /// called returns.
     static CATEGORY: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
-    /// Reusable scratch corner buffer for `nav.path` so queries make zero Rust heap allocations
-    /// in steady state. Held in a `Cell` and temporarily taken out via [`NavCornersGuard`] so
-    /// no dynamic `RefCell` borrow is ever held across Luau table construction (re-entry safe).
+    /// Reusable scratch corner buffer for `nav.path` and `nav.poll_path` so queries make zero
+    /// Rust heap allocations in steady state. Held in a `Cell` and temporarily taken out via
+    /// [`NavCornersGuard`] so no dynamic `RefCell` borrow is ever held across Luau table
+    /// construction (re-entry safe).
     static NAV_CORNERS: core::cell::Cell<Vec<Vec3>> = const { core::cell::Cell::new(Vec::new()) };
+    /// Reusable scratch buffers for `nav.path_batch` (re-entry safe via [`NavBatchScratchGuard`]).
+    static NAV_BATCH_SCRATCH: core::cell::Cell<NavBatchScratch> =
+        const { core::cell::Cell::new(NavBatchScratch::new()) };
+}
+
+struct NavBatchScratch {
+    requests: Vec<engine_nav::PathRequest>,
+    indices: Vec<Option<usize>>,
+    out: engine_nav::PathBatchOut,
+}
+
+impl NavBatchScratch {
+    const fn new() -> Self {
+        Self {
+            requests: Vec::new(),
+            indices: Vec::new(),
+            out: engine_nav::PathBatchOut::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.requests.clear();
+        self.indices.clear();
+        self.out.clear();
+    }
+}
+
+impl Default for NavBatchScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Opaque ticket returned by `nav.request_path` and consumed by `nav.poll_path` /
+/// `nav.cancel_path` (MT-5).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NavTicket(engine_nav::PathTicket);
+
+impl UserData for NavTicket {
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(mlua::MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<Self>().is_ok_and(|o| *this == *o))
+        });
+    }
 }
 
 /// The hooks the profiler names (ADR 0114 §11: `script Door.on_tick`).
@@ -631,6 +678,8 @@ pub struct Scripts {
     /// Each component's registry name's version: the next layout of its props is
     /// `script::Door#2`, and so on.
     versions: HashMap<String, u32>,
+    /// Optional foreground worker pool for parallel `nav.path_batch` evaluation.
+    jobs: Option<std::sync::Arc<engine_core::jobs::ThreadPool>>,
     /// The physics world whose contacts were heard last (its address), and its step then:
     /// a step's contacts are heard once.
     heard: (usize, u64),
@@ -783,6 +832,7 @@ impl Scripts {
             events: Vec::new(),
             event_strings: Vec::new(),
             versions: HashMap::new(),
+            jobs: None,
             categories: 0,
         };
         let mut main = 0;
@@ -1726,6 +1776,11 @@ impl Scripts {
         }
         OPEN_WORLD.set(world);
         OPEN_PHYSICS.set(physics);
+        OPEN_JOBS.set(
+            self.jobs
+                .as_deref()
+                .map_or(core::ptr::null(), core::ptr::from_ref),
+        );
         self.tables.frame = frame;
         script_views::open(&mut self.tables);
     }
@@ -1733,6 +1788,7 @@ impl Scripts {
     fn close(&self) {
         OPEN_WORLD.set(core::ptr::null_mut());
         OPEN_PHYSICS.set(core::ptr::null());
+        OPEN_JOBS.set(core::ptr::null());
         script_views::close();
         self.log_breakpoints();
     }
@@ -2188,10 +2244,19 @@ impl Scripts {
         }
     }
 
+    /// Attaches the engine's foreground [`engine_core::jobs::ThreadPool`] so `nav.path_batch`
+    /// evaluates parallel batches on the engine worker pool rather than inline.
+    pub fn set_jobs(&mut self, jobs: Option<std::sync::Arc<engine_core::jobs::ThreadPool>>) {
+        self.jobs = jobs;
+    }
+
     /// After a save was applied (ADR 0114 §8): what waited from the world before goes, the
     /// save's timers are set again from the [`ScriptTimers`] on its entities (then taken
     /// away), and the next tick's stage calls every instance's `on_load`.
     pub fn after_load(&mut self, world: &mut World) {
+        if let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>() {
+            queue.reset_for_world_restore();
+        }
         let now = self.clock.ticks;
         let mut q = engine_ecs::QueryState::<(Entity, &ScriptTimers)>::new(world);
         let saved: Vec<(Entity, ScriptTimers)> = q
@@ -3050,6 +3115,13 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     let nav = lua.create_table()?;
     nav.set("closest", lua.create_function(nav_closest)?)?;
     nav.set("path", lua.create_function(nav_path)?)?;
+    // SAFETY: Luau C function operating directly on the Lua stack for zero registry churn.
+    nav.set("path_batch", unsafe {
+        lua.create_c_function(nav_path_batch_c)?
+    })?;
+    nav.set("request_path", lua.create_function(nav_request_path)?)?;
+    nav.set("poll_path", lua.create_function(nav_poll_path)?)?;
+    nav.set("cancel_path", lua.create_function(nav_cancel_path)?)?;
     nav.set("raycast", lua.create_function(nav_raycast)?)?;
     globals.set("nav", nav)?;
     let time = lua.create_table()?;
@@ -3782,6 +3854,371 @@ fn nav_path(
     };
     let table = lua.create_sequence_from(corners.0.iter().map(|p| Vector::new(p.x, p.y, p.z)))?;
     Ok((Some(table), status))
+}
+
+/// Synchronizes `world`'s [`engine_nav::NavPathQueue`] resource with the world's current
+/// [`engine_nav::NavMesh`] and worker pool (no-op in steady state with zero atomic ops).
+pub fn sync_nav_queue(world: &mut World, jobs: Option<&engine_core::jobs::ThreadPool>) {
+    let mesh_id = world
+        .resource::<engine_nav::NavMesh>()
+        .map(engine_nav::NavMesh::id);
+    let needs = world
+        .resource::<engine_nav::NavPathQueue>()
+        .is_none_or(|q| q.needs_sync(mesh_id, jobs));
+    if !needs {
+        return;
+    }
+    let shared = world
+        .resource::<engine_nav::NavMesh>()
+        .map(engine_nav::NavMesh::share);
+    if world.resource::<engine_nav::NavPathQueue>().is_none() {
+        world.insert_resource(engine_nav::NavPathQueue::default());
+    }
+    if let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>()
+        && let Err(e) = queue.sync_shared_mesh(shared, jobs)
+    {
+        log::error!(target: "nav", "nav query pool sync failed: {e}");
+    }
+}
+
+/// Synchronizes and advances `world`'s [`engine_nav::NavPathQueue`] for one fixed simulation
+/// tick on `jobs` (call once per tick before script `on_tick` hooks run).
+pub fn step_nav_queue(world: &mut World, jobs: Option<&engine_core::jobs::ThreadPool>) -> usize {
+    if world.resource::<engine_nav::NavPathQueue>().is_none() {
+        return 0;
+    }
+    sync_nav_queue(world, jobs);
+    let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>() else {
+        return 0;
+    };
+    queue.step_tick(jobs)
+}
+
+/// Temporarily checks out the thread-local [`NAV_BATCH_SCRATCH`] buffers and returns them on
+/// drop (re-entry safe, keeping the larger capacities).
+struct NavBatchScratchGuard(NavBatchScratch);
+
+impl NavBatchScratchGuard {
+    fn take() -> Self {
+        let mut s = NAV_BATCH_SCRATCH.with(core::cell::Cell::take);
+        s.clear();
+        Self(s)
+    }
+}
+
+impl Drop for NavBatchScratchGuard {
+    fn drop(&mut self) {
+        let mut mine = core::mem::take(&mut self.0);
+        mine.clear();
+        NAV_BATCH_SCRATCH.with(|cell| {
+            let prev = cell.take();
+            if prev.requests.capacity() > mine.requests.capacity() {
+                cell.set(prev);
+            } else {
+                cell.set(mine);
+            }
+        });
+    }
+}
+
+/// Direct Luau C-API implementation of `nav.path_batch(requests)` avoiding per-table
+/// `lua_ref`/`lua_unref` registry churn while preserving exact input order and full Luau
+/// `{ status, points }` result tables.
+///
+/// # Safety
+///
+/// Called only by the Luau VM as a registered C function.
+unsafe extern "C-unwind" fn nav_path_batch_c(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+    use engine_nav::{PathRequest, PathStatus};
+    use mlua::ffi;
+    use std::ffi::c_int;
+
+    // SAFETY: `state` is the active Luau state passed by the VM.
+    unsafe {
+        if ffi::lua_type(state, 1) != ffi::LUA_TTABLE {
+            ffi::luaL_error(
+                state,
+                c"nav.path_batch expects a table of { from, to } requests".as_ptr(),
+            );
+        }
+        let count = ffi::lua_objlen(state, 1);
+        if count == 0 {
+            ffi::lua_createtable(state, 0, 0);
+            return 1;
+        }
+        let world_raw = OPEN_WORLD.get();
+        if world_raw.is_null() {
+            ffi::luaL_error(
+                state,
+                c"the world is open to scripts only in their hooks".as_ptr(),
+            );
+        }
+        let jobs_raw = OPEN_JOBS.get();
+        let jobs = (!jobs_raw.is_null()).then(|| &*jobs_raw);
+
+        ffi::lua_checkstack(state, 12);
+        let mut scratch = NavBatchScratchGuard::take();
+        scratch.0.indices.reserve(count);
+        scratch.0.requests.reserve(count);
+
+        // Push interned lookup keys once onto the stack.
+        ffi::lua_pushlstring(state, c"from".as_ptr(), 4);
+        let s_from = ffi::lua_gettop(state);
+        ffi::lua_pushlstring(state, c"to".as_ptr(), 2);
+        let s_to = ffi::lua_gettop(state);
+
+        let mut bad_entry: Option<&core::ffi::CStr> = None;
+        for i in 1..=count {
+            ffi::lua_rawgeti(state, 1, i as ffi::lua_Integer);
+            if ffi::lua_type(state, -1) != ffi::LUA_TTABLE {
+                ffi::lua_pop(state, 1);
+                bad_entry = Some(c"nav.path_batch entry must be a { from, to } table");
+                break;
+            }
+            // Read `from`
+            ffi::lua_pushvalue(state, s_from);
+            ffi::lua_rawget(state, -2);
+            if ffi::lua_isnil(state, -1) != 0 {
+                ffi::lua_pop(state, 1);
+                ffi::lua_getfield(state, -1, c"from".as_ptr());
+            }
+            let fp = ffi::lua_tovector(state, -1);
+            if fp.is_null() {
+                ffi::lua_pop(state, 2);
+                bad_entry = Some(c"nav.path_batch entry.from must be a vector");
+                break;
+            }
+            let from = Vec3::from_array(fp.cast::<[f32; 3]>().read_unaligned());
+            ffi::lua_pop(state, 1);
+
+            // Read `to`
+            ffi::lua_pushvalue(state, s_to);
+            ffi::lua_rawget(state, -2);
+            if ffi::lua_isnil(state, -1) != 0 {
+                ffi::lua_pop(state, 1);
+                ffi::lua_getfield(state, -1, c"to".as_ptr());
+            }
+            let tp = ffi::lua_tovector(state, -1);
+            if tp.is_null() {
+                ffi::lua_pop(state, 2);
+                bad_entry = Some(c"nav.path_batch entry.to must be a vector");
+                break;
+            }
+            let to = Vec3::from_array(tp.cast::<[f32; 3]>().read_unaligned());
+            ffi::lua_pop(state, 2); // pop `to` and `entry`
+
+            if from.is_finite() && to.is_finite() {
+                let req_idx = scratch.0.requests.len();
+                scratch.0.requests.push(PathRequest::new(from, to));
+                scratch.0.indices.push(Some(req_idx));
+            } else {
+                scratch.0.indices.push(None);
+            }
+        }
+        ffi::lua_pop(state, 2); // pop s_from, s_to
+        if let Some(msg) = bad_entry {
+            drop(scratch);
+            ffi::luaL_error(state, msg.as_ptr());
+        }
+
+        let has_mesh = {
+            let world = &mut *world_raw;
+            sync_nav_queue(world, jobs);
+            let ok = if scratch.0.requests.is_empty() {
+                world.resource::<engine_nav::NavMesh>().is_some()
+            } else {
+                world
+                    .resource::<engine_nav::NavPathQueue>()
+                    .is_some_and(|queue| {
+                        queue.find_paths_batch(jobs, &scratch.0.requests, &mut scratch.0.out)
+                    })
+            };
+            if ok
+                && let Some(log) = world.resource_mut::<crate::NavDebugLog>()
+                && log.is_enabled()
+            {
+                for (req_i, req) in scratch.0.requests.iter().enumerate() {
+                    log.record_path(
+                        req.from,
+                        req.to,
+                        scratch.0.out.status(req_i),
+                        scratch.0.out.corners(req_i),
+                    );
+                }
+            }
+            ok
+        };
+
+        // Pre-push interned result keys and status strings once.
+        ffi::lua_pushlstring(state, c"status".as_ptr(), 6);
+        let s_status = ffi::lua_gettop(state);
+        ffi::lua_pushlstring(state, c"points".as_ptr(), 6);
+        let s_points = ffi::lua_gettop(state);
+        ffi::lua_pushlstring(state, c"complete".as_ptr(), 8);
+        let s_complete = ffi::lua_gettop(state);
+        ffi::lua_pushlstring(state, c"partial".as_ptr(), 7);
+        let s_partial = ffi::lua_gettop(state);
+        ffi::lua_pushlstring(state, c"none".as_ptr(), 4);
+        let s_none = ffi::lua_gettop(state);
+
+        ffi::lua_createtable(state, count as c_int, 0);
+        let out_slot = ffi::lua_gettop(state);
+
+        for (idx, req_slot) in scratch.0.indices.iter().enumerate() {
+            let status = if has_mesh {
+                req_slot.map_or(PathStatus::None, |i| scratch.0.out.status(i))
+            } else {
+                PathStatus::None
+            };
+            let status_slot = match status {
+                PathStatus::Complete => s_complete,
+                PathStatus::Partial => s_partial,
+                PathStatus::None => s_none,
+            };
+            ffi::lua_createtable(state, 0, 2);
+            ffi::lua_pushvalue(state, s_status);
+            ffi::lua_pushvalue(state, status_slot);
+            ffi::lua_rawset(state, -3);
+
+            if status != PathStatus::None
+                && let Some(req_i) = *req_slot
+            {
+                let corners = scratch.0.out.corners(req_i);
+                ffi::lua_pushvalue(state, s_points);
+                ffi::lua_createtable(state, corners.len() as c_int, 0);
+                for (j, p) in corners.iter().enumerate() {
+                    ffi::lua_pushvector(state, p.x, p.y, p.z);
+                    ffi::lua_rawseti(state, -2, (j + 1) as ffi::lua_Integer);
+                }
+                ffi::lua_rawset(state, -3);
+            }
+            ffi::lua_rawseti(state, out_slot, (idx + 1) as ffi::lua_Integer);
+        }
+        drop(scratch);
+        1
+    }
+}
+
+fn nav_request_path(
+    lua: &Lua,
+    (from, to): (Vector, Vector),
+) -> mlua::Result<(Option<NavTicket>, Option<&'static str>)> {
+    use engine_nav::{PathRequest, SubmitError};
+
+    let from = Vec3::new(from.x(), from.y(), from.z());
+    let to = Vec3::new(to.x(), to.y(), to.z());
+    if !from.is_finite() || !to.is_finite() {
+        return Ok((None, Some("invalid")));
+    }
+    let jobs_raw = OPEN_JOBS.get();
+    // SAFETY: `OPEN_JOBS` is valid for the duration of this script stage when non-null.
+    let jobs = unsafe { (!jobs_raw.is_null()).then(|| &*jobs_raw) };
+    let result = {
+        // SAFETY: the host's world for this stage, borrow ends before returning Lua values.
+        let world = unsafe { &mut *world_ptr(lua)? };
+        sync_nav_queue(world, jobs);
+        let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>() else {
+            return Ok((None, Some("no_mesh")));
+        };
+        queue.submit(PathRequest::new(from, to))
+    };
+    match result {
+        Ok(ticket) => Ok((Some(NavTicket(ticket)), None)),
+        Err(SubmitError::QueueFull) => Ok((None, Some("queue_full"))),
+        Err(SubmitError::NoMesh) => Ok((None, Some("no_mesh"))),
+        Err(SubmitError::InvalidCoords) => Ok((None, Some("invalid"))),
+    }
+}
+
+fn nav_poll_path(lua: &Lua, ticket: Value) -> mlua::Result<(Option<Table>, &'static str)> {
+    use engine_nav::{PathStatus, PollResult};
+
+    let Value::UserData(ud) = ticket else {
+        return Ok((None, "invalid"));
+    };
+    let Ok(ticket_ref) = ud.borrow::<NavTicket>() else {
+        return Ok((None, "invalid"));
+    };
+    let ticket = ticket_ref.0;
+    drop(ticket_ref);
+
+    let jobs_raw = OPEN_JOBS.get();
+    // SAFETY: `OPEN_JOBS` is valid for the duration of this script stage when non-null.
+    let jobs = unsafe { (!jobs_raw.is_null()).then(|| &*jobs_raw) };
+    let mut corners = NavCornersGuard::take();
+    let result = {
+        // SAFETY: the host's world for this stage, borrow ends before making Lua tables.
+        let world = unsafe { &mut *world_ptr(lua)? };
+        if world.resource::<engine_nav::NavPathQueue>().is_none() {
+            return Ok((None, "invalid"));
+        }
+        sync_nav_queue(world, jobs);
+        let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>() else {
+            return Ok((None, "invalid"));
+        };
+        let res = queue.poll(ticket, &mut corners.0);
+        if let Some(log) = world.resource_mut::<crate::NavDebugLog>()
+            && log.is_enabled()
+        {
+            let status = match res {
+                PollResult::Complete => Some(PathStatus::Complete),
+                PollResult::Partial => Some(PathStatus::Partial),
+                PollResult::None => Some(PathStatus::None),
+                _ => None,
+            };
+            if let Some(status) = status {
+                let from = corners.0.first().copied().unwrap_or(Vec3::ZERO);
+                let to = corners.0.last().copied().unwrap_or(Vec3::ZERO);
+                log.record_path(from, to, status, &corners.0);
+            }
+        }
+        res
+    };
+    match result {
+        PollResult::Pending => Ok((None, "pending")),
+        PollResult::Complete => {
+            let pts = lua.create_table_with_capacity(corners.0.len(), 0)?;
+            for (j, p) in corners.0.iter().enumerate() {
+                pts.raw_seti(j + 1, Vector::new(p.x, p.y, p.z))?;
+            }
+            Ok((Some(pts), "complete"))
+        }
+        PollResult::Partial => {
+            let pts = lua.create_table_with_capacity(corners.0.len(), 0)?;
+            for (j, p) in corners.0.iter().enumerate() {
+                pts.raw_seti(j + 1, Vector::new(p.x, p.y, p.z))?;
+            }
+            Ok((Some(pts), "partial"))
+        }
+        PollResult::None => Ok((None, "none")),
+        PollResult::Stale => Ok((None, "stale")),
+        PollResult::Cancelled => Ok((None, "cancelled")),
+        PollResult::Invalid => Ok((None, "invalid")),
+    }
+}
+
+fn nav_cancel_path(lua: &Lua, ticket: Value) -> mlua::Result<bool> {
+    let Value::UserData(ud) = ticket else {
+        return Ok(false);
+    };
+    let Ok(ticket_ref) = ud.borrow::<NavTicket>() else {
+        return Ok(false);
+    };
+    let ticket = ticket_ref.0;
+    drop(ticket_ref);
+
+    let jobs_raw = OPEN_JOBS.get();
+    // SAFETY: `OPEN_JOBS` is valid for the duration of this script stage when non-null.
+    let jobs = unsafe { (!jobs_raw.is_null()).then(|| &*jobs_raw) };
+    // SAFETY: the host's world for this stage, borrow ends immediately.
+    let world = unsafe { &mut *world_ptr(lua)? };
+    if world.resource::<engine_nav::NavPathQueue>().is_none() {
+        return Ok(false);
+    }
+    sync_nav_queue(world, jobs);
+    Ok(world
+        .resource_mut::<engine_nav::NavPathQueue>()
+        .is_some_and(|queue| queue.cancel(ticket)))
 }
 
 fn nav_raycast(
@@ -7139,6 +7576,282 @@ return Probe
             "expected TLS buffer to retain outer capacity ({outer_cap}), got {}",
             next.0.capacity()
         );
+    }
+
+    #[test]
+    fn luau_nav_path_batch_preserves_order_and_matches_sync_path() {
+        use engine_nav::{BakeSettings, NavMesh, bake};
+
+        let dir = project(
+            "nav_batch",
+            &[(
+                "probe.luau",
+                r#"local Probe = component("Probe", { ok = 0 })
+function Probe.on_tick(self, dt)
+    local empty = nav.path_batch({})
+    assert(#empty == 0, "empty batch must return empty table")
+
+    local reqs = {
+        { from = vector.create(1.5, 0, 2.0), to = vector.create(1.5, 0, 10.0) },
+        { from = vector.create(1.5, 0, 10.0), to = vector.create(1.5, 0, 2.0) },
+        { from = vector.create(1.5, 0, 2.0), to = vector.create(100.0, 0, 100.0) },
+        { from = vector.create(0/0, 0, 0), to = vector.create(1.5, 0, 2.0) },
+    }
+    for i = 5, 16 do
+        if i % 2 == 0 then
+            reqs[i] = { from = vector.create(1.5, 0, 2.0), to = vector.create(1.5, 0, 10.0) }
+        else
+            reqs[i] = { from = vector.create(1.5, 0, 10.0), to = vector.create(1.5, 0, 2.0) }
+        end
+    end
+
+    local res = nav.path_batch(reqs)
+    assert(#res == 16, "expected 16 results")
+    assert(res[1].status == "complete" and res[1].points ~= nil and #res[1].points >= 3)
+    assert(res[2].status == "complete" and res[2].points ~= nil and #res[2].points >= 3)
+    assert(res[3].status == "none" and res[3].points == nil)
+    assert(res[4].status == "none" and res[4].points == nil)
+
+    -- Verify exact match with sync nav.path in input order.
+    local sp1, st1 = nav.path(reqs[1].from, reqs[1].to)
+    assert(st1 == res[1].status and #sp1 == #res[1].points)
+    for k = 1, #sp1 do
+        assert(sp1[k] == res[1].points[k], "corner mismatch at " .. tostring(k))
+    end
+    local sp2, st2 = nav.path(reqs[2].from, reqs[2].to)
+    assert(st2 == res[2].status and #sp2 == #res[2].points)
+    for k = 1, #sp2 do
+        assert(sp2[k] == res[2].points[k], "corner mismatch at " .. tostring(k))
+    end
+    for i = 5, 16 do
+        assert(res[i].status == "complete" and res[i].points ~= nil)
+    end
+    self.ok = 1
+end
+return Probe
+"#,
+            )],
+        );
+        let vertices = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(12.0, 0.0, 4.0),
+            Vec3::new(12.0, 0.0, 0.0),
+            Vec3::new(8.0, 0.0, 4.0),
+            Vec3::new(8.0, 0.0, 12.0),
+            Vec3::new(12.0, 0.0, 12.0),
+            Vec3::new(0.0, 0.0, 8.0),
+            Vec3::new(0.0, 0.0, 12.0),
+        ];
+        let triangles = [
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 5, 6],
+            [4, 6, 2],
+            [7, 8, 5],
+            [7, 5, 4],
+        ];
+        let data = bake(
+            &vertices,
+            &triangles,
+            &BakeSettings {
+                tile_cells: 24,
+                ..BakeSettings::default()
+            },
+            None,
+        )
+        .unwrap();
+        let jobs = std::sync::Arc::new(
+            engine_core::jobs::ThreadPool::builder()
+                .workers(3)
+                .build()
+                .unwrap(),
+        );
+        let mut world = World::new();
+        world.insert_resource(NavMesh::new(&data).unwrap());
+        let mut scripts = load(&dir, &mut world);
+        scripts.set_jobs(Some(jobs));
+        let probe = world.spawn((Transform::IDENTITY,));
+        scripts.add(&mut world, probe, "Probe");
+        scripts.tick(&mut world, 1.0 / 60.0);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        assert_eq!(read_f32(&world, &scripts, probe, "Probe", "ok"), 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn luau_nav_async_queue_lifecycle_cancel_stale_overflow_and_world_restore() {
+        use engine_nav::{BakeSettings, NavMesh, NavPathQueue, NavPathQueueConfig, bake};
+
+        let dir = project(
+            "nav_async",
+            &[(
+                "agent.luau",
+                r#"local Agent = component("Agent", { phase = 0, passed = 0 })
+function Agent.on_tick(self, dt)
+    local a = vector.create(1.5, 0, 2.0)
+    local b = vector.create(1.5, 0, 10.0)
+    self.phase += 1
+    local p = self.phase
+
+    if p == 1 then
+        -- Submit 3 requests (config has max_requests=3, batch_per_tick=2).
+        local t1, e1 = nav.request_path(a, b)
+        local t2, e2 = nav.request_path(b, a)
+        local t3, e3 = nav.request_path(a, b)
+        assert(t1 ~= nil and e1 == nil)
+        assert(t2 ~= nil and e2 == nil)
+        assert(t3 ~= nil and e3 == nil)
+        assert(type(t1) == "userdata" and t1 == t1 and t1 ~= t2)
+
+        -- 4th request overflows bounded queue -> nil, "queue_full".
+        local t4, e4 = nav.request_path(a, b)
+        assert(t4 == nil and e4 == "queue_full", "expected queue_full, got " .. tostring(e4))
+
+        -- Same-tick poll must still be pending (delivered on tick N+1).
+        local pts, st = nav.poll_path(t1)
+        assert(pts == nil and st == "pending", "expected pending, got " .. tostring(st))
+
+        -- Cancel t2 before step_tick.
+        assert(nav.cancel_path(t2) == true)
+        assert(nav.cancel_path(t2) == false)
+
+        self.locals.t1 = t1
+        self.locals.t2 = t2
+        self.locals.t3 = t3
+    elseif p == 2 then
+        -- Tick 2: t1 and t3 completed (t2 was skipped because cancelled); batch_per_tick=2.
+        local p1, s1 = nav.poll_path(self.locals.t1)
+        assert(s1 == "complete" and p1 ~= nil and #p1 >= 3, "t1: " .. tostring(s1))
+        -- Consume-once: second poll returns invalid.
+        local p1b, s1b = nav.poll_path(self.locals.t1)
+        assert(p1b == nil and s1b == "invalid", "t1 second poll: " .. tostring(s1b))
+
+        local p2, s2 = nav.poll_path(self.locals.t2)
+        assert(p2 == nil and s2 == "cancelled", "t2: " .. tostring(s2))
+        local p2b, s2b = nav.poll_path(self.locals.t2)
+        assert(p2b == nil and s2b == "invalid", "t2 second poll: " .. tostring(s2b))
+
+        -- Leave t3 unpolled across a mesh replacement (done by Rust between tick 2 and 3).
+        local t_stale, es = nav.request_path(a, b)
+        assert(t_stale ~= nil and es == nil)
+        self.locals.t_stale = t_stale
+    elseif p == 3 then
+        -- Mesh was replaced before tick 3 -> both t3 (was ready) and t_stale (was pending) are stale.
+        local p3, s3 = nav.poll_path(self.locals.t3)
+        assert(p3 == nil and s3 == "stale", "t3 after mesh swap: " .. tostring(s3))
+        local p3b, s3b = nav.poll_path(self.locals.t3)
+        assert(p3b == nil and s3b == "invalid")
+
+        local ps, ss = nav.poll_path(self.locals.t_stale)
+        assert(ps == nil and ss == "stale", "t_stale after mesh swap: " .. tostring(ss))
+
+        -- Submit a ticket that will be invalidated by world restore (after_load).
+        local t_old, eo = nav.request_path(a, b)
+        assert(t_old ~= nil and eo == nil)
+        self.locals.t_old = t_old
+    elseif p == 4 then
+        -- World restore ran before tick 4 -> t_old must be invalid and must NOT alias a fresh ticket.
+        local t_fresh, ef = nav.request_path(b, a)
+        assert(t_fresh ~= nil and ef == nil)
+        local po, so = nav.poll_path(self.locals.t_old)
+        assert(po == nil and so == "invalid", "old ticket after restore: " .. tostring(so))
+        assert(nav.cancel_path(self.locals.t_old) == false)
+        self.locals.t_fresh = t_fresh
+    elseif p == 5 then
+        local pf, sf = nav.poll_path(self.locals.t_fresh)
+        assert(sf == "complete" and pf ~= nil and #pf >= 3, "fresh ticket: " .. tostring(sf))
+        -- Invalid argument types fail gracefully with "invalid" / false.
+        local pn, sn = nav.poll_path(nil)
+        assert(pn == nil and sn == "invalid")
+        assert(nav.cancel_path(nil) == false)
+        self.passed = 1
+    end
+end
+return Agent
+"#,
+            )],
+        );
+        let vertices = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(12.0, 0.0, 4.0),
+            Vec3::new(12.0, 0.0, 0.0),
+            Vec3::new(8.0, 0.0, 4.0),
+            Vec3::new(8.0, 0.0, 12.0),
+            Vec3::new(12.0, 0.0, 12.0),
+            Vec3::new(0.0, 0.0, 8.0),
+            Vec3::new(0.0, 0.0, 12.0),
+        ];
+        let triangles = [
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 5, 6],
+            [4, 6, 2],
+            [7, 8, 5],
+            [7, 5, 4],
+        ];
+        let data = bake(
+            &vertices,
+            &triangles,
+            &BakeSettings {
+                tile_cells: 24,
+                ..BakeSettings::default()
+            },
+            None,
+        )
+        .unwrap();
+        let jobs = std::sync::Arc::new(
+            engine_core::jobs::ThreadPool::builder()
+                .workers(3)
+                .build()
+                .unwrap(),
+        );
+        let mut world = World::new();
+        world.insert_resource(NavMesh::new(&data).unwrap());
+        world.insert_resource(NavPathQueue::new(NavPathQueueConfig {
+            max_requests: 3,
+            batch_per_tick: 2,
+            max_result_bytes: 1024 * 1024,
+            result_ttl_ticks: 60,
+        }));
+        let mut scripts = load(&dir, &mut world);
+        scripts.set_jobs(Some(std::sync::Arc::clone(&jobs)));
+        let agent = world.spawn((Transform::IDENTITY,));
+        scripts.add(&mut world, agent, "Agent");
+
+        // Tick 1: submit 3, overflow 4th, cancel t2.
+        step_nav_queue(&mut world, Some(&jobs));
+        scripts.tick(&mut world, 1.0 / 60.0);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+
+        // Tick 2: poll t1 (complete), t2 (cancelled), submit t_stale.
+        step_nav_queue(&mut world, Some(&jobs));
+        scripts.tick(&mut world, 1.0 / 60.0);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+
+        // Replace navigation mesh (scene switch / rebake).
+        world.insert_resource(NavMesh::new(&data).unwrap());
+
+        // Tick 3: t3 & t_stale report stale; submit t_old.
+        step_nav_queue(&mut world, Some(&jobs));
+        scripts.tick(&mut world, 1.0 / 60.0);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+
+        // World restore (save load).
+        scripts.after_load(&mut world);
+
+        // Tick 4: t_old reports invalid and never aliases t_fresh.
+        step_nav_queue(&mut world, Some(&jobs));
+        scripts.tick(&mut world, 1.0 / 60.0);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+
+        // Tick 5: t_fresh delivers complete.
+        step_nav_queue(&mut world, Some(&jobs));
+        scripts.tick(&mut world, 1.0 / 60.0);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        assert_eq!(read_f32(&world, &scripts, agent, "Agent", "passed"), 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1384,6 +1384,10 @@ impl Player {
         if debugger.is_some() {
             player.settings.debuggable_scripts = true;
         }
+        player
+            .runtime
+            .world
+            .insert_resource(engine_nav::NavPathQueue::default());
         // The scripts before any scene: scenes name their components (ADR 0114 §1).
         if let Some(project) = &settings.project {
             let folder = project.join("scripts");
@@ -1391,7 +1395,10 @@ impl Player {
                 let world = &mut player.runtime.world;
                 let script_settings = player.settings.script_settings();
                 match crate::scripts::Scripts::load_with(world, project, &folder, script_settings) {
-                    Ok(scripts) => player.scripts = Some(Box::new(scripts)),
+                    Ok(mut scripts) => {
+                        scripts.set_jobs(Some(Arc::clone(&player.jobs)));
+                        player.scripts = Some(Box::new(scripts));
+                    }
                     Err(e) => {
                         log::error!(target: "script", "the scripts' VM: {e}");
                     }
@@ -1784,6 +1791,13 @@ impl Player {
             self.runtime
                 .world
                 .remove_resource::<crate::SensorEvents2d>();
+        }
+        if let Some(queue) = self
+            .runtime
+            .world
+            .resource_mut::<engine_nav::NavPathQueue>()
+        {
+            queue.reset_for_world_restore();
         }
     }
 
@@ -2425,8 +2439,10 @@ impl Player {
         if self.scripts.is_none() {
             let world = &mut self.runtime.world;
             let settings = self.settings.script_settings();
-            let scripts = crate::scripts::Scripts::load_with(world, &project, &folder, settings)
-                .map_err(|e| e.to_string())?;
+            let mut scripts =
+                crate::scripts::Scripts::load_with(world, &project, &folder, settings)
+                    .map_err(|e| e.to_string())?;
+            scripts.set_jobs(Some(Arc::clone(&self.jobs)));
             self.scripts = Some(Box::new(scripts));
             // The project's first script: the host made now loads every file, this one too.
             let names: Vec<String> = self
@@ -2591,6 +2607,7 @@ impl Player {
         self.navigation_scene = None;
         if std::mem::take(&mut self.scene_navigation) {
             self.runtime.world.remove_resource::<engine_nav::NavMesh>();
+            crate::scripts::sync_nav_queue(&mut self.runtime.world, Some(&self.jobs));
         }
     }
 
@@ -2633,6 +2650,7 @@ impl Player {
         };
         let mesh = engine_nav::NavMesh::new(&data).map_err(AppError::at("the navigation mesh"))?;
         self.runtime.world.insert_resource(mesh);
+        crate::scripts::sync_nav_queue(&mut self.runtime.world, Some(&self.jobs));
         self.scene_navigation = from_scene;
         Ok(true)
     }
@@ -3751,6 +3769,7 @@ impl Player {
             // lights and occluders it moved; the frame asks for the images of new sprites.
             let sprites = RefCell::new(&mut self.sprites);
             let lights2d = RefCell::new(&mut self.lights2d);
+            let jobs = Arc::clone(&self.jobs);
             let present = |world: &mut World, (): &(), alpha: f32| {
                 // The preview drawn: the scene's own values back (see above).
                 for kept in anim_kept.drain(..) {
@@ -3883,6 +3902,9 @@ impl Player {
                         // The graphs animators name known before the scripts run, so they
                         // find their parameters (ADR 0124's E12-5c).
                         assets.borrow_mut().know_graphs(world);
+                        // Asynchronous navigation path queue (MT-5): requests submitted on tick N
+                        // are evaluated in deterministic FIFO batches on tick N+1 before `on_tick`.
+                        crate::scripts::step_nav_queue(world, Some(&jobs));
                         if let Some(scripts) = scripts_cell.borrow_mut().as_mut() {
                             let game = game_cell.borrow();
                             let own = own_physics.borrow();
@@ -5514,6 +5536,10 @@ impl Player {
         cameras.for_each(world, |camera| camera.cut());
         // Every sound starts again where the save had it (ADR 0105).
         self.sound.after_load(world);
+        // Asynchronous navigation tickets from before the save load are invalidated (MT-5).
+        if let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>() {
+            queue.reset_for_world_restore();
+        }
         // Scripts' timers set again, their `on_load` at the next tick (ADR 0114 §8).
         if let Some(scripts) = self.scripts.as_deref_mut() {
             scripts.after_load(world);

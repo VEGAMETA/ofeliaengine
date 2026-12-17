@@ -19982,6 +19982,9 @@ impl Editor {
             )
         };
         self.history.restore_world(world, &playing.snapshot);
+        if let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>() {
+            queue.reset_for_world_restore();
+        }
         self.history.end_play(playing.mark);
         // The mixer's changes in Play stay (E11-1b-3, the team's 3a): the steps made while
         // playing are gone with the others, so they become one step of their own, which
