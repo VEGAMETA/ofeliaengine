@@ -3046,6 +3046,7 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     let nav = lua.create_table()?;
     nav.set("closest", lua.create_function(nav_closest)?)?;
     nav.set("path", lua.create_function(nav_path)?)?;
+    nav.set("raycast", lua.create_function(nav_raycast)?)?;
     globals.set("nav", nav)?;
     let time = lua.create_table()?;
     time.set(
@@ -3700,7 +3701,7 @@ fn raycast(
     ))
 }
 
-const NAV_EXTENT: Vec3 = Vec3::new(1.0, 2.0, 1.0);
+const NAV_EXTENT: Vec3 = engine_nav::DEFAULT_EXTENT;
 
 fn nav_closest(lua: &Lua, point: Vector) -> mlua::Result<Option<Vector>> {
     // SAFETY: the host's world for this stage, read only within this callback.
@@ -3734,7 +3735,13 @@ fn nav_path(
         let Some(mesh) = world.resource_mut::<engine_nav::NavMesh>() else {
             return Ok((None, "none"));
         };
-        mesh.path(from, to, NAV_EXTENT, &mut corners)
+        let status = mesh.path(from, to, NAV_EXTENT, &mut corners);
+        if let Some(log) = world.resource_mut::<crate::NavDebugLog>()
+            && log.is_enabled()
+        {
+            log.record_path(from, to, status, &corners);
+        }
+        status
     };
     let status = match status {
         PathStatus::Complete => "complete",
@@ -3744,6 +3751,39 @@ fn nav_path(
     let corners =
         lua.create_sequence_from(corners.into_iter().map(|p| Vector::new(p.x, p.y, p.z)))?;
     Ok((Some(corners), status))
+}
+
+fn nav_raycast(
+    lua: &Lua,
+    (from, to): (Vector, Vector),
+) -> mlua::Result<(Option<f32>, &'static str)> {
+    use engine_nav::Raycast;
+
+    let from = Vec3::new(from.x(), from.y(), from.z());
+    let to = Vec3::new(to.x(), to.y(), to.z());
+    if !from.is_finite() || !to.is_finite() {
+        return Ok((None, "off_mesh"));
+    }
+    let result = {
+        // SAFETY: the host's world for this stage, with the borrow ending before any Lua
+        // values are made.
+        let world = unsafe { &mut *world_ptr(lua)? };
+        let Some(mesh) = world.resource_mut::<engine_nav::NavMesh>() else {
+            return Ok((None, "off_mesh"));
+        };
+        let result = mesh.raycast(from, to, NAV_EXTENT);
+        if let Some(log) = world.resource_mut::<crate::NavDebugLog>()
+            && log.is_enabled()
+        {
+            log.record_raycast(from, to, result);
+        }
+        result
+    };
+    match result {
+        Raycast::Reached => Ok((Some(1.0), "reached")),
+        Raycast::Blocked(fraction) => Ok((Some(fraction), "blocked")),
+        Raycast::OffMesh => Ok((None, "off_mesh")),
+    }
 }
 
 /// `physics.overlap_sphere(center, radius, filter?)`: the entities whose bodies overlap the
@@ -6940,11 +6980,25 @@ function Probe.on_tick(self)
         assert(nav.closest(vector.create(0, 0.5, 0)) == nil)
         local empty, missing = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
         assert(empty == nil and missing == "none")
+        local hit, rstatus = nav.raycast(vector.create(-5, 0, 0), vector.create(5, 0, 0))
+        assert(hit == nil and rstatus == "off_mesh")
     else
         local floor = nav.closest(vector.create(0, 0.5, 0))
         assert(floor and math.abs(floor.y) < 0.3)
-        local points, status = nav.path(vector.create(-5, 0, 0), vector.create(5, 0, 0))
-        assert(points and status == "complete" and #points >= 2)
+        local points, status = nav.path(vector.create(-5, 0, -5), vector.create(5, 0, -5))
+        assert(points and status == "complete" and #points >= 3)
+        -- Clear ray along the open side of the wall:
+        local t_clear, s_clear = nav.raycast(vector.create(-5, 0, -5), vector.create(-5, 0, 5))
+        assert(t_clear == 1 and s_clear == "reached")
+        -- Blocked ray straight across the wall:
+        local t_hit, s_hit = nav.raycast(vector.create(-5, 0, -5), vector.create(5, 0, -5))
+        assert(t_hit and t_hit > 0.3 and t_hit < 0.6 and s_hit == "blocked")
+        -- Off-mesh start and non-finite coordinates return nil, "off_mesh":
+        local t_off, s_off = nav.raycast(vector.create(0, 50, 0), vector.create(5, 0, 0))
+        assert(t_off == nil and s_off == "off_mesh")
+        local nan = 0 / 0
+        local t_nan, s_nan = nav.raycast(vector.create(nan, 0, 0), vector.create(5, 0, 0))
+        assert(t_nan == nil and s_nan == "off_mesh")
     end
     self.done += 1
 end
@@ -6957,25 +7011,64 @@ return Probe
         let probe = world.spawn((Transform::IDENTITY,));
         scripts.add(&mut world, probe, "NavigationProbe");
         scripts.tick(&mut world, 0.1);
-        let points = [
+        // Floor [-10, 10]^2 with a wall across x in [-0.5, 0.5], z in [-10, 6] leaving a gap at z > 6.
+        let vertices = [
             Vec3::new(-10.0, 0.0, -10.0),
             Vec3::new(-10.0, 0.0, 10.0),
             Vec3::new(10.0, 0.0, 10.0),
             Vec3::new(10.0, 0.0, -10.0),
+            // Wall top & 4 vertical sides
+            Vec3::new(-0.5, 3.0, -10.0),
+            Vec3::new(-0.5, 3.0, 6.0),
+            Vec3::new(0.5, 3.0, 6.0),
+            Vec3::new(0.5, 3.0, -10.0),
+            Vec3::new(-0.5, 0.0, -10.0),
+            Vec3::new(-0.5, 0.0, 6.0),
+            Vec3::new(0.5, 0.0, 6.0),
+            Vec3::new(0.5, 0.0, -10.0),
+        ];
+        let triangles = [
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 5, 6],
+            [4, 6, 7],
+            [8, 9, 5],
+            [8, 5, 4],
+            [10, 11, 7],
+            [10, 7, 6],
+            [9, 10, 6],
+            [9, 6, 5],
+            [11, 8, 4],
+            [11, 4, 7],
         ];
         let data = engine_nav::bake(
-            &points,
-            &[[0, 1, 2], [0, 2, 3]],
+            &vertices,
+            &triangles,
             &engine_nav::BakeSettings::default(),
             None,
         )
         .unwrap();
         world.insert_resource(engine_nav::NavMesh::new(&data).unwrap());
+        // Disabled debug log must record zero entries.
+        world.insert_resource(crate::NavDebugLog::default());
+        scripts.tick(&mut world, 0.1);
+        assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
+        assert_eq!(world.resource::<crate::NavDebugLog>().unwrap().len(), 0);
+        // Enabled debug log records path + raycast queries without changing script behavior.
+        world
+            .resource_mut::<crate::NavDebugLog>()
+            .unwrap()
+            .set_enabled(true);
         scripts.tick(&mut world, 0.1);
         assert!(scripts.reported.is_empty(), "{:?}", scripts.reported);
         assert_eq!(
+            world.resource::<crate::NavDebugLog>().unwrap().len(),
+            4,
+            "1 path + 3 finite raycasts recorded"
+        );
+        assert_eq!(
             read_f32(&world, &scripts, probe, "NavigationProbe", "done"),
-            2.0
+            3.0
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

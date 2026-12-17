@@ -191,6 +191,52 @@ pub fn write_scene_navigation(
     writer.finish().map(Some)
 }
 
+/// On-disk metadata for a scene's adjacent `<scene>.navmesh` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SceneNavStatus {
+    /// Whether the `.navmesh` sidecar exists on disk.
+    pub exists: bool,
+    /// Whether the sidecar's recorded scene content hash matches the saved scene bytes.
+    /// Note: this does not prove that project navigation settings or external model colliders
+    /// are unchanged since the sidecar was baked.
+    pub hash_matches: bool,
+    /// Size of the `.navmesh` file on disk in bytes.
+    pub bytes: u64,
+    /// Tile count recorded in the navigation entry header.
+    pub tiles: usize,
+}
+
+/// Inspects a scene's adjacent `<scene>.navmesh` header without decompressing its tiles.
+///
+/// # Errors
+///
+/// The file exists on disk but cannot be opened, is damaged, or contains no navigation entry.
+pub fn scene_navigation_status(scene: &Path) -> Result<SceneNavStatus, PackError> {
+    let path = scene_navigation_path(scene);
+    let bytes = match std::fs::metadata(&path) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SceneNavStatus::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let pack = Pack::open(&path)?;
+    let [entry] = pack.entries() else {
+        return Err(invalid("a scene navigation file must contain one entry"));
+    };
+    if entry.kind() != EntryKind::NavMesh {
+        return Err(invalid("the scene's navigation file has no mesh"));
+    }
+    let source_hash = u64::from(entry.meta[1]) | (u64::from(entry.meta[2]) << 32);
+    let hash_matches = scene_hash_matches(scene, source_hash)?;
+    Ok(SceneNavStatus {
+        exists: true,
+        hash_matches,
+        bytes,
+        tiles: entry.meta[0] as usize,
+    })
+}
+
 /// Reads the scene's baked navigation mesh if it exists for the current scene bytes.
 ///
 /// # Errors

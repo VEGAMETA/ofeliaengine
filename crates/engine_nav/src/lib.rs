@@ -68,6 +68,7 @@ mod ffi {
             max_nodes: i32,
         ) -> *mut EngineNavMesh;
         pub(crate) fn engine_nav_destroy(nav: *mut EngineNavMesh);
+        pub(crate) fn engine_nav_poly_count(nav: *const EngineNavMesh) -> i32;
         pub(crate) fn engine_nav_edges(
             nav: *const EngineNavMesh,
             out: *mut f32,
@@ -104,6 +105,10 @@ mod ffi {
         ) -> f32;
     }
 }
+
+/// Default search half-extents (metres) used to snap query points onto the navigation mesh
+/// in the player, Luau scripts, and the editor's Test Path tool.
+pub const DEFAULT_EXTENT: Vec3 = Vec3::new(1.0, 2.0, 1.0);
 
 /// How a navigation mesh is baked: the agent it is for, and how finely.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -248,7 +253,12 @@ pub fn bake(
     jobs: Option<&ThreadPool>,
 ) -> Result<NavMeshData, NavError> {
     engine_profiler::zone!("nav::bake");
-    if settings.cell_size <= 0.0 || settings.cell_height <= 0.0 || settings.tile_cells == 0 {
+    if !settings.cell_size.is_finite()
+        || !settings.cell_height.is_finite()
+        || settings.cell_size <= 0.0
+        || settings.cell_height <= 0.0
+        || settings.tile_cells == 0
+    {
         return Err(NavError::Settings(
             "cell size, cell height and tile size must be positive",
         ));
@@ -450,6 +460,12 @@ impl NavMesh {
         self.tiles
     }
 
+    /// Walkable polygons across all loaded tiles.
+    pub fn poly_count(&self) -> usize {
+        // SAFETY: the mesh is alive and only read.
+        unsafe { ffi::engine_nav_poly_count(self.raw).max(0) as usize }
+    }
+
     /// The polygons' edges, for drawing, into `out` (cleared first): each edge's two ends
     /// and whether it is a boundary (a wall or a drop, no polygon beyond) rather than
     /// between two polygons; each inner edge once.
@@ -507,6 +523,7 @@ impl NavMesh {
         out.clear();
         let mut count = 0i32;
         // SAFETY: the buffers are ours and sized as passed; the mesh is alive.
+        // SAFETY: `mesh.raw` is alive and `polys`/`out` match the passed capacities.
         let result = unsafe {
             ffi::engine_nav_path(
                 self.raw,
@@ -530,8 +547,12 @@ impl NavMesh {
         }
     }
 
-    /// How far a straight walk from `from` (taken to the mesh within `extent`) towards `to`
-    /// gets along the mesh.
+    /// Walks a straight line along the mesh from `from` (taken to the mesh within `extent`)
+    /// towards `to`.
+    ///
+    /// Note: Detour evaluates the ray in 2D XZ across connected polygons and ignores `to.y`,
+    /// so [`Raycast::Reached`] confirms straight walkability along the mesh from `from`'s
+    /// polygon to `(to.x, to.z)`, not 3D line of sight or arrival on a different floor.
     pub fn raycast(&mut self, from: Vec3, to: Vec3, extent: Vec3) -> Raycast {
         // SAFETY: valid pointers to three floats each; the mesh is alive.
         let t = unsafe {
@@ -556,5 +577,95 @@ impl Drop for NavMesh {
     fn drop(&mut self) {
         // SAFETY: made by `engine_nav_create`, destroyed once.
         unsafe { ffi::engine_nav_destroy(self.raw) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_path_or_corner_buffers_report_partial_never_complete() {
+        // An L-shaped walkable floor around a central cutout so a path requires >= 3 corners
+        // and multiple polygons.
+        let vertices = [
+            // Bottom bar: x in [0, 12], z in [0, 4]
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(12.0, 0.0, 4.0),
+            Vec3::new(12.0, 0.0, 0.0),
+            // Right bar: x in [8, 12], z in [4, 12]
+            Vec3::new(8.0, 0.0, 4.0),
+            Vec3::new(8.0, 0.0, 12.0),
+            Vec3::new(12.0, 0.0, 12.0),
+            // Top bar: x in [0, 8], z in [8, 12]
+            Vec3::new(0.0, 0.0, 8.0),
+            Vec3::new(0.0, 0.0, 12.0),
+        ];
+        let triangles = [
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 5, 6],
+            [4, 6, 2],
+            [7, 8, 5],
+            [7, 5, 4],
+        ];
+        let settings = BakeSettings {
+            tile_cells: 24,
+            ..BakeSettings::default()
+        };
+        let data = bake(&vertices, &triangles, &settings, None).unwrap();
+        let mut mesh = NavMesh::new(&data).unwrap();
+        assert!(mesh.poly_count() > 0);
+        let from = Vec3::new(1.5, 0.0, 2.0);
+        let to = Vec3::new(1.5, 0.0, 10.0);
+        let mut full = Vec::new();
+        assert_eq!(
+            mesh.path(from, to, DEFAULT_EXTENT, &mut full),
+            PathStatus::Complete
+        );
+        assert!(
+            full.len() >= 3,
+            "expected at least 3 corners around the U-bend: {full:?}"
+        );
+
+        // Truncating max_points below the corner count must return 2 (Partial), never 1 (Complete).
+        let mut polys = [0u64; MAX_POLYS];
+        let mut out = [0.0f32; 2 * 3];
+        let mut count = 0i32;
+        // SAFETY: `mesh.raw` is alive and `polys`/`out` match the passed capacities.
+        let result = unsafe {
+            ffi::engine_nav_path(
+                mesh.raw,
+                from.to_array().as_ptr(),
+                to.to_array().as_ptr(),
+                DEFAULT_EXTENT.to_array().as_ptr(),
+                polys.as_mut_ptr(),
+                MAX_POLYS as i32,
+                out.as_mut_ptr(),
+                2,
+                &mut count,
+            )
+        };
+        assert_eq!(result, 2, "truncated straight-path buffer must be Partial");
+        assert_eq!(count, 2);
+
+        // Truncating max_polys to 1 must also return 2 (Partial), never 1 (Complete).
+        let mut out_full = [0.0f32; MAX_CORNERS * 3];
+        // SAFETY: `mesh.raw` is alive and `polys`/`out_full` match the passed capacities.
+        let result_poly = unsafe {
+            ffi::engine_nav_path(
+                mesh.raw,
+                from.to_array().as_ptr(),
+                to.to_array().as_ptr(),
+                DEFAULT_EXTENT.to_array().as_ptr(),
+                polys.as_mut_ptr(),
+                1,
+                out_full.as_mut_ptr(),
+                MAX_CORNERS as i32,
+                &mut count,
+            )
+        };
+        assert_eq!(result_poly, 2, "truncated polygon corridor must be Partial");
     }
 }

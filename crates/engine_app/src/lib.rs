@@ -71,6 +71,7 @@ mod graphs;
 pub mod input_user;
 mod lights2d;
 mod loading;
+mod nav_debug;
 mod net;
 mod overlay;
 mod physics;
@@ -122,6 +123,9 @@ pub use entry::{Start, run};
 pub use field_clips::{ClipField, ClipFields, KeptField, TrackCurve, euler_near, key_value};
 pub use game::{FrameParts, Game, PlayFrom, SceneParts};
 pub use lights2d::{Light2d, LightKind2d, Occluder2d, OccluderShape2d, ShadowMode2d};
+pub use nav_debug::{
+    MAX_NAV_DEBUG_CORNERS, MAX_NAV_DEBUG_ENTRIES, NavDebugEntry, NavDebugKind, NavDebugLog,
+};
 pub use net::{
     HitCapsule, HostOptions, NetConfig, NetEvent, NetInput, NetState, Network, PlayerId, Predicted,
     SubTick, To,

@@ -106,3 +106,72 @@ profile); Recast and Detour are always built with `-O3`.
   next size measurement.
 - **Determinism:** Detour's queries are deterministic for the same mesh and inputs; the
   bake is too (tiles are independent and each is baked in one thread).
+
+## Addendum (2026-12-17). E14.2 editor navigation tools, race-free baking, and `nav.raycast`
+
+**Decision (Codex 1A + 2A + 3A, 2026-12-17):** Single agent profile and one navigation mesh
+per scene, configured exclusively in `settings/navigation.settings` (backward-compatible
+with existing files, omitting defaults on save), with no new ECS components and no changes
+to scene, pack, or `.navmesh` formats. `NavLink`, area costs, dynamic obstacles,
+`DetourCrowd`, and multi-agent profiles stay deferred; parallel path queries over an
+existing mesh are scoped to MT-5.
+
+**As built:**
+- **Truncated-buffer correctness (`engine_nav`):** `engine_nav_path` now checks
+  `DT_BUFFER_TOO_SMALL` on both `findPath` (`MAX_POLYS`) and `findStraightPath`
+  (`MAX_CORNERS = 256`), guaranteeing a truncated corridor or corner buffer always returns
+  `PathStatus::Partial` and never `PathStatus::Complete`. Added `NavMesh::poly_count()` and
+  shared `engine_nav::DEFAULT_EXTENT` (`Vec3::new(1.0, 2.0, 1.0)`).
+- **Advanced Recast settings & manual bake (`engine_editor::navigation`, `shell.rs`):**
+  Project Settings → Navigation retains the 4 agent fields and adds an **Advanced (Recast)**
+  section for all 9 `BakeSettings` fields with units, range and cross-field validation
+  (against actual `cell_size` / `cell_height`), Undo/Redo, Reset Defaults, and default-value
+  omission in `settings/navigation.settings`. Added **Navigation → Bake Scene**
+  (`navigation.bake`) independent of `Auto Bake`, plus live stats (freshness state, tiles,
+  polygons, triangles, `.navmesh` size, bake time).
+- **Race-free background publication (`engine_editor::app`, `engine_assets::navigation`):**
+  The background worker no longer writes `<scene>.navmesh` directly; it returns `NavMeshData`
+  and the live `NavMesh` tagged with a monotonic task generation (`nav_gen`) and full
+  `NavBakeKey` (`doc`, `head`, `source`, `brushes`, `colliders`, `settings`). Publication to
+  the editor and disk write happen on the UI thread only when generation and key match, and
+  disk writes occur only for clean saved revisions without disk conflicts. Unsaved changes
+  preview without touching `<scene>.navmesh`. On scene open/restart with `Auto Bake` off, an
+  on-disk `.navmesh` whose scene hash matches reports **Freshness unverified** because the
+  scene content hash does not prove unchanged settings or external model colliders.
+- **Interactive Test Path & Play debug overlay (`engine_editor::nav_test`, `engine_app::nav_debug`):**
+  **Navigation → Test Path** (`navigation.test_path`) retains the baked `NavMesh`, places
+  and drags A/B via `SurfaceRequest` (Escape clears/exits), uses `DEFAULT_EXTENT`, displays
+  projections, polyline, `Complete`/`Partial`/`None`, length, straight distance, and
+  explicitly marks the real reachable endpoint on `Partial` paths. Recomputes on rebake.
+  During Play, toggling **View → Navigation** enables a bounded pre-allocated `NavDebugLog`
+  ring (`32` entries × `64` inline corners, 0 copies/allocs when off) showing recent
+  `nav.path` and `nav.raycast` calls.
+- **Luau `nav.raycast` (`engine_app::scripts`, `script_types.rs`):** Added
+  `nav.raycast(from: vector, to: vector) -> (number?, "reached" | "blocked" | "off_mesh")`
+  returning `(1, "reached")`, `(fraction, "blocked")`, or `(nil, "off_mesh")` (including
+  missing mesh and non-finite inputs).
+
+**Measurements (ref-1, release, 2026-12-17):**
+- `nav.path` breakdown (`measure_nav_path_rust_vec_vs_luau_table_overhead`, 6 corners,
+  5,000 iterations): Detour into reused Rust `Vec` **`793 ns`** | + temporary Rust
+  `Vec::new()` **`876 ns`** (delta **`+83 ns`**, 4.0%) | full Luau `nav.path`
+  **`2,071 ns`** (Luau table creation + FFI delta **`+1,195 ns`**, 57.7%).
+- Zero steady-state allocations (`nav_zero_alloc`, 120 frames after 240-frame warm-up) with
+  `View: Navigation` and `Test Path` active: **`0` allocations** on both RTX 4060 Ti and
+  Radeon 2-CU.
+
+**Tests & documented limitations:**
+- Covered: multi-story ramp + stacked-floor raycast caveat, disconnected islands (`Partial`
+  endpoint), narrow doorway opening/closing with `agent_radius`/`cell_size`, truncated
+  corridor/corner buffers (both FFI limits and a 155-hairpin >256-corner serpentine),
+  `Auto Bake` off + manual `Bake Scene`, unsaved preview-only, reopen `Freshness unverified`,
+  mid-bake settings change race, 3-way parity (Editor Test Path == Play Luau == standalone
+  `Player::load_scene_navigation`), and Play debug ring off/on.
+- **Known limitations:**
+  1. Detour's `raycast` evaluates 2D XZ walkability along connected polygons and ignores
+     `to.y`; `Reached` does not confirm 3D line of sight or arrival on a different floor
+     (Test Path HUD explicitly warns when start/goal heights diverge or path is not
+     `Complete`).
+  2. `<scene>.navmesh` stores only the scene text's `state_hash64`, so after restart with
+     `Auto Bake` off its freshness is honestly reported as `Freshness unverified` until
+     re-baked in the session.

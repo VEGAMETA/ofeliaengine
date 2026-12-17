@@ -1886,16 +1886,21 @@ Left in the core: recording on the job system.
   - `#547` (`perf/gpu-scene-upload`): bulk `copy_nonoverlapping` for `GpuScene` motion slot words (−19.6 µs RTX 20k, −28.6 µs Radeon 20k).
   - `#548` (`perf/local-shadow-invalidate`): lazy chunk unions and early-out in `ShadowCache::invalidate` (−14.8 µs RTX 20k, −18.2 µs Radeon 20k).
   - Bloom stays at 11 separate passes (Codex 4A); compile-time compute-pass merging deferred.
-- **Next priority — E14 remaining tools (Codex-approved order):**
-  1. Built-in profiler and Open in Tracy
-  2. Navigation tools
-  3. Physics joints and constraints
-  4. Lighting and GI
-  5. Camera and post-processing
-  6. Video
-  7. Localization
-  8. Save games
-  9. Multiplayer and network simulation
+- **Open PRs awaiting merge (not yet in `main`):**
+  - **E14.1 Built-in Profiler & "Open in Tracy" (`#550`–`#553`):** GPU scopes & frame-number binding, 3D/2D `PhysicsStats` (`#550`), opt-in lock-free audio DSP profiling (`#551`), 240-frame interactive panel with 0 steady-state allocs (`#552`), and "Open in Tracy" `tracy-ondemand` handover (`#553`).
+  - **E14.2 Navigation Tools (`feat/nav-tools`, this PR):** Advanced Recast settings in `settings/navigation.settings` (9 parameters with cross-field validation, Undo/Redo, Reset Defaults, default skipping), race-free background bake publication & manual `Navigation: Bake Scene` with freshness/stats (`Freshness unverified` after restart), interactive viewport `Navigation: Test Path`, Play-mode `View → Navigation` bounded query debug ring, `nav.raycast` in Luau & `script_types.rs`, and truncated-path `Partial` fix.
+  - **Project Settings S3 (`#533`):** player input rebinding & capture.
+- **Approved roadmap order (owner & Codex, 2026-12-17):**
+  - **E14.1** Built-in profiler and Open in Tracy *(PRs `#550`–`#553` open, awaiting merge)*
+  - **E14.2** Navigation tools *(in PR)*
+  - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(next priority after E14.2: baseline Tracy/release profile → topology/jobs → locality → core contention → parallel nav queries → Jolt/Box2D → Vulkan recording → audio DSP → ECS/anim → background budgets → core-count scaling)*
+  - **E14.3** Physics joints and constraints
+  - **E14.4** Lighting and GI
+  - **E14.5** Camera and post-processing
+  - **E14.6** Video
+  - **E14.7** Localization
+  - **E14.8** Save games
+  - **E14.9** Multiplayer and network simulation
 - **Deferred (owner's request):** further tilemap features and external AI agent integration. §5 retains the historical queue.
 
 ## 5. Queue (in order)
