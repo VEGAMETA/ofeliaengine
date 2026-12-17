@@ -306,6 +306,39 @@ fn registration_is_limited_to_external_slots() {
 }
 
 #[test]
+fn unregister_and_reregister_reuses_external_slot_and_worker_cannot_register_elsewhere() {
+    let pool_a = ThreadPool::builder()
+        .workers(1)
+        .external_participants(1)
+        .build()
+        .unwrap();
+    let pool_b = ThreadPool::builder()
+        .workers(1)
+        .external_participants(1)
+        .build()
+        .unwrap();
+
+    // Register, unregister, and re-register repeatedly without exhausting the 1 external slot.
+    for _ in 0..4 {
+        pool_a.register_current_thread().unwrap();
+        assert!(pool_a.is_participant());
+        pool_a.unregister_current_thread();
+        assert!(!pool_a.is_participant());
+    }
+
+    // A dedicated worker of `pool_a` must not be allowed to hijack its TLS by registering
+    // externally in `pool_b`.
+    let pool_b_ref = &pool_b;
+    let pool_a_ref = &pool_a;
+    let (res, still_in_a) = pool_a.install(move || {
+        let r = pool_b_ref.register_current_thread();
+        (r, pool_a_ref.is_participant())
+    });
+    assert_eq!(res, Err(RegisterError));
+    assert!(still_in_a);
+}
+
+#[test]
 fn too_many_participants_is_an_error() {
     let result = ThreadPool::builder()
         .workers(60)
