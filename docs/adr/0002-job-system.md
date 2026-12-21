@@ -173,3 +173,37 @@ after it (as the pool's `CountLatch` does). One waiter registers at a time; anot
 without sleeping (`Registry::work_until`). Tests: `waiting_never_misses_the_last_job`
 (400 batches of jobs long enough for the waiter to fall asleep: hung within seconds
 before the fix) and `two_waiters_at_once`.
+
+## Addendum (2026-12-17): MT-2 foreground pool sizing, main-thread registration & placement
+
+Staged ABBA measurements on `ref-1` (Ryzen 7 7700 8C/16T, 1 LLC; RTX 4060 Ti & Radeon 2-CU;
+[docs/research/mt-2-pool-placement.md](../research/mt-2-pool-placement.md)) established:
+
+1. **Main-thread registration (`Player::jobs`).** Registering the frame thread as an external
+   participant in `Player::jobs` (with an RAII guard calling `unregister_current_thread` on
+   drop or early init failure, and `IS_WORKER` / slot-reuse guards in `engine_core::jobs`)
+   cut CPU frame p50 by **21.2%** (RTX) / **16.6%** (Radeon) in `sponza`, **12.5% / 12.1%**
+   in `stress20k`, and **4.5% / 3.4%** in `mixed`, cutting `animation (jobs) + poses` by
+   23–43% across all scenarios with zero allocations and bit-exact determinism.
+2. **Physical-core sizing for the foreground pool (`P − 1`).** Sizing `Player::jobs` to
+   `avail_physical - 1` (clamped to `1..=(MAX_PARTICIPANTS - 2)`) from
+   `CpuTopology::available_for_process()` instead of `L − 1` further cut `stress20k` CPU
+   frame p50 by **5.1% / 3.1%** and p99 by **9.0% / 12.8%** (RTX / Radeon), reduced Radeon
+   `light` p99 by **18.5%**, lowered WASAPI audio render p99/max on `sponza`/`mixed`/Radeon
+   `stress20k`, and removed 8 steady-state OS threads on 8C/16T while staying at parity on
+   `sponza`, `mixed`, and `mixed-bg`. Offline/cooker pools (`ThreadPool::builder().build()`)
+   retain their `L − 1` default.
+3. **Soft CPU Sets (`SetThreadSelectedCpuSets`) — negative result on homogeneous CPUs.**
+   Restricting foreground threads to one primary logical CPU per physical core (`primary`,
+   `all-primary`) regressed RTX `stress20k` by +2.3–4.4% and raised WASAPI audio render
+   p99/max on RTX `mixed-bg` and Radeon `stress20k`; adding 8 SMT-overflow workers
+   (`smt-second`) regressed RTX `stress20k` p95/p99 by 9–11%. `Player::jobs` therefore keeps
+   Windows' default SMT-aware scheduling. Topology-agnostic primitives
+   (`available_for_process`, `primary_logical_per_core_ids`, `groups`, `numa_nodes`) live in
+   `engine_platform::cpu` for MT-4 / MT-10 / MT-11; hybrid P/E and multi-CCD CPUs remain
+   unverified on hardware.
+
+External participants occupy fixed slots for the lifetime of a pool. An unregistered
+thread can return to its own slot. Checking the stored thread ID at registration
+prevents an OS-recycled TLS address from claiming a slot with an obsolete wake
+handle. Exhaustion returns `RegisterError`. Ordinary callers can still use `install`.

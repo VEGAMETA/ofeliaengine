@@ -254,3 +254,388 @@ return Bench
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn player_steps_nav_path_queue_on_engine_jobs_and_resets_on_end_run() {
+    use engine_nav::{NavPathQueue, PathRequest, PollResult};
+
+    let id = engine_scene::AssetId::new();
+    let root = std::env::temp_dir().join(format!("ofelia-nav-player-queue-{id}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let scene = root.join("level.scene");
+    let text = format!("[scene version=4 id={id}]\n");
+    std::fs::write(&scene, &text).unwrap();
+
+    let points = [
+        Vec3::new(-10.0, 0.0, -10.0),
+        Vec3::new(-10.0, 0.0, 10.0),
+        Vec3::new(10.0, 0.0, 10.0),
+        Vec3::new(10.0, 0.0, -10.0),
+    ];
+    let data = bake(
+        &points,
+        &[[0, 1, 2], [0, 2, 3]],
+        &BakeSettings::default(),
+        None,
+    )
+    .unwrap();
+    let hash = engine_core::hash::state_hash64(text.as_bytes());
+    assert!(
+        engine_assets::navigation::write_scene_navigation(&scene, hash, &data)
+            .unwrap()
+            .is_some()
+    );
+
+    let Some((mut player, mut game)) = common::player_with(|settings| {
+        settings.window = engine_app::Window::Offscreen {
+            width: 64,
+            height: 64,
+        };
+        settings.project = Some(root.clone());
+        settings.scene = Some("level.scene".into());
+    }) else {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    };
+
+    assert!(player.world().resource::<NavPathQueue>().is_some());
+    let req = PathRequest::new(Vec3::new(-8.0, 0.0, 0.0), Vec3::new(8.0, 0.0, 0.0));
+    let t1 = player
+        .world_mut()
+        .resource_mut::<NavPathQueue>()
+        .unwrap()
+        .submit(req)
+        .unwrap();
+
+    // Advance at least one simulation tick via Player -> step_nav_queue runs on Player::jobs.
+    let timer = engine_platform::time::HighResTimer::new().unwrap();
+    let start_ticks = player.ticks_run();
+    for _ in 0..10 {
+        player.frame(&mut game).unwrap();
+        if player.ticks_run() > start_ticks {
+            break;
+        }
+        timer.sleep(std::time::Duration::from_millis(20)).unwrap();
+    }
+    assert!(
+        player.ticks_run() > start_ticks,
+        "expected Player to advance at least one fixed tick"
+    );
+    let mut corners = Vec::new();
+    assert_eq!(
+        player
+            .world_mut()
+            .resource_mut::<NavPathQueue>()
+            .unwrap()
+            .poll(t1, &mut corners),
+        PollResult::Complete
+    );
+    assert!(corners.len() >= 2);
+
+    // Scene navigation switch invalidates active tickets as Stale.
+    let t_stale = player
+        .world_mut()
+        .resource_mut::<NavPathQueue>()
+        .unwrap()
+        .submit(req)
+        .unwrap();
+    assert!(!player.load_scene_navigation("other.scene").unwrap());
+    assert_eq!(
+        player
+            .world_mut()
+            .resource_mut::<NavPathQueue>()
+            .unwrap()
+            .poll(t_stale, &mut corners),
+        PollResult::Stale
+    );
+
+    // Restore navmesh, submit ticket, then end_run() (Play -> Stop) invalidates it completely.
+    assert!(player.load_scene_navigation("level.scene").unwrap());
+    let t_restore = player
+        .world_mut()
+        .resource_mut::<NavPathQueue>()
+        .unwrap()
+        .submit(req)
+        .unwrap();
+    player.end_run();
+    assert_eq!(
+        player
+            .world_mut()
+            .resource_mut::<NavPathQueue>()
+            .unwrap()
+            .poll(t_restore, &mut corners),
+        PollResult::Invalid
+    );
+
+    drop(player);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// MT-5 full end-to-end Luau script benchmark on real Sponza NavMesh (includes Luau input
+/// table parsing, parallel Detour on 7w+main `ThreadPool`, Luau `{ status, points }` result
+/// construction, and Luau GC).
+#[test]
+#[ignore = "a measurement"]
+fn measure_mt5_luau_end_to_end_sponza() {
+    use engine_ecs::{Transform, World};
+    use engine_nav::{NavPathQueue, NavPathQueueConfig, NavQueryPool, PathBatchOut, PathRequest};
+    use std::sync::Arc;
+
+    let assets_root = std::env::var_os("ENGINE_TEST_ASSETS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets"));
+    let gltf = assets_root.join("Sponza/Sponza.gltf");
+    let bytes = std::fs::read(&gltf).unwrap_or_else(|e| {
+        panic!("missing Sponza test asset at {}: {e}", gltf.display());
+    });
+    let scene = import_gltf(&bytes, gltf.parent()).unwrap();
+    let instances: Vec<(u32, u32)> = (0..scene.nodes.len() as u32).map(|i| (i, 1)).collect();
+    let (colliders, bodies, _) =
+        cook_colliders(&scene, &instances, &scene.collider_rules, None, None);
+    let (vertices, triangles) = level_triangles(&colliders, &bodies);
+    let (lo, hi) = vertices.iter().fold(
+        (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+        |(lo, hi), &v| (lo.min(v), hi.max(v)),
+    );
+
+    let jobs = Arc::new(ThreadPool::builder().workers(7).build().unwrap());
+    jobs.register_current_thread().unwrap();
+    let data = bake(&vertices, &triangles, &BakeSettings::default(), Some(&jobs)).unwrap();
+    let mut mesh = NavMesh::new(&data).unwrap();
+    let shared = mesh.share();
+    println!(
+        "MT-5 Sponza NavMesh: {} tiles, {} polys, 7w+main (8T)",
+        mesh.tiles(),
+        mesh.poly_count()
+    );
+
+    let extent = engine_nav::DEFAULT_EXTENT;
+    let mut walkable = Vec::new();
+    for ix in 0..16 {
+        let fx = lo.x * 0.7 + (hi.x - lo.x) * 0.7 * (ix as f32 / 15.0);
+        for iz in 0..8 {
+            let fz = lo.z * 0.6 + (hi.z - lo.z) * 0.6 * (iz as f32 / 7.0);
+            if let Some(p) = mesh.nearest(Vec3::new(fx, 0.5, fz), extent) {
+                walkable.push(p);
+            }
+        }
+    }
+    assert!(walkable.len() >= 16, "walkable points: {}", walkable.len());
+
+    let make_requests = |n: usize| -> Vec<PathRequest> {
+        (0..n)
+            .map(|i| {
+                let a = walkable[(i * 7 + 3) % walkable.len()];
+                let b = walkable[(i * 13 + 11) % walkable.len()];
+                PathRequest::new(a, b)
+            })
+            .collect()
+    };
+
+    let stats = |mut samples: Vec<f64>| -> (f64, f64, f64) {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let n = samples.len();
+        let pct = |p: f64| samples[((n - 1) as f64 * p).round() as usize];
+        (pct(0.50), pct(0.95), pct(0.99))
+    };
+
+    let warmup = 10usize;
+    let runs = 40usize;
+    let pool = NavQueryPool::for_pool(shared, &jobs).unwrap();
+
+    println!(
+        "\n{:>5} | {:>11} | {:>11} | {:>12} | {:>12} | {:>8} | {:>12} | {:>8}",
+        "N",
+        "Rust 1T p50",
+        "Rust 8T p50",
+        "Luau path",
+        "Luau batch",
+        "Batch x",
+        "Luau async",
+        "Async x"
+    );
+    println!("{}", "-".repeat(98));
+
+    for &n in &[1usize, 10, 100, 500, 1000] {
+        let reqs = make_requests(n);
+
+        // 1. Rust 1T sync NavMesh::path
+        let mut corners = Vec::with_capacity(64);
+        let mut rust_1t = Vec::with_capacity(runs);
+        for r in 0..(warmup + runs) {
+            let t = Instant::now();
+            for req in &reqs {
+                let _ = mesh.path(req.from, req.to, req.extent, &mut corners);
+            }
+            if r >= warmup {
+                rust_1t.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        let (r1_p50, _, _) = stats(rust_1t);
+
+        // 2. Rust 8T NavQueryPool::find_paths_batch
+        let mut batch_out = PathBatchOut::new();
+        let mut rust_8t = Vec::with_capacity(runs);
+        for r in 0..(warmup + runs) {
+            let t = Instant::now();
+            pool.find_paths_batch(&jobs, &reqs, &mut batch_out);
+            if r >= warmup {
+                rust_8t.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        let (r8_p50, _, _) = stats(rust_8t);
+
+        // Build Luau request table source once at module top (steady-state tick builds results + GC).
+        let mut req_lua = String::from("local reqs = {\n");
+        for req in &reqs {
+            req_lua.push_str(&format!(
+                "    {{ from = vector.create({:.4}, {:.4}, {:.4}), to = vector.create({:.4}, {:.4}, {:.4}) }},\n",
+                req.from.x, req.from.y, req.from.z, req.to.x, req.to.y, req.to.z
+            ));
+        }
+        req_lua.push_str("}\n");
+
+        let root = std::env::temp_dir().join(format!(
+            "ofelia-mt5-luau-bench-{n}-{}",
+            engine_scene::AssetId::new()
+        ));
+        let scripts_dir = root.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::write(
+            scripts_dir.join("bench.luau"),
+            format!(
+                r#"{req_lua}
+local SyncBench = component("SyncBench", {{ sum = 0 }})
+function SyncBench.on_tick(self)
+    local total = 0
+    for i = 1, #reqs do
+        local r = reqs[i]
+        local pts, st = nav.path(r.from, r.to)
+        if st == "complete" and pts then
+            total += #pts
+        end
+    end
+    self.sum = total
+end
+
+local BatchBench = component("BatchBench", {{ sum = 0 }})
+function BatchBench.on_tick(self)
+    local res = nav.path_batch(reqs)
+    local total = 0
+    for i = 1, #res do
+        local r = res[i]
+        if r.status == "complete" and r.points then
+            total += #r.points
+        end
+    end
+    self.sum = total
+end
+
+local AsyncBench = component("AsyncBench", {{ sum = 0 }})
+function AsyncBench.on_tick(self)
+    local prev = self.locals.tickets
+    if prev then
+        local total = 0
+        for i = 1, #prev do
+            local pts, st = nav.poll_path(prev[i])
+            if st == "complete" and pts then
+                total += #pts
+            end
+        end
+        self.sum = total
+    end
+    local next_tickets = table.create(#reqs)
+    for i = 1, #reqs do
+        local r = reqs[i]
+        local t = nav.request_path(r.from, r.to)
+        next_tickets[i] = t
+    end
+    self.locals.tickets = next_tickets
+end
+
+return SyncBench
+"#
+            ),
+        )
+        .unwrap();
+
+        // 3. Luau sync nav.path loop (end-to-end with incremental GC)
+        let (ls_p50, ls_p95, ls_p99) = {
+            let mut world = World::new();
+            world.insert_resource(NavMesh::new(&data).unwrap());
+            let mut host =
+                engine_app::scripts::Scripts::load(&mut world, &root, &scripts_dir).unwrap();
+            host.set_jobs(Some(Arc::clone(&jobs)));
+            let e = world.spawn((Transform::IDENTITY,));
+            assert!(host.add(&mut world, e, "SyncBench"));
+            let mut samples = Vec::with_capacity(runs);
+            for r in 0..(warmup + runs) {
+                let t = Instant::now();
+                host.tick(&mut world, 1.0 / 60.0);
+                if r >= warmup {
+                    samples.push(t.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            stats(samples)
+        };
+
+        // 4. Luau nav.path_batch (end-to-end: input parse + parallel Detour on 7w+main + table build + GC)
+        let (lb_p50, lb_p95, lb_p99) = {
+            let mut world = World::new();
+            world.insert_resource(NavMesh::new(&data).unwrap());
+            let mut host =
+                engine_app::scripts::Scripts::load(&mut world, &root, &scripts_dir).unwrap();
+            host.set_jobs(Some(Arc::clone(&jobs)));
+            let e = world.spawn((Transform::IDENTITY,));
+            assert!(host.add(&mut world, e, "BatchBench"));
+            let mut samples = Vec::with_capacity(runs);
+            for r in 0..(warmup + runs) {
+                let t = Instant::now();
+                host.tick(&mut world, 1.0 / 60.0);
+                if r >= warmup {
+                    samples.push(t.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            stats(samples)
+        };
+
+        // 5. Luau async pipeline (step_nav_queue on 7w+main + poll N + submit N + GC)
+        let (la_p50, la_p95, la_p99) = {
+            let mut world = World::new();
+            world.insert_resource(NavMesh::new(&data).unwrap());
+            world.insert_resource(NavPathQueue::new(NavPathQueueConfig {
+                max_requests: (n * 2).max(1024),
+                batch_per_tick: n.max(1),
+                max_result_bytes: 8 * 1024 * 1024,
+                result_ttl_ticks: 120,
+            }));
+            let mut host =
+                engine_app::scripts::Scripts::load(&mut world, &root, &scripts_dir).unwrap();
+            host.set_jobs(Some(Arc::clone(&jobs)));
+            let e = world.spawn((Transform::IDENTITY,));
+            assert!(host.add(&mut world, e, "AsyncBench"));
+            let mut samples = Vec::with_capacity(runs);
+            for r in 0..(warmup + runs) {
+                let t = Instant::now();
+                engine_app::scripts::step_nav_queue(&mut world, Some(&jobs));
+                host.tick(&mut world, 1.0 / 60.0);
+                if r >= warmup {
+                    samples.push(t.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            stats(samples)
+        };
+
+        let _ = std::fs::remove_dir_all(&root);
+        println!(
+            "{n:>5} | {r1_p50:>8.1} µs | {r8_p50:>8.1} µs | {ls_p50:>9.1} µs | {lb_p50:>9.1} µs | {:>7.2}x | {la_p50:>9.1} µs | {:>7.2}x",
+            ls_p50 / lb_p50,
+            ls_p50 / la_p50,
+        );
+        println!(
+            "      | p95/p99: Luau path {ls_p95:.1}/{ls_p99:.1} µs | Luau batch {lb_p95:.1}/{lb_p99:.1} µs | Luau async {la_p95:.1}/{la_p99:.1} µs"
+        );
+    }
+
+    jobs.unregister_current_thread();
+}

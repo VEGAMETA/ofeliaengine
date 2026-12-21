@@ -196,3 +196,31 @@ existing mesh are scoped to MT-5.
   2. `<scene>.navmesh` stores only the scene text's `state_hash64`, so after restart with
      `Auto Bake` off its freshness is honestly reported as `Freshness unverified` until
      re-baked in the session.
+
+---
+
+## Addendum — MT-5 Parallel Batch Pathfinding, Deterministic Async Queue & Luau API (2026-12-17)
+
+Approved under Codex decision **`R1 + L1a`** (PR #560 `perf/mt-5a-nav-batch`, PR #561 `perf/mt-5b-nav-queue-luau`; full benchmarks in [`docs/research/mt-5-navigation.md`](../research/mt-5-navigation.md)):
+
+1. **Shared immutable mesh & bounded query pool (`engine_nav`):**
+   - `SharedNavMesh` (`Arc`-backed, `Send + Sync`, monotonic `id()`) separates read-only Detour `dtNavMesh` storage from mutable per-search `NavQuery` contexts (each owning its own `dtNavMeshQuery`, node pool, open list, and pre-reserved scratch buffers).
+   - `NavQueryPool` holds up to `DEFAULT_MAX_CONTEXTS = 8` contexts (sized to `Player::jobs` participants) claimed atomically via a cache-padded `AtomicU64` bitmask. `find_paths_batch` runs inline below `PARALLEL_THRESHOLD = 8`, uses dynamic chunks (`grain = 4` for `< 512`, `8` for `>= 512`) above threshold, caps concurrency to claimed contexts without creating temporary contexts or blocking workers, compacts outputs in deterministic input order into reusable `PathBatchOut`, and allocates **0** times on the Rust heap in steady state (`tests/batch_zero_alloc.rs`, both `cap = 8` and `cap = 2`).
+   - Existing `NavMesh` single-threaded Rust API and `nav.path` / `nav.closest` / `nav.raycast` Luau APIs remain unchanged.
+2. **Deterministic FIFO async queue (`NavPathQueue`):**
+   - At most `max_requests = 1024` active tickets and FIFO entries. Compact cancelled
+     entries before reusing a full FIFO. The batch limit is 64 per tick. The 2 MiB
+     result threshold applies at admission and batch start, so one batch can cross
+     it. Unpolled terminal results expire after 120 ticks.
+   - Review (2026-12-21). Reserving contexts before scheduling can deadlock a
+     single worker that needs a query while an external batch waits for it.
+     Running tasks claim their own query, release it before the join, and leave
+     output in separate reusable slices of `PathBatchOut`. Helpers skip contention.
+     The caller guarantees progress. Context-owned Detour scratch stays bounded.
+   - Stepped in `Player`'s fixed-tick loop on `Player::jobs` right before script `on_tick` hooks (`step_nav_queue`). Requests submitted on tick `N` are processed starting on tick `N + 1` in fixed FIFO batches and published in exact FIFO order on the game thread for reproducible delivery ticks.
+   - Opaque generational `PathTicket` (`NavTicket` userdata in Luau) is consumed once; mesh change/removal yields `"stale"` once then `"invalid"`; cancellation yields `"cancelled"` once then `"invalid"`; save-game load (`Player::load_save`, `Scripts::after_load`) and Editor Stop (`Player::end_run`, `finish_play`) call `reset_for_world_restore()` so old tickets return `"invalid"` and can never alias new requests.
+3. **Luau API (`nav` table & `script_types.rs`):**
+   - `nav.path_batch(requests)` — direct Luau C-API stack marshalling (`nav_path_batch_c`, zero `lua_ref`/`lua_unref` churn), returning `{ { status, points? }, ... }` in input order. Measured end-to-end on Sponza (7w+main, release, including input parse, result tables, and Luau GC): **`6.29×–6.52×`** over `nav.path` loop at `N = 1,000` (`6,021 → 923 µs`), **`6.10×–6.33×`** at `N = 500`, **`4.63×–5.28×`** at `N = 100`.
+   - `nav.request_path(from, to)` → `(NavTicket?, ("queue_full" | "no_mesh" | "invalid")?)`.
+   - `nav.poll_path(ticket)` → `({ vector }?, "pending" | "complete" | "partial" | "none" | "stale" | "cancelled" | "invalid")`.
+   - `nav.cancel_path(ticket)` → `boolean`.

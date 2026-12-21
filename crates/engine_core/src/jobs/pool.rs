@@ -157,6 +157,7 @@ impl ThreadPoolBuilder {
                     }
                     drop(started);
                     registry.wait_until(index, || registry.terminate.load(Ordering::Acquire));
+                    registry.unbind_worker();
                 })
                 .map_err(BuildError::Spawn)?;
             // On error, dropping `pool` shuts down the workers spawned so far.
@@ -256,20 +257,33 @@ impl ThreadPool {
         self.registry.request_release();
     }
 
+    /// Maximum total participants (`workers + external_participants`) supported by a pool.
+    pub const fn max_participants() -> usize {
+        MAX_PARTICIPANTS
+    }
+
     /// Number of worker threads.
     pub fn num_workers(&self) -> usize {
         self.registry.num_workers
     }
 
-    /// Makes the calling thread a participant of this pool for the pool's lifetime: its
-    /// calls run jobs directly, and while it waits it executes other jobs. A thread can be
-    /// a participant of one pool at a time; registering with another pool detaches it
-    /// from the previous one.
+    /// Makes the calling thread a participant of this pool: its calls run jobs directly, and
+    /// while it waits it executes other jobs. A thread can participate in one pool at a time;
+    /// registering with another pool detaches it from the previous one. Dedicated worker
+    /// threads of any pool cannot register externally and receive `Err(RegisterError)`.
     pub fn register_current_thread(&self) -> Result<(), RegisterError> {
         self.registry
             .bind_external()
             .map(|_| ())
             .ok_or(RegisterError)
+    }
+
+    /// Detaches the calling thread's external participation from this pool (if currently
+    /// registered here), leaving thread-local state clean before the pool drops or another
+    /// pool is used. The slot stays reserved for this thread for the pool's lifetime:
+    /// registering again from this thread reuses it, another thread needs its own slot.
+    pub fn unregister_current_thread(&self) {
+        self.registry.unbind_external();
     }
 
     /// Whether the calling thread is a worker or a registered participant of this pool.

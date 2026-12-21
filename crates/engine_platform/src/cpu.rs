@@ -11,7 +11,9 @@ use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
 use windows_sys::Win32::System::SystemInformation::{
     CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessAffinityMask, GetProcessDefaultCpuSets,
+};
 
 /// One logical processor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +38,8 @@ pub struct CpuSet {
     pub parked: bool,
     /// Reserved for exclusive use by some process.
     pub allocated: bool,
+    /// When [`Self::allocated`] is true, whether the reservation belongs to this process.
+    pub allocated_to_target_process: bool,
     /// Reserved for real-time use.
     pub realtime: bool,
 }
@@ -127,6 +131,7 @@ impl CpuTopology {
                     scheduling_class,
                     parked: flags & 0x1 != 0,
                     allocated: flags & 0x2 != 0,
+                    allocated_to_target_process: flags & 0x4 != 0,
                     realtime: flags & 0x8 != 0,
                 });
             }
@@ -204,6 +209,101 @@ impl CpuTopology {
         caches.len()
     }
 
+    /// Number of distinct processor groups.
+    pub fn groups(&self) -> usize {
+        let mut groups: Vec<u16> = self.sets.iter().map(|s| s.group).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        groups.len()
+    }
+
+    /// Number of distinct NUMA nodes.
+    pub fn numa_nodes(&self) -> usize {
+        let mut nodes: Vec<u8> = self.sets.iter().map(|s| s.numa_node).collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes.len()
+    }
+
+    /// Filters this topology down to logical processors actually available to the current
+    /// process: excludes sets reserved exclusively for other processes, honors
+    /// `GetProcessDefaultCpuSets` when set, and honors `GetProcessAffinityMask` on
+    /// single-group processes. Falls back to `self.clone()` if filtering yields empty.
+    pub fn available_for_process(&self) -> Self {
+        let default_ids = process_default_cpu_sets().unwrap_or_default();
+        let single_group = self.sets.iter().all(|s| s.group == 0);
+        let affinity_mask = if single_group {
+            process_affinity_mask()
+        } else {
+            None
+        };
+        self.filter_available(
+            (!default_ids.is_empty()).then_some(default_ids.as_slice()),
+            affinity_mask,
+        )
+    }
+
+    /// Pure filtering helper for [`Self::available_for_process`] and unit tests.
+    pub fn filter_available(
+        &self,
+        default_cpu_sets: Option<&[u32]>,
+        group0_affinity_mask: Option<usize>,
+    ) -> Self {
+        let filtered: Vec<CpuSet> = self
+            .sets
+            .iter()
+            .copied()
+            .filter(|s| !s.allocated || s.allocated_to_target_process)
+            .filter(|s| default_cpu_sets.is_none_or(|allowed| allowed.contains(&s.id)))
+            .filter(|s| {
+                group0_affinity_mask.is_none_or(|mask| {
+                    if s.group != 0 {
+                        true
+                    } else if usize::from(s.logical_index) < usize::BITS as usize {
+                        (mask & (1usize << s.logical_index)) != 0
+                    } else {
+                        false
+                    }
+                })
+            })
+            .collect();
+        if filtered.is_empty() {
+            self.clone()
+        } else {
+            Self { sets: filtered }
+        }
+    }
+
+    /// Returns one primary logical CPU set ID per distinct physical core `(group, core_index)`,
+    /// optionally restricted to `efficiency_class`. Never assumes even/odd logical numbering:
+    /// picks the highest `scheduling_class` sibling per physical core (tie-breaking by lowest
+    /// `logical_index`), ordered by `(numa_node, last_level_cache, group, core_index)`.
+    pub fn primary_logical_per_core_ids(&self, efficiency_class: Option<u8>) -> Vec<u32> {
+        let mut by_core: Vec<CpuSet> = self
+            .sets
+            .iter()
+            .copied()
+            .filter(|s| efficiency_class.is_none_or(|c| s.efficiency_class == c))
+            .collect();
+        // Sort so each physical core's best representative appears first.
+        by_core.sort_unstable_by(|a, b| {
+            (a.numa_node, a.last_level_cache, a.group, a.core_index)
+                .cmp(&(b.numa_node, b.last_level_cache, b.group, b.core_index))
+                .then_with(|| b.scheduling_class.cmp(&a.scheduling_class))
+                .then_with(|| a.logical_index.cmp(&b.logical_index))
+        });
+        let mut ids = Vec::new();
+        let mut last_core: Option<(u16, u8)> = None;
+        for s in by_core {
+            let key = (s.group, s.core_index);
+            if last_core != Some(key) {
+                ids.push(s.id);
+                last_core = Some(key);
+            }
+        }
+        ids
+    }
+
     /// One-line summary for logs and reports, for example
     /// `16 logical / 8 cores, 1 LLC, homogeneous`.
     pub fn summary(&self) -> String {
@@ -225,6 +325,49 @@ impl CpuTopology {
     }
 }
 
+fn process_default_cpu_sets() -> io::Result<Vec<u32>> {
+    let mut required = 0u32;
+    // SAFETY: querying required buffer length with null pointer and length 0.
+    let ok = unsafe {
+        GetProcessDefaultCpuSets(GetCurrentProcess(), core::ptr::null_mut(), 0, &mut required)
+    };
+    if ok == 0 {
+        // SAFETY: reads calling thread's Win32 last-error code.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+    }
+    if required == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ids = vec![0u32; required as usize];
+    let mut returned = 0u32;
+    // SAFETY: `ids` has capacity `required` elements.
+    let ok = unsafe {
+        GetProcessDefaultCpuSets(
+            GetCurrentProcess(),
+            ids.as_mut_ptr(),
+            required,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    ids.truncate(returned as usize);
+    Ok(ids)
+}
+
+fn process_affinity_mask() -> Option<usize> {
+    let mut process_mask = 0usize;
+    let mut system_mask = 0usize;
+    // SAFETY: valid writable pointers and pseudo-handle from `GetCurrentProcess`.
+    let ok =
+        unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) };
+    (ok != 0 && process_mask != 0).then_some(process_mask)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +384,7 @@ mod tests {
             scheduling_class: 0,
             parked: false,
             allocated: false,
+            allocated_to_target_process: false,
             realtime: false,
         }
     }
@@ -293,6 +437,72 @@ mod tests {
         assert_eq!(
             topology.summary(),
             "3 logical / 2 cores, 2 LLC, homogeneous"
+        );
+    }
+
+    #[test]
+    fn primary_per_core_and_availability_do_not_assume_even_smt_numbering() {
+        // Non-even SMT siblings: core 0 has L0 & L4, core 1 has L1 & L5 (with higher scheduling
+        // class on L5), core 2 has L2 (reserved for another process) & L6 (available).
+        let mut sets = vec![
+            CpuSet {
+                logical_index: 0,
+                scheduling_class: 1,
+                ..set(100, 0, 0, 0)
+            },
+            CpuSet {
+                logical_index: 4,
+                scheduling_class: 0,
+                ..set(104, 0, 0, 0)
+            },
+            CpuSet {
+                logical_index: 1,
+                scheduling_class: 0,
+                ..set(101, 1, 0, 0)
+            },
+            CpuSet {
+                logical_index: 5,
+                scheduling_class: 2,
+                ..set(105, 1, 0, 0)
+            },
+            CpuSet {
+                logical_index: 2,
+                allocated: true,
+                allocated_to_target_process: false,
+                ..set(102, 2, 0, 1)
+            },
+            CpuSet {
+                logical_index: 6,
+                ..set(106, 2, 0, 1)
+            },
+        ];
+        // Second processor group on NUMA node 1.
+        sets.push(CpuSet {
+            group: 1,
+            logical_index: 0,
+            numa_node: 1,
+            ..set(200, 0, 0, 2)
+        });
+        let topo = CpuTopology::from_sets(sets);
+        assert_eq!(topo.groups(), 2);
+        assert_eq!(topo.numa_nodes(), 2);
+
+        let avail = topo.filter_available(None, None);
+        // L2 (id 102) was excluded as allocated to another process; L6 (106) stays.
+        assert_eq!(avail.sets().len(), 6);
+        assert_eq!(avail.physical_cores(None), 4);
+        assert_eq!(
+            avail.primary_logical_per_core_ids(None),
+            vec![100, 105, 106, 200]
+        );
+
+        // Restrict via process default CPU sets (like simulated 2-core config).
+        let restricted = topo.filter_available(Some(&[100, 104, 101, 105]), None);
+        assert_eq!(restricted.physical_cores(None), 2);
+        assert_eq!(restricted.sets().len(), 4);
+        assert_eq!(
+            restricted.primary_logical_per_core_ids(None),
+            vec![100, 105]
         );
     }
 }

@@ -53,6 +53,9 @@ thread_local! {
     /// The pool this thread participates in and its slot index. The address of this
     /// thread-local also serves as the thread's identity for `Slot::bound`.
     static CURRENT: Cell<(*const Registry, usize)> = const { Cell::new((ptr::null(), 0)) };
+    /// True while this thread is a dedicated worker of a pool: worker threads must never
+    /// overwrite `CURRENT` by registering as external participants of a second pool.
+    static IS_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
 /// State only the participant bound to a slot may touch.
@@ -160,15 +163,44 @@ impl Registry {
                 .store(ptr::from_ref(c) as usize, Ordering::Release);
             c.set((ptr::from_ref(self), index));
         });
+        IS_WORKER.with(|w| w.set(true));
     }
 
-    /// Binds the calling thread to a free external slot. Returns the slot index.
+    /// Clears worker thread-local state on worker exit.
+    pub(crate) fn unbind_worker(&self) {
+        CURRENT.with(|c| {
+            if ptr::eq(c.get().0, self) {
+                c.set((ptr::null(), 0));
+            }
+        });
+        IS_WORKER.with(|w| w.set(false));
+    }
+
+    /// Binds the calling thread to a free external slot. Returns the slot index, or `None` if
+    /// no external slot is free or the thread is a dedicated worker of a pool.
     pub(crate) fn bind_external(&self) -> Option<usize> {
+        if IS_WORKER.with(Cell::get) {
+            return None;
+        }
         if let Some(index) = self.current_index() {
             return Some(index);
         }
         CURRENT.with(|c| {
             let me = ptr::from_ref(c) as usize;
+            // Reuse a slot previously bound to this thread (e.g. after `unbind_external`).
+            for index in self.num_workers..self.slots.len() {
+                // TLS addresses can be recycled after a thread exits. The stored handle
+                // is immutable and wake_participant must unpark this exact thread.
+                if self.slots[index].bound.load(Ordering::Acquire) == me
+                    && self.slots[index]
+                        .thread
+                        .get()
+                        .is_some_and(|t| t.id() == thread::current().id())
+                {
+                    c.set((ptr::from_ref(self), index));
+                    return Some(index);
+                }
+            }
             for index in self.num_workers..self.slots.len() {
                 let slot = &self.slots[index];
                 if slot
@@ -185,6 +217,17 @@ impl Registry {
         })
     }
 
+    /// Detaches the calling thread from this pool's thread-local binding if it is currently
+    /// registered as an external participant of `self`. No-op for workers or other pools.
+    pub(crate) fn unbind_external(&self) {
+        if IS_WORKER.with(Cell::get) {
+            return;
+        }
+        if self.current_index().is_some() {
+            CURRENT.with(|c| c.set((ptr::null(), 0)));
+        }
+    }
+
     /// The calling thread's slot index, if it participates in this pool.
     #[inline]
     pub(crate) fn current_index(&self) -> Option<usize> {
@@ -193,6 +236,7 @@ impl Registry {
             // Compare addresses first: `registry` may dangle if the thread was bound to a
             // pool that has been dropped since, so it is only dereferenced via `self`.
             if ptr::eq(registry, self)
+                && index < self.slots.len()
                 && self.slots[index].bound.load(Ordering::Relaxed) == ptr::from_ref(c) as usize
             {
                 Some(index)

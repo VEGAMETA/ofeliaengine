@@ -196,15 +196,21 @@ void engine_nav_free(void* data)
 	dtFree(data);
 }
 
-// A navmesh and a query over it.
+// An immutable navmesh (after all tiles are loaded). Safe for concurrent read-only queries
+// from independent `EngineNavQuery` contexts (MT-5).
 struct EngineNavMesh
 {
 	dtNavMesh* mesh;
+};
+
+// Independent Detour query context bound read-only to a shared `EngineNavMesh`.
+struct EngineNavQuery
+{
 	dtNavMeshQuery* query;
 	dtQueryFilter filter;
 };
 
-EngineNavMesh* engine_nav_create(const float* origin, float tile_width, int max_tiles, int max_polys, int max_nodes)
+EngineNavMesh* engine_nav_create(const float* origin, float tile_width, int max_tiles, int max_polys)
 {
 	dtNavMeshParams params;
 	std::memset(&params, 0, sizeof(params));
@@ -219,16 +225,8 @@ EngineNavMesh* engine_nav_create(const float* origin, float tile_width, int max_
 		dtFreeNavMesh(mesh);
 		return nullptr;
 	}
-	dtNavMeshQuery* query = dtAllocNavMeshQuery();
-	if (!query || dtStatusFailed(query->init(mesh, max_nodes)))
-	{
-		dtFreeNavMeshQuery(query);
-		dtFreeNavMesh(mesh);
-		return nullptr;
-	}
 	EngineNavMesh* nav = new EngineNavMesh();
 	nav->mesh = mesh;
-	nav->query = query;
 	return nav;
 }
 
@@ -236,9 +234,31 @@ void engine_nav_destroy(EngineNavMesh* nav)
 {
 	if (!nav)
 		return;
-	dtFreeNavMeshQuery(nav->query);
 	dtFreeNavMesh(nav->mesh);
 	delete nav;
+}
+
+EngineNavQuery* engine_nav_query_create(const EngineNavMesh* nav, int max_nodes)
+{
+	if (!nav || !nav->mesh)
+		return nullptr;
+	dtNavMeshQuery* query = dtAllocNavMeshQuery();
+	if (!query || dtStatusFailed(query->init(nav->mesh, max_nodes)))
+	{
+		dtFreeNavMeshQuery(query);
+		return nullptr;
+	}
+	EngineNavQuery* q = new EngineNavQuery();
+	q->query = query;
+	return q;
+}
+
+void engine_nav_query_destroy(EngineNavQuery* q)
+{
+	if (!q)
+		return;
+	dtFreeNavMeshQuery(q->query);
+	delete q;
 }
 
 // Adds a tile from a copy of `bytes` (Detour writes its links into the tile's data).
@@ -313,11 +333,11 @@ int engine_nav_edges(const EngineNavMesh* nav, float* out, unsigned char* bounda
 }
 
 // The nearest point on the mesh to `point`, within `extent` of it. Returns 1 when found.
-int engine_nav_nearest(const EngineNavMesh* nav, const float* point, const float* extent, float* out)
+int engine_nav_nearest(const EngineNavQuery* q, const float* point, const float* extent, float* out)
 {
 	dtPolyRef ref = 0;
 	float nearest[3];
-	if (dtStatusFailed(nav->query->findNearestPoly(point, extent, &nav->filter, &ref, nearest)) || ref == 0)
+	if (dtStatusFailed(q->query->findNearestPoly(point, extent, &q->filter, &ref, nearest)) || ref == 0)
 		return 0;
 	rcVcopy(out, nearest);
 	return 1;
@@ -326,28 +346,28 @@ int engine_nav_nearest(const EngineNavMesh* nav, const float* point, const float
 // A path from `start` to `end` (each snapped to the mesh within `extent`): its corners into
 // `out` (3 floats each, at most `max_points`), their count in `*count`. Returns 0 when there
 // is none, 1 for a complete path, 2 for one to the reachable point nearest `end`.
-int engine_nav_path(EngineNavMesh* nav, const float* start, const float* end, const float* extent,
+int engine_nav_path(EngineNavQuery* q, const float* start, const float* end, const float* extent,
 	unsigned long long* polys, int max_polys, float* out, int max_points, int* count)
 {
 	*count = 0;
 	dtPolyRef start_ref = 0, end_ref = 0;
 	float a[3], b[3];
-	if (dtStatusFailed(nav->query->findNearestPoly(start, extent, &nav->filter, &start_ref, a)) || !start_ref)
+	if (dtStatusFailed(q->query->findNearestPoly(start, extent, &q->filter, &start_ref, a)) || !start_ref)
 		return 0;
-	if (dtStatusFailed(nav->query->findNearestPoly(end, extent, &nav->filter, &end_ref, b)) || !end_ref)
+	if (dtStatusFailed(q->query->findNearestPoly(end, extent, &q->filter, &end_ref, b)) || !end_ref)
 		return 0;
 	int npolys = 0;
 	dtPolyRef* path = (dtPolyRef*)polys;
-	dtStatus status = nav->query->findPath(start_ref, end_ref, a, b, &nav->filter, path, &npolys, max_polys);
+	dtStatus status = q->query->findPath(start_ref, end_ref, a, b, &q->filter, path, &npolys, max_polys);
 	if (dtStatusFailed(status) || npolys == 0)
 		return 0;
 	float target[3];
 	rcVcopy(target, b);
 	const bool partial = path[npolys - 1] != end_ref || dtStatusDetail(status, DT_PARTIAL_RESULT);
 	if (path[npolys - 1] != end_ref)
-		nav->query->closestPointOnPoly(path[npolys - 1], b, target, nullptr);
+		q->query->closestPointOnPoly(path[npolys - 1], b, target, nullptr);
 	int n = 0;
-	dtStatus straight_status = nav->query->findStraightPath(a, target, path, npolys, out, nullptr, nullptr, &n, max_points);
+	dtStatus straight_status = q->query->findStraightPath(a, target, path, npolys, out, nullptr, nullptr, &n, max_points);
 	if (dtStatusFailed(straight_status) || n <= 0)
 		return 0;
 	const bool truncated = dtStatusDetail(status, DT_BUFFER_TOO_SMALL)
@@ -359,17 +379,17 @@ int engine_nav_path(EngineNavMesh* nav, const float* start, const float* end, co
 // Walks a straight line along the mesh from `start` (snapped within `extent`) towards `end`:
 // the fraction of the way it gets before a wall (FLT_MAX when it reaches `end`), or -1 when
 // `start` is off the mesh.
-float engine_nav_raycast(EngineNavMesh* nav, const float* start, const float* end, const float* extent)
+float engine_nav_raycast(EngineNavQuery* q, const float* start, const float* end, const float* extent)
 {
 	dtPolyRef ref = 0;
 	float a[3];
-	if (dtStatusFailed(nav->query->findNearestPoly(start, extent, &nav->filter, &ref, a)) || !ref)
+	if (dtStatusFailed(q->query->findNearestPoly(start, extent, &q->filter, &ref, a)) || !ref)
 		return -1.0f;
 	float t = 0.0f;
 	float normal[3];
 	dtPolyRef visited[64];
 	int nvisited = 0;
-	if (dtStatusFailed(nav->query->raycast(ref, a, end, &nav->filter, &t, normal, visited, &nvisited, 64)))
+	if (dtStatusFailed(q->query->raycast(ref, a, end, &q->filter, &t, normal, visited, &nvisited, 64)))
 		return -1.0f;
 	return t;
 }

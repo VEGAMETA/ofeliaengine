@@ -501,6 +501,9 @@ pub struct Player {
     runtime: Runtime<InstanceId>,
     /// The meshes and materials scenes name (ADR 0108), and the models drawn with them.
     assets: crate::Assets,
+    /// Shared, lazily created background CPU pool (`clamp(P / 2, 1, 4)` `BelowNormal` workers,
+    /// MT-10) shared across texture compression, collider cooking, and editor nav baking.
+    bg_jobs: crate::loading::BackgroundJobs,
     /// Blockout brushes' meshes (ADR 0110).
     blockout: crate::Blockout,
     /// The authored 2D colliders' Box2D world, created on demand.
@@ -666,6 +669,18 @@ pub struct Player {
     sprites: crate::sprites::Sprites,
     /// Active 2D lights and shadow occluders extracted for orthographic views (ADR 0125 E13-6).
     lights2d: crate::lights2d::Lights2d,
+    /// RAII guard unregistering the frame thread from `jobs` on drop or early `Player::new`
+    /// failure (MT-2).
+    _main_thread_jobs: MainThreadJobGuard,
+}
+
+/// Detaches the creating thread from the player's foreground job pool on drop.
+struct MainThreadJobGuard(Arc<ThreadPool>);
+
+impl Drop for MainThreadJobGuard {
+    fn drop(&mut self) {
+        self.0.unregister_current_thread();
+    }
 }
 
 /// The view in a window of its own (ADR 0107 E3-4: the editor's Play): the scene drawn
@@ -861,11 +876,10 @@ impl Player {
             (None, None)
         };
         let phase = Instant::now();
-        let jobs = Arc::new(
-            ThreadPool::builder()
-                .build()
-                .map_err(AppError::at("the job system"))?,
-        );
+        let (jobs, main_thread_jobs, jobs_note) = build_player_jobs()?;
+        if let Some(note) = jobs_note {
+            startup.notes.push(note);
+        }
         startup.phases.push(("job system", ms(phase)));
         let gpu = gpu
             .join()
@@ -1233,6 +1247,7 @@ impl Player {
             None => None,
         };
 
+        let bg_jobs = crate::loading::BackgroundJobs::default();
         let scene_lighting = SceneLighting::new(&mut runtime.world);
         let mut player = Self {
             runtime,
@@ -1335,7 +1350,9 @@ impl Player {
             physics_error: None,
             sprites,
             lights2d,
-            assets: assets(settings),
+            _main_thread_jobs: main_thread_jobs,
+            assets: assets(settings, bg_jobs.clone()),
+            bg_jobs,
             blockout: crate::Blockout::new(),
             physics2d: None,
             scripts: None,
@@ -1372,6 +1389,10 @@ impl Player {
         if debugger.is_some() {
             player.settings.debuggable_scripts = true;
         }
+        player
+            .runtime
+            .world
+            .insert_resource(engine_nav::NavPathQueue::default());
         // The scripts before any scene: scenes name their components (ADR 0114 §1).
         if let Some(project) = &settings.project {
             let folder = project.join("scripts");
@@ -1379,7 +1400,10 @@ impl Player {
                 let world = &mut player.runtime.world;
                 let script_settings = player.settings.script_settings();
                 match crate::scripts::Scripts::load_with(world, project, &folder, script_settings) {
-                    Ok(scripts) => player.scripts = Some(Box::new(scripts)),
+                    Ok(mut scripts) => {
+                        scripts.set_jobs(Some(Arc::clone(&player.jobs)));
+                        player.scripts = Some(Box::new(scripts));
+                    }
                     Err(e) => {
                         log::error!(target: "script", "the scripts' VM: {e}");
                     }
@@ -1403,6 +1427,7 @@ impl Player {
                 .as_ref()
                 .map_or(1, |physics| physics.collision_steps);
             let mut own = crate::ScenePhysics::with_collision_steps(physics, collision_steps)?;
+            own.physics().set_jobs(Some(Arc::clone(&player.jobs)));
             if let Some(pack) = &settings.pack {
                 let jobs = Arc::clone(&player.jobs);
                 let instances = player.scene_info.instances.clone();
@@ -1459,10 +1484,12 @@ impl Player {
             let next = project
                 .as_ref()
                 .map(|settings| {
-                    crate::ScenePhysics::with_collision_steps(
+                    let mut own = crate::ScenePhysics::with_collision_steps(
                         &settings.settings,
                         settings.collision_steps,
-                    )
+                    )?;
+                    own.physics().set_jobs(Some(Arc::clone(&self.jobs)));
+                    Ok::<_, AppError>(own)
                 })
                 .transpose()?;
             if let Some(old) = &mut self.own_physics {
@@ -1769,6 +1796,13 @@ impl Player {
             self.runtime
                 .world
                 .remove_resource::<crate::SensorEvents2d>();
+        }
+        if let Some(queue) = self
+            .runtime
+            .world
+            .resource_mut::<engine_nav::NavPathQueue>()
+        {
+            queue.reset_for_world_restore();
         }
     }
 
@@ -2410,8 +2444,10 @@ impl Player {
         if self.scripts.is_none() {
             let world = &mut self.runtime.world;
             let settings = self.settings.script_settings();
-            let scripts = crate::scripts::Scripts::load_with(world, &project, &folder, settings)
-                .map_err(|e| e.to_string())?;
+            let mut scripts =
+                crate::scripts::Scripts::load_with(world, &project, &folder, settings)
+                    .map_err(|e| e.to_string())?;
+            scripts.set_jobs(Some(Arc::clone(&self.jobs)));
             self.scripts = Some(Box::new(scripts));
             // The project's first script: the host made now loads every file, this one too.
             let names: Vec<String> = self
@@ -2576,6 +2612,7 @@ impl Player {
         self.navigation_scene = None;
         if std::mem::take(&mut self.scene_navigation) {
             self.runtime.world.remove_resource::<engine_nav::NavMesh>();
+            crate::scripts::sync_nav_queue(&mut self.runtime.world, Some(&self.jobs));
         }
     }
 
@@ -2618,6 +2655,7 @@ impl Player {
         };
         let mesh = engine_nav::NavMesh::new(&data).map_err(AppError::at("the navigation mesh"))?;
         self.runtime.world.insert_resource(mesh);
+        crate::scripts::sync_nav_queue(&mut self.runtime.world, Some(&self.jobs));
         self.scene_navigation = from_scene;
         Ok(true)
     }
@@ -2751,6 +2789,25 @@ impl Player {
     /// The device.
     pub fn device(&self) -> &Arc<Device> {
         &self.device
+    }
+
+    /// The player's foreground job pool, sized to available physical cores with the frame
+    /// thread registered as a participant.
+    pub fn jobs(&self) -> &Arc<ThreadPool> {
+        &self.jobs
+    }
+
+    /// The unified background CPU job pool (`clamp(P / 2, 1, 4)` `BelowNormal` workers, MT-10),
+    /// lazily created on first use and shared across texture compression, collider cooking, and
+    /// editor navigation baking so background CPU work stays within one bounded budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the OS refuses to spawn the background worker threads.
+    pub fn background_jobs(&self) -> Result<Arc<ThreadPool>, AppError> {
+        self.bg_jobs
+            .pool()
+            .map_err(AppError::at("the background job pool"))
     }
 
     /// The timeline semaphore that reaches a frame's number ([`FrameReport::number`]) when
@@ -3730,6 +3787,7 @@ impl Player {
             // lights and occluders it moved; the frame asks for the images of new sprites.
             let sprites = RefCell::new(&mut self.sprites);
             let lights2d = RefCell::new(&mut self.lights2d);
+            let jobs = Arc::clone(&self.jobs);
             let present = |world: &mut World, (): &(), alpha: f32| {
                 // The preview drawn: the scene's own values back (see above).
                 for kept in anim_kept.drain(..) {
@@ -3862,6 +3920,9 @@ impl Player {
                         // The graphs animators name known before the scripts run, so they
                         // find their parameters (ADR 0124's E12-5c).
                         assets.borrow_mut().know_graphs(world);
+                        // Asynchronous navigation path queue (MT-5): requests submitted on tick N
+                        // are evaluated in deterministic FIFO batches on tick N+1 before `on_tick`.
+                        crate::scripts::step_nav_queue(world, Some(&jobs));
                         if let Some(scripts) = scripts_cell.borrow_mut().as_mut() {
                             let game = game_cell.borrow();
                             let own = own_physics.borrow();
@@ -4140,6 +4201,8 @@ impl Player {
         // An orthographic main camera's view is a 2D view (ADR 0125): its sprites instead
         // of the scene passes.
         let two_d = camera.is_orthographic();
+        self.sprites
+            .prune(&mut self.runtime.world, &mut self.assets, two_d);
         let two_d_lit = two_d && self.lights2d.has_active(&self.runtime.world);
         let prepare = PrepareContext {
             device: &self.device,
@@ -5493,6 +5556,10 @@ impl Player {
         cameras.for_each(world, |camera| camera.cut());
         // Every sound starts again where the save had it (ADR 0105).
         self.sound.after_load(world);
+        // Asynchronous navigation tickets from before the save load are invalidated (MT-5).
+        if let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>() {
+            queue.reset_for_world_restore();
+        }
         // Scripts' timers set again, their `on_load` at the next tick (ADR 0114 §8).
         if let Some(scripts) = self.scripts.as_deref_mut() {
             scripts.after_load(world);
@@ -5666,8 +5733,9 @@ fn project_input(root: &Path) -> Result<Option<engine_input::InputMap>, String> 
 
 /// The assets of `settings`' project, with its derived data cache when it gives one (a
 /// cache that cannot be opened leaves textures uncompressed, said in the log).
-fn assets(settings: &PlayerSettings) -> crate::Assets {
-    let mut assets = crate::Assets::new(settings.project.clone().unwrap_or_default());
+fn assets(settings: &PlayerSettings, bg_jobs: crate::loading::BackgroundJobs) -> crate::Assets {
+    let mut assets =
+        crate::Assets::new_with_bg_jobs(settings.project.clone().unwrap_or_default(), bg_jobs);
     // A built game's (ADR 0126's G3a): its textures compressed and its colliders cooked at
     // build time, read from its one file.
     let pack = settings
@@ -5747,6 +5815,46 @@ pub(crate) fn load_layout(path: &Path) -> crate::MixerFile {
         log::warn!(target: "engine_app::sound", "{e}: the built-in buses play");
         crate::MixerFile::builtin()
     })
+}
+
+/// Builds the player's foreground job pool and registers the frame thread as an external
+/// participant (ADR 0002 / MT-2).
+///
+/// Sizes workers to `avail_physical - 1` (clamped to `1..=(MAX_PARTICIPANTS - 2)`) based on
+/// `CpuTopology::available_for_process()` so foreground threads match available physical
+/// cores (1 registered main thread + `P - 1` workers) without hard affinity or overriding
+/// Windows' default SMT-aware scheduler.
+fn build_player_jobs() -> Result<(Arc<ThreadPool>, MainThreadJobGuard, Option<String>), AppError> {
+    const EXTERNAL_SLOTS: usize = 2;
+    let max_workers = ThreadPool::max_participants().saturating_sub(EXTERNAL_SLOTS);
+    let fallback_logical =
+        std::thread::available_parallelism().map_or(2, core::num::NonZeroUsize::get);
+
+    #[cfg(windows)]
+    let (avail_physical, avail_logical) = engine_platform::cpu::CpuTopology::query()
+        .ok()
+        .map(|t| t.available_for_process())
+        .map_or((fallback_logical.max(1), fallback_logical.max(1)), |t| {
+            (t.physical_cores(None).max(1), t.sets().len().max(1))
+        });
+    #[cfg(not(windows))]
+    let (avail_physical, avail_logical) = (fallback_logical.max(1), fallback_logical.max(1));
+
+    let workers = avail_physical.saturating_sub(1).clamp(1, max_workers);
+    let jobs = Arc::new(
+        ThreadPool::builder()
+            .workers(workers)
+            .external_participants(EXTERNAL_SLOTS)
+            .build()
+            .map_err(AppError::at("the job system"))?,
+    );
+    let _ = jobs.register_current_thread();
+    let guard = MainThreadJobGuard(Arc::clone(&jobs));
+    let note = Some(format!(
+        "job pool: {workers} workers (P={avail_physical}, L={avail_logical}), \
+         main thread registered, default OS scheduling"
+    ));
+    Ok((jobs, guard, note))
 }
 
 #[cfg(test)]

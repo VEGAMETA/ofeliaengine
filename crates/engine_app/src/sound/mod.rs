@@ -683,11 +683,16 @@ impl Tracks {
             }
             let mut gone = self.list.swap_remove(i);
             gone.stop(audio);
-            if let Some(slot) = self.of.get_mut(gone.entity.index() as usize) {
+            // A new generation can already own this entity index. Only retire or
+            // move an index entry if it still points at the track being changed.
+            if let Some(slot) = self.of.get_mut(gone.entity.index() as usize)
+                && *slot == i as u32
+            {
                 *slot = u32::MAX;
             }
             if let Some(moved) = self.list.get(i)
                 && let Some(slot) = self.of.get_mut(moved.entity.index() as usize)
+                && *slot == self.list.len() as u32
             {
                 *slot = i as u32;
             }

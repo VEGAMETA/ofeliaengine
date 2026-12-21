@@ -350,10 +350,33 @@ declare physics: {
     filter: (layers: { string }) -> PhysicsFilter,
 }
 
+-- Opaque handle for an asynchronous pathfinding request (`nav.request_path`).
+declare extern type NavTicket with
+end
+
+export type NavPathBatchRequest = {
+    from: vector,
+    to: vector,
+}
+
+export type NavPathBatchResult = {
+    status: "complete" | "partial" | "none",
+    points: { vector }?,
+}
+
 -- Queries the scene's baked navigation mesh.
 declare nav: {
     closest: (point: vector) -> vector?,
     path: (from: vector, to: vector) -> ({ vector }?, "complete" | "partial" | "none"),
+    -- Evaluates a batch of path requests in parallel and returns results in input order.
+    path_batch: (requests: { NavPathBatchRequest }) -> { NavPathBatchResult },
+    -- Enqueues a path request for evaluation starting on the next simulation tick.
+    -- Returns `nil, "queue_full"` when the bounded queue or result memory cap is reached.
+    request_path: (from: vector, to: vector) -> (NavTicket?, ("queue_full" | "no_mesh" | "invalid")?),
+    -- Polls an async path ticket (consumed once upon completion, cancellation, or staleness).
+    poll_path: (ticket: NavTicket) -> ({ vector }?, "pending" | "complete" | "partial" | "none" | "stale" | "cancelled" | "invalid"),
+    -- Cancels a pending or unpolled ready ticket.
+    cancel_path: (ticket: NavTicket) -> boolean,
     raycast: (from: vector, to: vector) -> (number?, "reached" | "blocked" | "off_mesh"),
 }
 
