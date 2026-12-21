@@ -189,7 +189,14 @@ impl Registry {
             let me = ptr::from_ref(c) as usize;
             // Reuse a slot previously bound to this thread (e.g. after `unbind_external`).
             for index in self.num_workers..self.slots.len() {
-                if self.slots[index].bound.load(Ordering::Acquire) == me {
+                // TLS addresses can be recycled after a thread exits. The stored handle
+                // is immutable and wake_participant must unpark this exact thread.
+                if self.slots[index].bound.load(Ordering::Acquire) == me
+                    && self.slots[index]
+                        .thread
+                        .get()
+                        .is_some_and(|t| t.id() == thread::current().id())
+                {
                     c.set((ptr::from_ref(self), index));
                     return Some(index);
                 }
@@ -229,6 +236,7 @@ impl Registry {
             // Compare addresses first: `registry` may dangle if the thread was bound to a
             // pool that has been dropped since, so it is only dereferenced via `self`.
             if ptr::eq(registry, self)
+                && index < self.slots.len()
                 && self.slots[index].bound.load(Ordering::Relaxed) == ptr::from_ref(c) as usize
             {
                 Some(index)

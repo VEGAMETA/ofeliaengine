@@ -80,7 +80,9 @@ Command: `mt_bench --scenario mixed-bg --nav-mode async --duration-secs 600 --ca
   - **CPU frame (excl. wait):** `p50 = 914.3 µs`, `p95 = 1,369.5 µs`, `p99 = 1,627.0 µs`
   - **Frame interval:** `p50 = 2,248.1 µs`, `p95 = 3,105.3 µs`, `p99 = 3,525.2 µs` (hitches >2× median: `71 / 260,333` = `0.027%`)
   - **Input → GPU done:** `p50 = 2,818.4 µs`, `p95 = 3,974.9 µs`, `p99 = 4,457.4 µs`
-- **Stability across 60-second checkpoints (zero thermal/memory/latency drift):**
+- **60-second checkpoints.** The 71 intervals above twice the median miss the
+  frame spike target. Temperatures and memory usage were not sampled. This run
+  predates the integration fixes to job registration and navigation scheduling.
 
 | Elapsed | Frames | OS Threads | Rolling CPU p50 (µs) | Rolling CPU p99 (µs) | Nav Q Depth | Audio p99 / max (µs) | Late / Empty / Stream |
 |---:|---:|---:|---:|---:|---:|---|---|

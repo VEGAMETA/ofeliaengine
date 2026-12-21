@@ -558,9 +558,6 @@ pub struct NavQuery {
     raw: *mut ffi::EngineNavQuery,
     polys: Box<[u64; MAX_POLYS]>,
     corners: Box<[f32; MAX_CORNERS * 3]>,
-    /// Reusable per-context output scratch used by [`NavQueryPool::find_paths_batch`].
-    batch_corners: Vec<Vec3>,
-    batch_entries: Vec<(usize, PathStatus, u32, u32)>,
 }
 
 // SAFETY: `NavQuery` exclusively owns its `dtNavMeshQuery` and buffers, and holds a
@@ -588,8 +585,6 @@ impl NavQuery {
             raw,
             polys: Box::new([0; MAX_POLYS]),
             corners: Box::new([0.0; MAX_CORNERS * 3]),
-            batch_corners: Vec::with_capacity(512),
-            batch_entries: Vec::with_capacity(128),
         })
     }
 
@@ -653,38 +648,6 @@ impl NavQuery {
             2 => PathStatus::Partial,
             _ => PathStatus::None,
         }
-    }
-
-    /// Runs `req`, appending corners into `self.batch_corners` and recording the entry in
-    /// `self.batch_entries`.
-    fn run_batch_request(&mut self, index: usize, req: PathRequest) {
-        engine_profiler::zone!("nav::path");
-        let off = self.batch_corners.len() as u32;
-        let mut count = 0i32;
-        // SAFETY: `self.raw` is alive and exclusively borrowed; buffers match passed sizes.
-        let result = unsafe {
-            ffi::engine_nav_path(
-                self.raw,
-                req.from.to_array().as_ptr(),
-                req.to.to_array().as_ptr(),
-                req.extent.to_array().as_ptr(),
-                self.polys.as_mut_ptr(),
-                MAX_POLYS as i32,
-                self.corners.as_mut_ptr(),
-                MAX_CORNERS as i32,
-                &mut count,
-            )
-        };
-        for c in self.corners.chunks_exact(3).take(count.max(0) as usize) {
-            self.batch_corners.push(Vec3::new(c[0], c[1], c[2]));
-        }
-        let status = match result {
-            1 => PathStatus::Complete,
-            2 => PathStatus::Partial,
-            _ => PathStatus::None,
-        };
-        let len = self.batch_corners.len() as u32 - off;
-        self.batch_entries.push((index, status, off, len));
     }
 
     /// Walks a straight line along the mesh from `from` (taken to the mesh within `extent`)
@@ -755,6 +718,14 @@ pub struct PathBatchOut {
     /// Scratch mapping `request_index -> (context_slot, local_offset, corner_count)` used
     /// while compacting worker outputs in deterministic input order.
     remap: Vec<(u8, u32, u32)>,
+    // Output must survive the join. Query contexts must not be held across it.
+    workers: Vec<CachePadded<BatchScratch>>,
+}
+
+#[derive(Debug)]
+struct BatchScratch {
+    corners: Vec<Vec3>,
+    entries: Vec<(usize, PathStatus, u32, u32)>,
 }
 
 impl PathBatchOut {
@@ -766,6 +737,7 @@ impl PathBatchOut {
             ranges: Vec::new(),
             corners: Vec::new(),
             remap: Vec::new(),
+            workers: Vec::new(),
         }
     }
 
@@ -857,14 +829,6 @@ impl Drop for ClaimGuard<'_> {
     }
 }
 
-/// Wrapper allowing disjoint `*mut NavQuery` pointers (guaranteed by `free_mask`) to cross
-/// into `jobs.scope` tasks.
-struct QuerySlotPtr(*mut NavQuery);
-
-// SAFETY: each `QuerySlotPtr` points to a distinct `NavQuery` exclusively claimed via
-// `free_mask` for the duration of the `jobs.scope` call.
-unsafe impl Send for QuerySlotPtr {}
-
 impl NavQueryPool {
     /// Default maximum number of Detour query contexts created by [`Self::for_pool`].
     pub const DEFAULT_MAX_CONTEXTS: usize = 8;
@@ -914,57 +878,31 @@ impl NavQueryPool {
         &self.mesh
     }
 
-    /// Atomically claims up to `max_count` currently free context indices without blocking or
-    /// allocating. Returns `(claimed_bitmask, count)`.
-    fn try_claim_up_to(&self, max_count: usize, out_indices: &mut [usize; 64]) -> (u64, usize) {
-        if max_count == 0 {
-            return (0, 0);
-        }
+    // Only running work can own a context. Never enqueue jobs, yield to the scheduler or
+    // wait for child tasks with a claim held. This includes nested calls from other jobs.
+    fn with_query(&self, required: bool, f: impl FnOnce(&mut NavQuery)) {
         loop {
             let avail = self.free_mask.load(Ordering::Acquire);
             if avail == 0 {
-                return (0, 0);
+                if !required {
+                    return;
+                }
+                std::thread::yield_now();
+                continue;
             }
-            let mut take_mask = 0u64;
-            let mut rem = avail;
-            let mut count = 0usize;
-            while rem != 0 && count < max_count {
-                let bit = rem.trailing_zeros() as usize;
-                out_indices[count] = bit;
-                take_mask |= 1u64 << bit;
-                rem &= rem - 1;
-                count += 1;
-            }
+            let idx = avail.trailing_zeros() as usize;
+            let mask = 1u64 << idx;
             if self
                 .free_mask
-                .compare_exchange_weak(
-                    avail,
-                    avail & !take_mask,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
+                .compare_exchange_weak(avail, avail ^ mask, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                return (take_mask, count);
+                let _guard = ClaimGuard { pool: self, mask };
+                // SAFETY: this bit was exclusively claimed and is released on return or unwind.
+                f(unsafe { &mut *self.slots[idx].get() });
+                return;
             }
         }
-    }
-
-    /// Claims at least one context for the calling thread (only spinning on the caller if
-    /// another thread concurrently owns every context in this pool; worker threads never wait).
-    fn claim_for_batch(&self, desired: usize, out_indices: &mut [usize; 64]) -> (u64, usize) {
-        loop {
-            let (mask, count) = self.try_claim_up_to(desired, out_indices);
-            if count > 0 {
-                return (mask, count);
-            }
-            std::thread::yield_now();
-        }
-    }
-
-    #[inline]
-    fn slot_ptr(&self, idx: usize) -> QuerySlotPtr {
-        QuerySlotPtr(self.slots[idx].get())
     }
 
     /// Single-threaded inline batch evaluation using one claimed context (fallback when no
@@ -976,20 +914,17 @@ impl NavQueryPool {
         if n == 0 {
             return;
         }
-        let mut indices = [0usize; 64];
-        let (mask, _claimed) = self.claim_for_batch(1, &mut indices);
-        let _guard = ClaimGuard { pool: self, mask };
-        // SAFETY: `indices[0]` is exclusively claimed by `_guard`.
-        let q = unsafe { &mut *self.slots[indices[0]].get() };
         out.statuses.reserve(n);
         out.ranges.reserve(n);
-        for req in requests {
-            let off = out.corners.len() as u32;
-            let st = q.path_append(req.from, req.to, req.extent, &mut out.corners);
-            let len = out.corners.len() as u32 - off;
-            out.statuses.push(st);
-            out.ranges.push((off, len));
-        }
+        self.with_query(true, |q| {
+            for req in requests {
+                let off = out.corners.len() as u32;
+                let st = q.path_append(req.from, req.to, req.extent, &mut out.corners);
+                let len = out.corners.len() as u32 - off;
+                out.statuses.push(st);
+                out.ranges.push((off, len));
+            }
+        });
     }
 
     /// Computes paths for `requests` in parallel on `jobs`, writing results into `out` in
@@ -997,9 +932,8 @@ impl NavQueryPool {
     ///
     /// - Batches smaller than [`Self::PARALLEL_THRESHOLD`] (8) run inline on the calling
     ///   thread without waking workers.
-    /// - Larger batches claim up to `min(capacity, workers + 1, chunks)` contexts upfront and
-    ///   dispatch one task per claimed context pulling chunks of `4..8` queries dynamically.
-    ///   Workers never wait on each other and no temporary contexts are created.
+    /// - Larger batches dispatch up to `min(capacity, workers + 1, chunks)` tasks pulling
+    ///   chunks of 4–8 requests. Helpers skip a busy pool. No temporary contexts are created.
     /// - Allocates nothing in steady state once `out` and per-context scratch buffers are warm.
     pub fn find_paths_batch(
         &self,
@@ -1027,60 +961,49 @@ impl NavQueryPool {
                 .max(1)
         };
 
-        let mut indices = [0usize; 64];
-        let (mask, claimed) = self.claim_for_batch(desired, &mut indices);
-        let _guard = ClaimGuard { pool: self, mask };
-
-        if claimed == 1 {
-            // Inline single-context fast path: write directly into `out` with no compaction.
-            // SAFETY: `indices[0]` is exclusively claimed by `_guard`.
-            let q = unsafe { &mut *self.slots[indices[0]].get() };
-            out.statuses.reserve(n);
-            out.ranges.reserve(n);
-            for req in requests {
-                let off = out.corners.len() as u32;
-                let st = q.path_append(req.from, req.to, req.extent, &mut out.corners);
-                let len = out.corners.len() as u32 - off;
-                out.statuses.push(st);
-                out.ranges.push((off, len));
-            }
+        if desired == 1 {
+            self.find_paths_batch_inline(requests, out);
             return;
         }
 
-        // Parallel path: each of the `claimed` contexts runs independently on one participant
-        // pulling chunks of `grain` requests from `next` until `n`.
         let next = CachePadded::new(AtomicUsize::new(0));
-        let next_ref = &next;
-        let run_worker = |q: &mut NavQuery| {
-            q.batch_corners.clear();
-            q.batch_entries.clear();
-            loop {
-                let start = next_ref.fetch_add(grain, Ordering::Relaxed);
-                if start >= n {
-                    break;
-                }
-                let end = (start + grain).min(n);
-                for (i, &req) in requests.iter().enumerate().take(end).skip(start) {
-                    q.run_batch_request(i, req);
-                }
+        while out.workers.len() < desired {
+            out.workers.push(CachePadded::new(BatchScratch {
+                corners: Vec::with_capacity(512),
+                entries: Vec::with_capacity(128),
+            }));
+        }
+        let workers = &mut out.workers[..desired];
+        let run = |scratch: &mut BatchScratch, required| {
+            scratch.corners.clear();
+            scratch.entries.clear();
+            if next.load(Ordering::Relaxed) >= n {
+                return;
             }
+            self.with_query(required, |q| {
+                loop {
+                    let start = next.fetch_add(grain, Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    let end = (start + grain).min(n);
+                    for (i, req) in requests.iter().enumerate().take(end).skip(start) {
+                        let off = scratch.corners.len() as u32;
+                        let status =
+                            q.path_append(req.from, req.to, req.extent, &mut scratch.corners);
+                        let len = scratch.corners.len() as u32 - off;
+                        scratch.entries.push((i, status, off, len));
+                    }
+                }
+            });
         };
-
-        let pool = self;
         jobs.scope(|s| {
-            for &slot_idx in &indices[1..claimed] {
-                let ptr = pool.slot_ptr(slot_idx);
-                s.spawn(move || {
-                    let ptr = ptr;
-                    // SAFETY: `slot_idx` is exclusively claimed for this task.
-                    let q = unsafe { &mut *ptr.0 };
-                    run_worker(q);
-                });
+            let (caller, helpers) = workers.split_at_mut(1);
+            for helper in helpers {
+                let run = &run;
+                s.spawn(move || run(helper, false));
             }
-            // Calling thread runs with `indices[0]` while workers run `indices[1..claimed]`.
-            // SAFETY: `indices[0]` is exclusively claimed and disjoint from `indices[1..claimed]`.
-            let q0 = unsafe { &mut *pool.slot_ptr(indices[0]).0 };
-            run_worker(q0);
+            run(&mut caller[0], true);
         });
 
         // Deterministic compaction into `out` in input index order `0..n`.
@@ -1088,11 +1011,9 @@ impl NavQueryPool {
         out.ranges.resize(n, (0, 0));
         out.remap.resize(n, (0, 0, 0));
         let mut total_corners = 0usize;
-        for (local_ctx, &slot_idx) in indices[..claimed].iter().enumerate() {
-            // SAFETY: `jobs.scope` has returned; all claimed contexts are exclusively ours.
-            let q = unsafe { &*self.slots[slot_idx].get() };
-            total_corners += q.batch_corners.len();
-            for &(req_idx, st, off, len) in &q.batch_entries {
+        for (local_ctx, scratch) in workers.iter().enumerate() {
+            total_corners += scratch.corners.len();
+            for &(req_idx, st, off, len) in &scratch.entries {
                 out.statuses[req_idx] = st;
                 out.remap[req_idx] = (local_ctx as u8, off, len);
             }
@@ -1102,10 +1023,8 @@ impl NavQueryPool {
             let (local_ctx, local_off, len) = out.remap[i];
             let dst_off = out.corners.len() as u32;
             if len > 0 {
-                let slot_idx = indices[local_ctx as usize];
-                // SAFETY: all claimed contexts are exclusively ours until `_guard` drops.
-                let q = unsafe { &*self.slots[slot_idx].get() };
-                let src = &q.batch_corners[local_off as usize..(local_off + len) as usize];
+                let src = &workers[local_ctx as usize].corners
+                    [local_off as usize..(local_off + len) as usize];
                 out.corners.extend_from_slice(src);
             }
             out.ranges[i] = (dst_off, len);
@@ -1366,6 +1285,43 @@ mod tests {
             }
         }
         jobs.unregister_current_thread();
+    }
+
+    #[test]
+    fn single_worker_can_query_while_an_external_batch_waits_for_it() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let mesh = NavMesh::new(&u_bend_data()).unwrap();
+        let pool = Arc::new(mesh.share().query_pool(2).unwrap());
+        let jobs = Arc::new(ThreadPool::builder().workers(1).build().unwrap());
+        let req = PathRequest::new(Vec3::new(1.5, 0.0, 2.0), Vec3::new(1.5, 0.0, 10.0));
+        let (ready, started) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let (p, j, done) = (pool.clone(), jobs.clone(), tx.clone());
+        let worker = thread::spawn(move || {
+            j.install(|| {
+                ready.send(()).unwrap();
+                // Give the external caller time to queue the batch behind this job.
+                thread::sleep(Duration::from_millis(50));
+                let mut out = PathBatchOut::new();
+                p.find_paths_batch(&j, &[req], &mut out);
+                assert_eq!(out.status(0), PathStatus::Complete);
+                done.send(()).unwrap();
+            });
+        });
+        started.recv_timeout(timeout).unwrap();
+        let external = thread::spawn(move || {
+            let mut out = PathBatchOut::new();
+            pool.find_paths_batch(&jobs, &[req; 8], &mut out);
+            assert_eq!(out.len(), 8);
+            tx.send(()).unwrap();
+        });
+        for _ in 0..2 {
+            rx.recv_timeout(timeout)
+                .expect("a queued batch must not own a query context");
+        }
+        worker.join().unwrap();
+        external.join().unwrap();
     }
 
     #[test]

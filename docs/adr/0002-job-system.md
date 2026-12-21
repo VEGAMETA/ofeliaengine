@@ -202,3 +202,8 @@ Staged ABBA measurements on `ref-1` (Ryzen 7 7700 8C/16T, 1 LLC; RTX 4060 Ti & R
    (`available_for_process`, `primary_logical_per_core_ids`, `groups`, `numa_nodes`) live in
    `engine_platform::cpu` for MT-4 / MT-10 / MT-11; hybrid P/E and multi-CCD CPUs remain
    unverified on hardware.
+
+External participants occupy fixed slots for the lifetime of a pool. An unregistered
+thread can return to its own slot. Checking the stored thread ID at registration
+prevents an OS-recycled TLS address from claiming a slot with an obsolete wake
+handle. Exhaustion returns `RegisterError`. Ordinary callers can still use `install`.

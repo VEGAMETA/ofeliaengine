@@ -31,8 +31,8 @@ pub struct NavPathQueueConfig {
     /// Fixed FIFO number of pending requests evaluated per [`NavPathQueue::step_tick`].
     /// Default: `64`.
     pub batch_per_tick: usize,
-    /// Maximum stored corner bytes across all ready unpolled results (plus per-pending
-    /// reservation). Default: `2 MiB`.
+    /// Backpressure threshold for live corner bytes in unpolled results. Checked before
+    /// admitting a request or starting a batch. One batch can cross it. Default: `2 MiB`.
     pub max_result_bytes: usize,
     /// Number of ticks a terminal result (`Complete`, `Partial`, `None`, `Stale`,
     /// `Cancelled`) is kept before automatic eviction. Default: `120` (2 s at 60 Hz).
@@ -404,6 +404,15 @@ impl NavPathQueue {
         if self.used_result_bytes >= self.config.max_result_bytes {
             return Err(SubmitError::QueueFull);
         }
+        // A cancelled ticket may have been polled and its slot reused before the next
+        // tick. Compact only when full, preserving FIFO among live requests. A pending
+        // request always owns a slot, so a free slot guarantees room after compaction.
+        if self.pending_fifo.len() == self.slots.len() && !self.free_slots.is_empty() {
+            self.pending_fifo.retain(|&(idx, generation)| {
+                let slot = &self.slots[idx as usize];
+                slot.slot_gen == generation && matches!(slot.state, SlotState::Pending { .. })
+            });
+        }
         let Some(slot_idx) = self.free_slots.pop() else {
             return Err(SubmitError::QueueFull);
         };
@@ -678,6 +687,33 @@ mod tests {
 
     fn req_b() -> PathRequest {
         PathRequest::new(Vec3::new(1.5, 0.0, 10.0), Vec3::new(1.5, 0.0, 2.0))
+    }
+
+    #[test]
+    fn submit_cancel_poll_without_a_tick_stays_bounded_and_preserves_fifo() {
+        let mesh = test_mesh();
+        let mut q = NavPathQueue::new(NavPathQueueConfig {
+            max_requests: 3,
+            batch_per_tick: 1,
+            ..Default::default()
+        });
+        q.sync_mesh(Some(&mesh), None).unwrap();
+        let initial_capacity = q.pending_fifo.capacity();
+        let first = q.submit(req_a()).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..4096 {
+            let t = q.submit(req_b()).unwrap();
+            assert!(q.cancel(t));
+            assert_eq!(q.poll(t, &mut out), PollResult::Cancelled);
+        }
+        let last = q.submit(req_b()).unwrap();
+        assert_eq!(q.pending_fifo.capacity(), initial_capacity);
+        assert!(q.pending_fifo.len() <= q.slots.len());
+        assert_eq!(q.step_tick(None), 1);
+        assert_eq!(q.poll(first, &mut out), PollResult::Complete);
+        assert_eq!(q.poll(last, &mut out), PollResult::Pending);
+        assert_eq!(q.step_tick(None), 1);
+        assert_eq!(q.poll(last, &mut out), PollResult::Complete);
     }
 
     #[test]

@@ -280,7 +280,8 @@ impl ThreadPool {
 
     /// Detaches the calling thread's external participation from this pool (if currently
     /// registered here), leaving thread-local state clean before the pool drops or another
-    /// pool is used.
+    /// pool is used. The slot stays reserved for this thread for the pool's lifetime:
+    /// registering again from this thread reuses it, another thread needs its own slot.
     pub fn unregister_current_thread(&self) {
         self.registry.unbind_external();
     }

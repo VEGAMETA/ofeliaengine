@@ -28,6 +28,29 @@ fn fib(pool: &ThreadPool, n: u64) -> u64 {
 }
 
 #[test]
+fn external_slot_never_wakes_a_previous_owner() {
+    let jobs = ThreadPool::builder()
+        .workers(1)
+        .external_participants(1)
+        .build()
+        .unwrap();
+    // Windows can recycle the previous thread's TLS address on any of these launches.
+    for i in 0..16 {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(jobs.register_current_thread().is_ok(), i == 0);
+                if i == 0 {
+                    jobs.unregister_current_thread();
+                    jobs.register_current_thread().unwrap();
+                    assert!(jobs.is_participant());
+                    jobs.unregister_current_thread();
+                }
+            });
+        });
+    }
+}
+
+#[test]
 fn join_from_external_thread() {
     let pool = pool(3);
     assert!(!pool.is_participant());
