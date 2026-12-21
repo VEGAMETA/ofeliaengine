@@ -512,8 +512,10 @@ let bodies = player.load_physics(&mut physics)?;  // after Player::new
   `PhysicsSettings` you named the layers in), and `surface_of` answers for every hit.
 - **A game without physics** never calls `load_physics`, and the pack's colliders are not
   even read.
-- **A pack baked by another Jolt version** (after an engine update) is refused with "cook
-  the pack again". Packs are cooked by the engine that runs them.
+- **After upgrading from Jolt 5.6 to 5.7**, cook packs again with the updated engine.
+  Convex hulls have a new binary format. The loader can rebuild a collider when the
+  pack still has its geometry. A mesh stored only as baked bytes gives the error
+  "cook the pack again". The source scene needs no edits.
 
 ### Any scale
 

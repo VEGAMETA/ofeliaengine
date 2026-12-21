@@ -144,6 +144,8 @@ fn a_turned_child_refuses_a_shearing_scale() {
 fn baked_shapes_restore_the_same_geometry() {
     let mut w = world();
     let format = w.baked_shape_format().unwrap();
+    // Jolt 5.7 changed the convex hull stream. A pack from 5.6 must miss this key.
+    assert_eq!(format >> 16, 0x0005_0007_0000);
     assert_eq!(Some(format), world().baked_shape_format());
     // A mesh (a square pyramid without its base) and a compound with a hull.
     let vertices = [

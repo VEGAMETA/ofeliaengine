@@ -663,7 +663,7 @@ impl JoltBackend {
                 gravity_dirty: false,
                 events: Vec::new(),
                 stats: PhysicsStats::default(),
-                name: String::from("Jolt Physics 5.6.0 (JoltC)"),
+                name: String::from("Jolt Physics 5.7.0 (JoltC)"),
             };
             if world.ext.is_null() {
                 // JoltC's private system layout changed (a JoltC update): dropping the

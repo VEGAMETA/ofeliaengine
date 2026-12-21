@@ -58,8 +58,8 @@ Only compiled into builds with an `engine_profiler/tracy*` feature (`cargo profi
 
 | Project | Version | License | Used for |
 |---|---|---|---|
-| Jolt Physics (© 2021 Jorrit Rouwe) | v5.6.0 | MIT | reference physics backend `engine_physics_jolt` (ADR 0018); `CharacterMotor` (`engine_physics`) adapts the velocity logic of its `CharacterVirtualTest` sample (ADR 0066) |
-| JoltC (© Amer Koleci and contributors) | commit 886e088675ba | MIT | C API over Jolt, bound by `engine_physics_jolt` |
+| Jolt Physics (© 2021 Jorrit Rouwe) | v5.7.0 | MIT | reference physics backend `engine_physics_jolt` (ADR 0018); `CharacterMotor` (`engine_physics`) adapts the velocity logic of its `CharacterVirtualTest` sample (ADR 0066) |
+| JoltC (© Amer Koleci and contributors) | commit 886e088675ba | MIT | C API over Jolt, bound by `engine_physics_jolt`. Local 5.7 compatibility changes in `src/joltc.cpp` (see `third_party/README.md`) |
 | Box2D (© 2022 Erin Catto) | v3.2.0 | MIT | 2D physics, `engine_physics2d` (ADR 0028); the mover loop in `csrc/shim.c` adapts its `samples/sample_character.cpp` (ADR 0066) |
 | Recast & Detour (© 2009 Mikko Mononen) | commit 9f4ce64458df (after v1.6.0) | Zlib (`third_party/recastnavigation/License.txt`) | navigation meshes and their queries, `engine_nav` (ADR 0103); the tile bake in `csrc/shim.cpp` follows its `RecastDemo/Source/Sample_TileMesh.cpp` |
 | libopus (© 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon) | 1.5.2 | BSD-3-Clause (`third_party/opus/COPYING`) | Opus decoding in `engine_audio_decode` (ADR 0051) |

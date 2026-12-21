@@ -172,6 +172,32 @@ fn nearest_hit(
 }
 
 #[test]
+fn jolt_56_hull_rebuilds_from_points_without_reading_the_old_stream() {
+    let collider = CookedCollider {
+        collider: Collider {
+            shapes: vec![ColliderShape {
+                id: 0,
+                shape: Shape::Hull {
+                    points: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z],
+                },
+                surface: 0,
+            }],
+            ..Collider::default()
+        },
+        baked: Some(BakedCollider {
+            format: 0x0005_0006_0000_0001,
+            // Deliberately unreadable. The old format must be rejected before deserialization.
+            bytes: Vec::new(),
+            castable: true,
+        }),
+    };
+    let mut physics = ScenePhysics::new(&settings()).unwrap();
+    let mut world = World::new();
+    let report = physics.add(&[collider], &[], &mut world, &[]).unwrap();
+    assert_eq!((report.built, report.restored), (1, 0));
+}
+
+#[test]
 fn a_mesh_baked_by_another_physics_build_asks_to_cook_again() {
     let mut baker = JoltBackend::new(&settings()).unwrap();
     let collider = Collider {

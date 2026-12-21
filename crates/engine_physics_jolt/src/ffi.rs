@@ -769,6 +769,16 @@ unsafe extern "C" {
     pub(crate) fn JPH_Constraint_Destroy(constraint: *mut JPH_Constraint);
 }
 
+#[test]
+fn callback_batches_queue_each_job_once_when_ready() {
+    unsafe extern "C" {
+        fn engine_joltc_check_batches() -> bool;
+    }
+    crate::init_jolt();
+    // SAFETY: Jolt is initialized. The probe owns its job system and runs all jobs inline.
+    assert!(unsafe { engine_joltc_check_batches() });
+}
+
 /// Layout checks against the C compiler (`csrc/layout.cpp`).
 #[cfg(test)]
 mod layout {
