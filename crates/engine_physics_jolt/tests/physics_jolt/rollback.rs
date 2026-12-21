@@ -48,11 +48,11 @@ impl Game {
                 })
                 .unwrap();
             world
-                .create_constraint(&engine_physics::ConstraintDesc::Point {
-                    a: body,
-                    b: previous,
-                    anchor: Vec3::new(30.0 + i as f32 * 0.8, 20.0, 0.0),
-                })
+                .create_constraint(&engine_physics::ConstraintDesc::point_world(
+                    body,
+                    previous,
+                    Vec3::new(30.0 + i as f32 * 0.8, 20.0, 0.0),
+                ))
                 .unwrap();
             previous = Some(body);
         }

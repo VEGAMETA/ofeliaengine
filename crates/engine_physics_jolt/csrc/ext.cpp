@@ -18,12 +18,15 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/StateRecorder.h>
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Collision/Shape/Shape.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 // JoltC's handle for a physics system (joltc.cpp keeps the definition private). The same
 // members in the same order; `engine_jolt_world_create` checks the layout at run time by
@@ -449,6 +452,166 @@ extern "C" uint64_t engine_jolt_hit_surface(const JPH_Body* body, uint32_t sub_s
 }
 
 // ---------------------------------------------------------------------------------------
+// Constraints & per-connected-component pair collision filtering (E14.3).
+
+struct EngineJoltSubPair
+{
+	uint32_t a;
+	uint32_t b;
+};
+
+// Sparse pair collision filter for large connected components of constrained bodies:
+// stores only disabled (sub_a, sub_b) pairs in O(E) memory instead of GroupFilterTable's
+// O(N^2) bit matrix.
+class EngineSparsePairFilter final : public GroupFilter
+{
+public:
+	JPH_OVERRIDE_NEW_DELETE
+
+	EngineSparsePairFilter(const EngineJoltSubPair* pairs, uint32_t count)
+	{
+		mDisabledPairs.reserve(count);
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			uint32_t a = pairs[i].a;
+			uint32_t b = pairs[i].b;
+			if (a == b)
+				continue;
+			if (a > b)
+				std::swap(a, b);
+			mDisabledPairs.push_back((uint64_t(a) << 32) | uint64_t(b));
+		}
+		std::sort(mDisabledPairs.begin(), mDisabledPairs.end());
+		mDisabledPairs.erase(
+			std::unique(mDisabledPairs.begin(), mDisabledPairs.end()),
+			mDisabledPairs.end());
+	}
+
+	virtual bool CanCollide(const CollisionGroup& inGroup1, const CollisionGroup& inGroup2) const override
+	{
+		if (inGroup1.GetGroupID() == CollisionGroup::cInvalidGroup)
+			return true;
+		if (inGroup1.GetGroupID() != inGroup2.GetGroupID())
+			return true;
+		if (inGroup1.GetGroupFilter() != inGroup2.GetGroupFilter())
+			return false;
+		CollisionGroup::SubGroupID sub1 = inGroup1.GetSubGroupID();
+		CollisionGroup::SubGroupID sub2 = inGroup2.GetSubGroupID();
+		if (sub1 == sub2)
+			return false;
+		if (sub1 > sub2)
+			std::swap(sub1, sub2);
+		uint64_t key = (uint64_t(sub1) << 32) | uint64_t(sub2);
+		return !std::binary_search(mDisabledPairs.begin(), mDisabledPairs.end(), key);
+	}
+
+	size_t MemoryBytes() const
+	{
+		return sizeof(*this) + mDisabledPairs.capacity() * sizeof(uint64_t);
+	}
+
+private:
+	Array<uint64_t> mDisabledPairs;
+};
+
+// Center-of-mass offset in the body's local (shape-origin) space. For Body::sFixedToWorld
+// this returns (0, 0, 0).
+extern "C" void engine_jolt_body_com_offset(const JPH_Body* body, float* out_xyz)
+{
+	if (body == nullptr)
+	{
+		out_xyz[0] = out_xyz[1] = out_xyz[2] = 0.0f;
+		return;
+	}
+	const Shape* shape = reinterpret_cast<const Body*>(body)->GetShape();
+	if (shape == nullptr)
+	{
+		out_xyz[0] = out_xyz[1] = out_xyz[2] = 0.0f;
+		return;
+	}
+	Write3(out_xyz, shape->GetCenterOfMass());
+}
+
+// Wakes a body if it is dynamic (static/kinematic bodies are left untouched).
+extern "C" void engine_jolt_activate_body_if_dynamic(EngineJoltWorld* world, uint32_t body_id)
+{
+	BodyInterface& bi = world->system->GetBodyInterface();
+	BodyID id(body_id);
+	if (bi.GetMotionType(id) == EMotionType::Dynamic)
+		bi.ActivateBody(id);
+}
+
+// Assigns a fresh collision group filter to a connected component of constrained bodies,
+// invalidates their contact caches, and wakes affected dynamic bodies.
+// Returns the approximate filter heap footprint in bytes for diagnostics/tests.
+extern "C" size_t engine_jolt_apply_collision_component(
+	EngineJoltWorld* world,
+	uint32_t group_id,
+	const uint32_t* bodies,
+	uint32_t body_count,
+	const EngineJoltSubPair* disabled_pairs,
+	uint32_t pair_count,
+	uint32_t use_sparse)
+{
+	if (body_count == 0)
+		return 0;
+
+	RefConst<GroupFilter> filter;
+	size_t bytes = 0;
+	if (use_sparse != 0)
+	{
+		Ref<EngineSparsePairFilter> sparse = new EngineSparsePairFilter(disabled_pairs, pair_count);
+		bytes = sparse->MemoryBytes();
+		filter = sparse;
+	}
+	else
+	{
+		Ref<GroupFilterTable> table = new GroupFilterTable(body_count);
+		for (uint32_t i = 0; i < pair_count; ++i)
+		{
+			uint32_t a = disabled_pairs[i].a;
+			uint32_t b = disabled_pairs[i].b;
+			if (a != b && a < body_count && b < body_count)
+				table->DisableCollision(a, b);
+		}
+		size_t n = body_count;
+		size_t table_bytes = ((n * (n - 1)) / 2 + 7) / 8;
+		bytes = sizeof(GroupFilterTable) + table_bytes;
+		filter = table;
+	}
+
+	BodyInterface& bi = world->system->GetBodyInterface();
+	for (uint32_t i = 0; i < body_count; ++i)
+	{
+		BodyID id(bodies[i]);
+		bi.SetCollisionGroup(id, CollisionGroup(filter, group_id, i));
+		bi.InvalidateContactCache(id);
+		if (bi.GetMotionType(id) == EMotionType::Dynamic)
+			bi.ActivateBody(id);
+	}
+	return bytes;
+}
+
+// Resets bodies back to the default (ungrouped) CollisionGroup, invalidates their contact
+// caches, and wakes affected dynamic bodies.
+extern "C" void engine_jolt_clear_collision_groups(
+	EngineJoltWorld* world,
+	const uint32_t* bodies,
+	uint32_t body_count)
+{
+	BodyInterface& bi = world->system->GetBodyInterface();
+	CollisionGroup empty;
+	for (uint32_t i = 0; i < body_count; ++i)
+	{
+		BodyID id(bodies[i]);
+		bi.SetCollisionGroup(id, empty);
+		bi.InvalidateContactCache(id);
+		if (bi.GetMotionType(id) == EMotionType::Dynamic)
+			bi.ActivateBody(id);
+	}
+}
+
+// ---------------------------------------------------------------------------------------
 // Struct sizes for the Rust layout test.
 
 extern "C" size_t engine_jolt_sizeof_character_desc(void) { return sizeof(EngineJoltCharacterDesc); }
@@ -460,3 +623,5 @@ extern "C" size_t engine_jolt_sizeof_JPH_ShapeCastSettings(void) { return sizeof
 extern "C" size_t engine_jolt_offsetof_JPH_ShapeCastSettings_returnDeepestPoint(void) { return offsetof(JPH_ShapeCastSettings, returnDeepestPoint); }
 extern "C" size_t engine_jolt_sizeof_JPH_ShapeCastResult(void) { return sizeof(JPH_ShapeCastResult); }
 extern "C" size_t engine_jolt_offsetof_JPH_ShapeCastResult_fraction(void) { return offsetof(JPH_ShapeCastResult, fraction); }
+extern "C" size_t engine_jolt_sizeof_sub_pair(void) { return sizeof(EngineJoltSubPair); }
+extern "C" size_t engine_jolt_sizeof_JPH_SpringSettings(void) { return sizeof(JPH_SpringSettings); }
