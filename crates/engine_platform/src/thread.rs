@@ -6,12 +6,32 @@
 use std::io;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentThread,
-    SetThreadDescription, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY,
-    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
-    THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
-    THREAD_PRIORITY_TIME_CRITICAL,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentProcess,
+    GetCurrentThread, SetProcessDefaultCpuSets, SetThreadDescription, SetThreadPriority,
+    SetThreadSelectedCpuSets, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_IDLE,
+    THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
 };
+
+/// Sets the default CPU sets for the current process (soft restriction inherited by threads
+/// without explicit thread CPU sets and observed by [`crate::cpu::CpuTopology::available_for_process`]).
+/// An empty slice removes the process-level restriction.
+pub fn set_process_default_cpu_sets(ids: &[u32]) -> io::Result<()> {
+    let count =
+        u32::try_from(ids.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let ptr = if ids.is_empty() {
+        core::ptr::null()
+    } else {
+        ids.as_ptr()
+    };
+    // SAFETY: `ptr` points to `count` ids (or is null with count 0); `GetCurrentProcess`
+    // returns a valid pseudo-handle.
+    let ok = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), ptr, count) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Restricts the calling thread to the given CPU sets (soft: the scheduler prefers them).
 /// An empty slice removes the restriction. Ids come from [`crate::cpu::CpuTopology`].

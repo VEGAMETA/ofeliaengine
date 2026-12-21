@@ -61,11 +61,16 @@ mod win {
     use engine_core::math::{Affine3A, Mat4, Quat, Vec3};
     use engine_ecs::{Entity, GlobalTransform, QueryState, Transform, World, pod_component};
     use engine_latency::LowLatency;
-    use engine_nav::{BakeSettings, NavMesh, PathStatus, bake};
+    use engine_nav::{
+        BakeSettings, NavMesh, NavPathQueue, NavPathQueueConfig, PathRequest, PathStatus,
+        PathTicket, PollResult, bake,
+    };
     use engine_physics::{BodyDesc, BodyId, PhysicsBackend, PhysicsSettings, ShapeDesc};
     use engine_physics_jolt::JoltBackend;
     use engine_platform::cpu::{CpuSet, CpuTopology};
-    use engine_platform::thread::{ThreadPriority, set_current_thread_priority};
+    use engine_platform::thread::{
+        ThreadPriority, set_current_thread_priority, set_process_default_cpu_sets,
+    };
     use engine_render::material::MaterialDesc;
     use engine_render::mesh::{MeshData, cube};
     use engine_render::skinning::{SkinnedId, SkinnedMeshData};
@@ -399,6 +404,7 @@ mod win {
     /// Background load mirroring `engine_app::loading.rs` (`(available_parallelism / 2).clamp(1, 8)`
     /// workers at `BelowNormal` priority) doing steady CPU + cache-touching work while frames run.
     struct BackgroundLoad {
+        workers: usize,
         stop: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
         bg_core_mask: Arc<AtomicU64>,
@@ -423,11 +429,11 @@ mod win {
             let samples = Arc::clone(&bg_samples);
             let batches = Arc::clone(&bg_batches);
 
+            let workers = workers.max(1);
             let handle = std::thread::Builder::new()
                 .name(String::from("mt-bg-loader"))
                 .spawn(move || {
                     let _ = set_current_thread_priority(ThreadPriority::BelowNormal);
-                    let workers = workers.max(1);
                     let pool = ThreadPool::builder()
                         .workers(workers)
                         .thread_name("mt-bg-compress")
@@ -485,6 +491,7 @@ mod win {
                 .unwrap();
 
             Self {
+                workers,
                 stop,
                 handle: Some(handle),
                 bg_core_mask,
@@ -692,14 +699,25 @@ mod win {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NavMode {
+        Sync,
+        Async,
+    }
+
     struct NavWorkload {
         mesh: NavMesh,
+        mode: NavMode,
+        queue: Option<NavPathQueue>,
+        jobs: Option<Arc<ThreadPool>>,
+        in_flight: Vec<PathTicket>,
         pairs: Vec<(Vec3, Vec3)>,
         queries_per_frame: usize,
         corners: Vec<Vec3>,
         cursor: usize,
         completed: u64,
         last_corner_hash: u64,
+        max_queue_depth: usize,
     }
 
     impl NavWorkload {
@@ -759,13 +777,32 @@ mod win {
             }
             Ok(Self {
                 mesh,
+                mode: NavMode::Sync,
+                queue: None,
+                jobs: None,
+                in_flight: Vec::new(),
                 pairs,
                 queries_per_frame,
                 corners: Vec::with_capacity(64),
                 cursor: 0,
                 completed: 0,
                 last_corner_hash: 0,
+                max_queue_depth: 0,
             })
+        }
+
+        fn enable_async(&mut self, jobs: Arc<ThreadPool>) {
+            let mut q = NavPathQueue::new(NavPathQueueConfig {
+                max_requests: (self.queries_per_frame * 4).max(256),
+                batch_per_tick: self.queries_per_frame.max(1),
+                max_result_bytes: 4 * 1024 * 1024,
+                result_ttl_ticks: 120,
+            });
+            q.sync_mesh(Some(&self.mesh), Some(&jobs)).unwrap();
+            self.in_flight.reserve(self.queries_per_frame);
+            self.mode = NavMode::Async;
+            self.queue = Some(q);
+            self.jobs = Some(jobs);
         }
 
         /// Measures standalone synchronous Detour burst costs for 1, 10, 100, 500, 1000 queries
@@ -804,9 +841,40 @@ mod win {
             results
         }
 
-        /// Runs `queries_per_frame` synchronous paths; returns total µs spent.
+        /// Runs `queries_per_frame` paths (sync or MT-5 async queue on `Player::jobs`);
+        /// returns total µs spent.
         fn run_frame_queries(&mut self) -> f64 {
             engine_profiler::zone!("mt_bench::nav_queries");
+            if self.mode == NavMode::Async
+                && let (Some(queue), Some(jobs)) = (&mut self.queue, &self.jobs)
+            {
+                let t0 = Instant::now();
+                let mut h = StableHasher::new();
+                queue.step_tick(Some(jobs));
+                for ticket in self.in_flight.drain(..) {
+                    let res = queue.poll(ticket, &mut self.corners);
+                    h.write_u64(res as u64);
+                    h.write_u64(self.corners.len() as u64);
+                    if matches!(res, PollResult::Complete | PollResult::Partial) {
+                        for c in &self.corners {
+                            h.write_u64(u64::from(c.x.to_bits()));
+                            h.write_u64(u64::from(c.y.to_bits()));
+                            h.write_u64(u64::from(c.z.to_bits()));
+                        }
+                    }
+                    self.completed += 1;
+                }
+                for _ in 0..self.queries_per_frame {
+                    let (a, b) = self.pairs[self.cursor % self.pairs.len()];
+                    self.cursor = self.cursor.wrapping_add(1);
+                    if let Ok(ticket) = queue.submit(PathRequest::new(a, b)) {
+                        self.in_flight.push(ticket);
+                    }
+                }
+                self.max_queue_depth = self.max_queue_depth.max(queue.pending_len());
+                self.last_corner_hash = h.finish() as u64;
+                return t0.elapsed().as_secs_f64() * 1e6;
+            }
             let extent = engine_nav::DEFAULT_EXTENT;
             let t0 = Instant::now();
             let mut h = StableHasher::new();
@@ -1041,22 +1109,46 @@ mod win {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("target/audit/sponza.pack"));
         let nav_queries = number("--nav-queries", 64);
+        let nav_mode = option("--nav-mode").unwrap_or("sync");
         let physics_bodies = number("--physics-bodies", 512);
         let jolt_pool = option("--jolt-pool").unwrap_or("engine");
         let jolt_st_below = number("--jolt-st-below", 300) as u32;
         let bg_workers_arg = number("--bg-workers", 0);
+        let sim_cores = number("--sim-cores", 0);
+        let sim_smt = number("--sim-smt", 2).clamp(1, 2);
+        let duration_secs = number("--duration-secs", 0) as u64;
         let with_audio = !flag("--no-audio");
         let uncapped = option("--cap") == Some("off");
         let audio_idle_ms = number("--audio-idle-ms", 1500) as u64;
         let dt = 1.0 / number("--fps", 60).max(1) as f64;
 
+        let full_topology = CpuTopology::query().unwrap();
+        let mut sim_note = String::new();
+        if sim_cores > 0 {
+            let mut cores: std::collections::BTreeMap<(u16, u8), Vec<u32>> =
+                std::collections::BTreeMap::new();
+            for s in full_topology.sets() {
+                cores.entry((s.group, s.core_index)).or_default().push(s.id);
+            }
+            let mut selected = Vec::new();
+            for (_, ids) in cores.into_iter().take(sim_cores) {
+                selected.extend(ids.into_iter().take(sim_smt));
+            }
+            set_process_default_cpu_sets(&selected).unwrap();
+            sim_note = format!(
+                " | **Process CPU Set simulation:** `{sim_cores}C/{}T` (Ryzen 7 7700 single-LLC simulation)",
+                selected.len()
+            );
+        }
         let topology = CpuTopology::query().unwrap();
+        let avail_topology = topology.available_for_process();
         let core_map = Arc::new(CoreMap::new(&topology));
 
         println!("## MT-1 Baseline — Scenario `{}`\n", scenario.name());
         println!(
-            "CPU topology: {} | Tracy compiled: `{}`\n",
+            "CPU topology: {} | Available: {} | Tracy compiled: `{}`{sim_note}\n",
             topology.summary(),
+            avail_topology.summary(),
             engine_profiler::ENABLED
         );
         // Print exact logical -> (core, LLC, class) map once for SMT/cache analysis.
@@ -1353,6 +1445,12 @@ mod win {
         } else {
             None
         };
+        let mut nav_workload = nav_workload;
+        if nav_mode == "async"
+            && let Some(n) = nav_workload.as_mut()
+        {
+            n.enable_async(Arc::clone(player.jobs()));
+        }
 
         let main_core_packed = Arc::new(AtomicU32::new(u32::MAX));
         let worker_core_mask = Arc::new(AtomicU64::new(0));
@@ -1388,7 +1486,14 @@ mod win {
 
         // RAII timeline watcher: declared after `player` so it always stops and joins
         // before `player` destroys the Vulkan timeline semaphore, even on panic unwind.
-        let watcher = TimelineWatcher::start(&player, frames_to_run + 64);
+        let watcher = TimelineWatcher::start(
+            &player,
+            if duration_secs > 0 {
+                1_000_000
+            } else {
+                frames_to_run + 64
+            },
+        );
 
         let mut log: Vec<FrameSample> = Vec::with_capacity(frames_to_run);
         let mut live_audio: Option<(Audio, Output)> = None;
@@ -1406,10 +1511,20 @@ mod win {
         let mut drawn = 0usize;
         let mut previous_start: Option<Instant> = None;
         let mut last_drawn = Instant::now();
+        let mut steady_start: Option<Instant> = None;
+        let mut next_checkpoint_secs = 60u64;
+        let mut checkpoint_from = WARMUP;
         const STALLED: Duration = Duration::from_secs(15);
 
-        while drawn < frames_to_run && !player.closing() {
+        while !player.closing()
+            && if duration_secs > 0 {
+                steady_start.is_none_or(|s| s.elapsed().as_secs() < duration_secs)
+            } else {
+                drawn < frames_to_run
+            }
+        {
             if drawn == WARMUP {
+                steady_start = Some(Instant::now());
                 // Start fresh live audio + background load right at steady-state entry so
                 // audio histograms cover 100% only the measured window; reset `previous_start`
                 // so the one-time WASAPI device open (~20 ms) is not counted as a frame hitch.
@@ -1434,8 +1549,40 @@ mod win {
                 STEADY_BYTES.store(0, Ordering::Relaxed);
                 ALLOC_COUNTING.store(true, Ordering::Relaxed);
             }
-            if drawn == WARMUP + (frames_to_run.saturating_sub(WARMUP)) / 2 {
+            if duration_secs == 0 && drawn == WARMUP + (frames_to_run.saturating_sub(WARMUP)) / 2 {
                 steady_threads_mid = count_process_threads();
+            }
+            if duration_secs > 0
+                && let Some(s) = steady_start
+                && s.elapsed().as_secs() >= next_checkpoint_secs
+            {
+                let slice = &log[checkpoint_from.min(log.len())..];
+                let cpus: Vec<f64> = slice.iter().map(|f| f.cpu).collect();
+                let cp50 = percentile(&cpus, 0.50);
+                let cp99 = percentile(&cpus, 0.99);
+                let audio_str = live_audio.as_ref().map_or_else(
+                    || String::from("n/a"),
+                    |(a, o)| {
+                        let st = o.stats();
+                        format!(
+                            "p99={}/max={}us late={} empty={} su={}",
+                            st.render.percentile_us(0.99),
+                            st.render.max_us(),
+                            st.late_wakes,
+                            st.empty_wakes,
+                            a.stream_underruns()
+                        )
+                    },
+                );
+                let q_depth = game.nav.as_ref().map_or(0, |n| n.max_queue_depth);
+                println!(
+                    "<!-- [soak {:>3}s] frames={drawn} threads={} cpu_p50={cp50:.1}us cpu_p99={cp99:.1}us nav_q={q_depth} audio=({audio_str}) -->",
+                    s.elapsed().as_secs(),
+                    count_process_threads(),
+                );
+                steady_threads_mid = count_process_threads();
+                checkpoint_from = log.len();
+                next_checkpoint_secs += 60;
             }
 
             let (g0, l0) = current_processor();
@@ -1533,6 +1680,7 @@ mod win {
         let bg_stats = bg_load.take().map(|mut bg| {
             bg.stop_and_join();
             (
+                bg.workers,
                 bg.bg_core_mask.load(Ordering::Relaxed),
                 bg.bg_smt_hits.load(Ordering::Relaxed),
                 bg.bg_samples.load(Ordering::Relaxed),
@@ -1647,10 +1795,15 @@ mod win {
             }
             if let Some(n) = &game.nav {
                 let nav_v: Vec<f64> = timed.iter().map(|s| s.nav).collect();
+                let mode_str = match n.mode {
+                    NavMode::Sync => "sync",
+                    NavMode::Async => "async NavPathQueue",
+                };
                 println!(
-                    "\nIn-frame nav ({} queries/frame, {} completed): p50 {:.1} µs ({:.2} µs/q), p95 {:.1} µs, p99 {:.1} µs, max {:.1} µs.\n",
+                    "\nIn-frame nav ({mode_str}, {} queries/frame, {} completed, max queue depth {}): p50 {:.1} µs ({:.2} µs/q), p95 {:.1} µs, p99 {:.1} µs, max {:.1} µs.\n",
                     n.queries_per_frame,
                     n.completed,
+                    n.max_queue_depth,
                     percentile(&nav_v, 0.50),
                     percentile(&nav_v, 0.50) / n.queries_per_frame.max(1) as f64,
                     percentile(&nav_v, 0.95),
@@ -1713,9 +1866,9 @@ mod win {
                 w_smt as f64 / w_samples as f64 * 100.0,
             );
         }
-        if let Some((bmask, bsmt, bsamples, bbatches)) = bg_stats {
+        if let Some((bworkers, bmask, bsmt, bsamples, bbatches)) = bg_stats {
             println!(
-                "- **Background load (`BelowNormal`/`Lowest`, 8 workers):** {bbatches} batches ({bsamples} chunk samples) across {} physical cores; last-sampled main-core SMT sibling overlap (proxy, not simultaneous co-execution) = **{bsmt}** ({:.2}%).",
+                "- **Background load (`BelowNormal`/`Lowest`, {bworkers} workers):** {bbatches} batches ({bsamples} chunk samples) across {} physical cores; last-sampled main-core SMT sibling overlap (proxy, not simultaneous co-execution) = **{bsmt}** ({:.2}%).",
                 bmask.count_ones(),
                 bsmt as f64 / bsamples.max(1) as f64 * 100.0,
             );
