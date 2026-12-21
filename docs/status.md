@@ -4,9 +4,16 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-12-17.
+Last updated: 2026-12-21.
 
-## 0. Now (2026-12-17)
+## 0. Now (2026-12-21)
+
+- **MT integration review** (ADRs 0002 and 0103). The pool rejects previously
+  used TLS addresses from other threads. Queued work holds no navigation
+  contexts. Cancelling and consuming tickets before a tick keeps FIFO storage
+  bounded. The [MT-11 soak](research/mt-11-scaling-and-soak.md) recorded no audio
+  underruns and 71 frame intervals above twice the median in 260,333 frames.
+  Follow up on those spikes. The run did not measure memory or temperature.
 
 - **Built-in Profiler & "Open in Tracy" (E14.1, ADRs 0003 and 0107, PRs #550–#553).**
   240-frame fixed ring buffer (`343,680 B` / `335.6 KiB`) with exact `FrameReport.number`
@@ -1908,11 +1915,11 @@ Left in the core: recording on the job system.
 - **Editor milestones completed on 2026-12-17**
   - **E14.1 Built-in Profiler & "Open in Tracy" (`#550`–`#553`):** GPU scopes & frame-number binding, 3D/2D `PhysicsStats` (`#550`), opt-in lock-free audio DSP profiling (`#551`), 240-frame interactive panel with 0 steady-state allocs (`#552`), and "Open in Tracy" `tracy-ondemand` handover (`#553`).
   - **E14.2 Navigation Tools (`#554`):** Advanced Recast settings in `settings/navigation.settings` (9 parameters with cross-field validation, Undo/Redo, Reset Defaults, default skipping), race-free off-UI-thread `.navmesh` preparation & background disk writer with freshness validation + manual `Navigation: Bake Scene` and freshness/stats (`Freshness unverified` after restart), interactive viewport `Navigation: Test Path`, Play-mode `View → Navigation` bounded query debug ring, `nav.raycast` in Luau & `script_types.rs`, re-entrancy-safe `Cell` scratch buffer in `nav.path`, and truncated-path `Partial` fix.
-- **Separate open PR** — Project Settings S3 (`#533`), player input rebinding and capture.
+- **Project Settings S3** (player input rebinding and capture) landed via `51757813`.
 - **Approved roadmap order (owner & Codex, 2026-12-17):**
   - **E14.1** Built-in profiler and Open in Tracy (merged in `#550`–`#553`)
   - **E14.2** Navigation tools (merged in `#554`)
-  - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(implemented in open stacked PRs `#556`–`#563`, `#565`, awaiting owner/Codex merge: `#556` MT-1 baseline, `#557` MT-2 registered main + `P − 1` pool, `#558` MT-3/MT-4 locality & ETW audio audit, `#559` MT-6 Jolt on `Player::jobs`, `#560`+`#561` MT-5 `SharedNavMesh`/`NavQueryPool`/`NavPathQueue` + Luau `path_batch`/`request_path`/`poll_path`/`cancel_path`, `#562` MT-7/8/9 render/audio/ECS audit, `#563` MT-10 unified `clamp(P/2, 1, 4)` background CPU pool, `#565` MT-11 2/4/6/8C scaling simulation & 10-minute soak)*
+  - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(integration of PRs `#556`–`#563`, `#565`. `#556` MT-1 baseline, `#557` MT-2 registered main + `P − 1` pool, `#558` MT-3/MT-4 locality & ETW audio audit, `#559` MT-6 Jolt on `Player::jobs`, `#560`+`#561` MT-5 `SharedNavMesh`/`NavQueryPool`/`NavPathQueue` + Luau `path_batch`/`request_path`/`poll_path`/`cancel_path`, `#562` MT-7/8/9 render/audio/ECS audit, `#563` MT-10 unified `clamp(P/2, 1, 4)` background CPU pool, `#565` MT-11 2/4/6/8C scaling simulation & 10-minute soak)*
   - **E14.3** Physics joints and constraints *(next priority after MT-1…MT-11)*
   - **E14.4** Lighting and GI
   - **E14.5** Camera and post-processing

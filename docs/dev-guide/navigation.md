@@ -111,6 +111,45 @@ Luau hooks use:
   hits a mesh boundary, and `nil, "off_mesh"` when `from` is off the mesh, no mesh is
   loaded, or coordinates are non-finite.
 
+For several routes needed immediately, `nav.path_batch` returns one result per
+request in the same order. Small batches run inline. Eight or more requests
+can use the player's job pool. The script waits until the batch finishes.
+
+```luau
+local routes = nav.path_batch({
+    { from = scout, to = gate },
+    { from = guard, to = gate },
+})
+for i, route in routes do
+    if route.points then
+        follow(i, route.points, route.status == "partial")
+    end
+end
+```
+
+For agents that can wait, keep the ticket between ticks. The queue processes
+up to 64 requests per simulation tick by default, starting on the next tick.
+Only the game thread constructs Luau results. Poll once per tick while pending.
+
+```luau
+local ticket, reason = nav.request_path(start, goal)
+-- In a later tick, with the same ticket
+if ticket then
+    local points, status = nav.poll_path(ticket)
+    if status ~= "pending" then
+        ticket = nil
+        if points then follow(1, points, status == "partial") end
+    end
+end
+```
+
+A rejected request returns `nil` with `"queue_full"`, `"no_mesh"` or `"invalid"`.
+Retry a full queue on a later tick. Call `nav.cancel_path(ticket)` when the goal
+changes. Polling a terminal result consumes it, including `"cancelled"`, `"none"`
+and `"stale"` (mesh changed, request a fresh path). Consumed, expired and
+world-reset tickets return `"invalid"`. Unpolled terminal results expire after
+120 ticks by default.
+
 All calls search within 1 metre horizontally and 2 metres vertically (`engine_nav::DEFAULT_EXTENT`)
 of each requested point.
 

@@ -364,6 +364,9 @@ impl NavPathQueue {
                 SlotState::Free | SlotState::Stale { .. } | SlotState::Cancelled { .. } => {}
             }
         }
+        // A failed Detour allocation must not leave the previous scene queryable.
+        self.current_mesh = None;
+        self.pool = None;
         self.pool = match &mesh {
             Some(shared) => Some(match jobs {
                 Some(j) => NavQueryPool::for_pool(shared.clone(), j)?,
@@ -531,6 +534,12 @@ impl NavPathQueue {
         engine_profiler::zone!("nav::queue::step_tick");
         self.current_tick += 1;
         let now_tick = self.current_tick;
+
+        if self.active_slots() == 0 {
+            // All remaining FIFO entries are tombstones from consumed cancellations.
+            self.pending_fifo.clear();
+            return 0;
+        }
 
         // 1. Age and evict expired terminal slots.
         for i in 0..self.slots.len() {

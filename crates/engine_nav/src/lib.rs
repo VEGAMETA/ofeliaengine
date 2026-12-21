@@ -720,6 +720,8 @@ pub struct PathBatchOut {
     remap: Vec<(u8, u32, u32)>,
     // Output must survive the join. Query contexts must not be held across it.
     workers: Vec<CachePadded<BatchScratch>>,
+    #[cfg(test)]
+    before_dispatch: Option<std::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -738,6 +740,8 @@ impl PathBatchOut {
             corners: Vec::new(),
             remap: Vec::new(),
             workers: Vec::new(),
+            #[cfg(test)]
+            before_dispatch: None,
         }
     }
 
@@ -997,6 +1001,10 @@ impl NavQueryPool {
                 }
             });
         };
+        #[cfg(test)]
+        if let Some(ready) = out.before_dispatch.take() {
+            let _ = ready.send(());
+        }
         jobs.scope(|s| {
             let (caller, helpers) = workers.split_at_mut(1);
             for helper in helpers {
@@ -1295,14 +1303,16 @@ mod tests {
         let jobs = Arc::new(ThreadPool::builder().workers(1).build().unwrap());
         let req = PathRequest::new(Vec3::new(1.5, 0.0, 2.0), Vec3::new(1.5, 0.0, 10.0));
         let (ready, started) = mpsc::channel();
+        let (dispatch, scheduled) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
         let timeout = Duration::from_secs(5);
         let (p, j, done) = (pool.clone(), jobs.clone(), tx.clone());
         let worker = thread::spawn(move || {
-            j.install(|| {
+            j.clone().install(move || {
                 ready.send(()).unwrap();
-                // Give the external caller time to queue the batch behind this job.
-                thread::sleep(Duration::from_millis(50));
+                // At the exact dispatch boundary the external caller must own no query.
+                scheduled.recv_timeout(timeout).unwrap();
+                assert_eq!(p.free_mask.load(Ordering::Acquire), 0b11);
                 let mut out = PathBatchOut::new();
                 p.find_paths_batch(&j, &[req], &mut out);
                 assert_eq!(out.status(0), PathStatus::Complete);
@@ -1312,6 +1322,7 @@ mod tests {
         started.recv_timeout(timeout).unwrap();
         let external = thread::spawn(move || {
             let mut out = PathBatchOut::new();
+            out.before_dispatch = Some(dispatch);
             pool.find_paths_batch(&jobs, &[req; 8], &mut out);
             assert_eq!(out.len(), 8);
             tx.send(()).unwrap();

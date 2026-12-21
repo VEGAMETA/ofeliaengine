@@ -357,6 +357,7 @@ local maths = require("@shared/maths") -- an alias of a .luaurc
 | `audio.blend(name, weight, fade?)` | the mixer's snapshot `name` moved to `weight` (0 not heard, 1 all of it) over `fade` seconds (its own fade when none); whether the mixer has it ([audio.md](audio.md)) |
 | `time.now()`, `time.tick()`, `time.dt()` | the game's time in seconds, the tick's number, its length |
 | `quat.identity()`, `quat.axis_angle(axis, angle)`, `quat.euler(x, y, z)` | rotations, in radians; `q * v` rotates a vector, `a * b` composes |
+| `nav.path_batch`, `nav.request_path`, `nav.poll_path`, `nav.cancel_path` | [Batch routes or queue them for later ticks](navigation.md#finding-paths). |
 | `nav.closest(point)`, `nav.path(from, to)` | snap to the scene's baked navigation mesh and get its path corners. See the [navigation guide](navigation.md#finding-paths). |
 | `physics.raycast(origin, direction, max_distance, filter?)` | the first body along the ray: its entity (`nil` for a body without one), the point, the normal and the distance; `nil`s on a miss |
 | `physics.overlap_sphere(center, radius, filter?)` | the entities whose bodies overlap the sphere, for a `for` loop |
