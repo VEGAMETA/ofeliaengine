@@ -3408,6 +3408,7 @@ struct Editor {
     /// The inspector's header: the active entity, and how many are selected.
     selection_label: String,
     collapsed: HashSet<Entity>,
+    collapsed_epoch: Option<u64>,
     /// The viewport panel in pixels, for the next frame's scene.
     view_rect: Option<[u32; 4]>,
     /// The project's folder: the scene's path starts there.
@@ -4755,6 +4756,7 @@ impl Editor {
             reveal: None,
             selection_label: String::new(),
             collapsed: HashSet::new(),
+            collapsed_epoch: None,
             view_rect: None,
             root: root.clone(),
             scene_path,
@@ -5373,6 +5375,23 @@ impl Editor {
 
     /// The scene's entities in tree order, under open rows only.
     fn collect_rows(&mut self, world: &mut World) {
+        // Undo and Stop restore a despawned object under its SceneId, with a new Entity.
+        // Consume this log even after the last row was expanded. No runtime reader owns it.
+        if self.collapsed_epoch.is_none() && !self.collapsed.is_empty() {
+            world.track_removals::<SceneId>();
+            self.collapsed_epoch = Some(world.resync_epoch());
+            self.collapsed.retain(|&e| world.contains(e));
+        }
+        if let Some(epoch) = &mut self.collapsed_epoch {
+            if *epoch != world.resync_epoch() {
+                self.collapsed.retain(|&e| world.contains(e));
+                *epoch = world.resync_epoch();
+            }
+            world.drain_removed::<SceneId>(|e| {
+                self.collapsed.remove(&e);
+            });
+        }
+        self.live_holds.retain(|&(e, _)| world.contains(e));
         self.derived.get_or_insert_with(|| QueryState::new(world));
         // The roots by their order ([`RootOrder`]); those without one (a scene of format
         // 2, roots made by code) get one after the rest in spawn order, what the tree
@@ -45557,6 +45576,32 @@ return Coin
         );
         assert!(autosave.is_file(), "the changes are kept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_rows_and_animation_holds_do_not_accumulate_during_play() {
+        let dir = project("play-retirement");
+        let (mut world, mut ed) = start(&dir);
+        let cube = engine_scene::find_named(&mut world, "Cube").unwrap();
+        ed.collapsed.insert(cube);
+        let playing = ed.prepare_play(&mut world, false);
+        ed.play = Some(playing);
+        for _ in 0..128 {
+            let e = world.spawn((SceneId::new(), Transform::IDENTITY));
+            ed.collapsed.insert(e);
+            ed.live_holds.push((e, 0));
+            ed.collect_rows(&mut world);
+            assert!(world.despawn(e));
+            ed.collect_rows(&mut world);
+            assert!(ed.live_holds.is_empty());
+            assert_eq!(ed.collapsed.len(), 1);
+            assert!(ed.collapsed.contains(&cube));
+        }
+        let playing = ed.play.take().unwrap();
+        ed.finish_play(&mut world, playing, None);
+        ed.collect_rows(&mut world);
+        assert!(ed.collapsed.contains(&cube));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -893,6 +893,8 @@ pub struct Assets {
     /// Sprites' animation graphs (E13-2e): each animator's, cooked against its sprite's
     /// image's clips, with its state.
     sprite_graphs: HashMap<Entity, SpriteGraph>,
+    /// Start tracking removals only once a graph has been cached.
+    sprite_graph_epoch: Option<u64>,
     /// Tile sets read (E13-3b), `None` for one that could not be.
     tile_sets: HashMap<AssetId, Option<TileSetState>>,
 }
@@ -1204,6 +1206,11 @@ impl Assets {
                 );
             }
             let state = engine_anim::GraphState::new(&graph);
+            if self.sprite_graph_epoch.is_none() {
+                world.track_removals::<crate::Sprite>();
+                world.track_removals::<Animator>();
+                self.sprite_graph_epoch = Some(world.resync_epoch());
+            }
             self.sprite_graphs.insert(
                 e,
                 SpriteGraph {
@@ -1260,12 +1267,30 @@ impl Assets {
         }
     }
 
+    /// Drain before advancing graphs (including a second tick in one frame) and at
+    /// presentation even when paused. A re-added animator starts with fresh state.
+    pub(crate) fn prune_sprite_graphs(&mut self, world: &mut World) {
+        let Some(epoch) = &mut self.sprite_graph_epoch else {
+            return;
+        };
+        if *epoch != world.resync_epoch() {
+            self.sprite_graphs.clear();
+            *epoch = world.resync_epoch();
+        }
+        let mut remove = |e| {
+            self.sprite_graphs.remove(&e);
+        };
+        world.drain_removed::<crate::Sprite>(&mut remove);
+        world.drain_removed::<Animator>(remove);
+    }
+
     /// One tick of the animators of sprites (ADR 0125's E13-2, after the animators moved
     /// on): an animator whose clip is one of its sprite's image's (not among its own
     /// `.anim` clips, not a graph) shows the clip's frame at its time, learns the clip's
     /// length and whether it holds, and fires the events its tick passed. Writes only what
     /// changed; allocates nothing once its vectors have grown.
     pub(crate) fn animate_sprites(&mut self, world: &mut World, dt: f32) {
+        self.prune_sprite_graphs(world);
         let query = self
             .sprite_animators
             .get_or_insert_with(|| QueryState::new(world));
@@ -1961,6 +1986,7 @@ impl Assets {
             sprite_animators: None,
             sprite_work: Vec::new(),
             sprite_graphs: HashMap::new(),
+            sprite_graph_epoch: None,
             tile_sets: HashMap::new(),
         }
     }
@@ -3295,6 +3321,7 @@ impl Assets {
             world.remove::<Split>(e);
             self.waiting.remove(&e);
         }
+        self.prune_graph_holds(world);
         self.animate(world, alpha);
         self.sync_skins(world, skinning, geometry);
         // Parts whose model went or draws whole again (a model despawned alone leaves its
@@ -4630,12 +4657,18 @@ impl Assets {
     /// (the editor's Stop), the characters start their graphs again as their animators now
     /// say, not from where the run left them.
     pub(crate) fn restart_graphs(&mut self) {
+        self.sprite_graphs.clear();
         for owned in self.owned.values_mut() {
             if owned.graph.take().is_some() {
                 owned.posed = false;
             }
         }
         self.held_params.clear();
+    }
+
+    // Keep overrides through a temporary graph change, never across entity generations.
+    fn prune_graph_holds(&mut self, world: &World) {
+        self.held_params.retain(|&(e, _, _)| world.contains(e));
     }
 
     /// Parameter `slot` of entity `e`'s animation graph held at `value` for testing (ADR
@@ -4841,6 +4874,65 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn animation_holds_retire_even_if_the_last_model_is_gone() {
+        let mut world = World::new();
+        let mut assets = Assets::new(PathBuf::new());
+        let mut e = world.spawn((Transform::IDENTITY,));
+        for _ in 0..128 {
+            assets.hold_graph_param(e, 0, Some(1.0));
+            assert!(world.despawn(e));
+            e = world.spawn((Transform::IDENTITY,));
+            assets.hold_graph_param(e, 1, Some(2.0));
+            assets.prune_graph_holds(&world);
+            assert_eq!(assets.held_params, [(e, 1, 2.0)]);
+        }
+        world.clear();
+        assets.prune_graph_holds(&world);
+        assert!(assets.held_params.is_empty());
+    }
+
+    #[test]
+    fn sprite_graphs_follow_both_components_and_entity_generations() {
+        let mut world = World::new();
+        let mut assets = Assets::new(PathBuf::new());
+        let graph = AssetRef::file(AssetId::from_u128(1));
+        assets.set_anim_graph(graph.file, Some(&engine_scene::AnimGraphFile::default()));
+        let sprite = crate::Sprite::new(AssetRef::file(AssetId::from_u128(2)));
+        let animator = || Animator {
+            graph,
+            ..Animator::default()
+        };
+        let mut e = world.spawn((sprite, animator()));
+        for _ in 0..128 {
+            assets.animate_sprites(&mut world, 0.01);
+            assert_eq!(assets.sprite_graphs.len(), 1);
+            assert!(assets.sprite_graphs.contains_key(&e));
+            assert!(world.despawn(e));
+            let next = world.spawn((sprite, animator()));
+            assert_eq!(next.index(), e.index());
+            assert_ne!(next, e);
+            e = next;
+        }
+        assets.animate_sprites(&mut world, 0.01);
+        world.remove::<Animator>(e);
+        world.insert(e, animator());
+        // The frame can present while paused, before another animation tick.
+        assets.prune_sprite_graphs(&mut world);
+        assert!(assets.sprite_graphs.is_empty());
+        assets.animate_sprites(&mut world, 0.01);
+        assert!(assets.sprite_graphs.contains_key(&e));
+        world.remove::<crate::Sprite>(e);
+        assets.animate_sprites(&mut world, 0.01);
+        assert!(assets.sprite_graphs.is_empty());
+        world.insert(e, sprite);
+        assets.animate_sprites(&mut world, 0.01);
+        assert!(assets.sprite_graphs.contains_key(&e));
+        world.clear();
+        assets.prune_sprite_graphs(&mut world);
+        assert!(assets.sprite_graphs.is_empty());
+    }
 
     /// A sprite clip's frames and times (ADR 0125's E13-2): forth, backwards, ping-pong
     /// without doubled ends, its own durations, and its last frame from its end on.

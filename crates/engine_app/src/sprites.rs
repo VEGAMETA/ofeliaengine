@@ -506,6 +506,12 @@ impl Sprites {
         self.groups_moved.for_each_chunk_readonly(world, &mut keep);
     }
 
+    /// Called once per frame, even when no 2D view is being drawn.
+    pub(crate) fn prune(&mut self, world: &mut World, assets: &mut Assets, two_d: bool) {
+        assets.prune_sprite_graphs(world);
+        self.tiles.prune(world, two_d);
+    }
+
     /// Asks `assets` for the images of the sprites made or changed since the last call, so
     /// that a frame waiting for its assets waits for them too. Companion normal maps are
     /// requested only when `lit` is true.

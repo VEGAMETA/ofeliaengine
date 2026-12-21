@@ -10,6 +10,27 @@ const RATE: u32 = 48_000;
 /// A mono clip at 48 kHz panned to the centre comes out at this gain on each side.
 const CENTRE: f32 = core::f32::consts::FRAC_1_SQRT_2;
 
+#[test]
+fn retiring_an_old_track_preserves_the_reused_entity_slot() {
+    let (mut audio, _renderer) = Audio::new(&engine_audio::AudioConfig::default());
+    let mut world = World::new();
+    let mut tracks = Tracks::default();
+    let old = world.spawn((Transform::IDENTITY,));
+    tracks.get_or_insert(old, 0.0).seen = 1;
+    assert!(world.despawn(old));
+    let new = world.spawn((Transform::IDENTITY,));
+    assert_eq!(old.index(), new.index());
+    assert_ne!(old, new);
+    tracks.get_or_insert(new, 1.0).seen = 2;
+    // The last track moves into the old slot. It need not be the replacement.
+    let other = world.spawn((Transform::IDENTITY,));
+    tracks.get_or_insert(other, 2.0).seen = 2;
+    tracks.drop_unseen(2, &mut audio);
+    assert_eq!(tracks.get_or_insert(new, 3.0).written, 1.0);
+    assert_eq!(tracks.get_or_insert(other, 4.0).written, 2.0);
+    assert_eq!(tracks.list.len(), 2);
+}
+
 /// Frame `i` of the test tone.
 fn value(i: u64) -> f32 {
     (i % 20_000) as f32 / 40_000.0 + 0.01
