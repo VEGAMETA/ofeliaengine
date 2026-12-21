@@ -74,7 +74,7 @@ It also asks for:
   - sorted `ContactEvent`s, `PhysicsStats`, `state_hash`;
   - `scenes`: ground, pyramid, pile, chain, orbits, ray grid, shared by tests and
     benchmarks of every backend.
-- **`engine_physics_jolt::JoltBackend`** implements the trait over vendored Jolt 5.6.0 and
+- **`engine_physics_jolt::JoltBackend`** implements the trait over vendored Jolt 5.7.0 and
   JoltC:
   - layers split into static and moving object layers, two broad-phase layers;
   - contact events through a lock-free preallocated array, then sorted;
@@ -82,7 +82,7 @@ It also asks for:
   - query filters through JoltC's filter callbacks;
   - steps of different worlds serialized, because JoltC shares one temporary allocator.
 - **`third_party/`** holds Jolt (`Jolt/` only, plus its license) and JoltC (header,
-  sources, license), unmodified. Versions are in `third_party/README.md`.
+  sources, license). Versions and wrapper changes are in `third_party/README.md`.
 - **Cargo feature `cross-platform-deterministic`** enables Jolt's
   `CROSS_PLATFORM_DETERMINISTIC` and `/fp:precise`.
 
@@ -215,3 +215,48 @@ the engine's pool): 1,000-body pile at 16 threads 0.798 / 0.784, at 8 threads 0.
 pyramid at 16 threads 0.047 / 0.026 (max 0.669 / 0.524); chain at 4 threads 0.126 /
 0.120; orbits at 4 threads 0.048 / 0.038. As fast, often faster on small steps, with one
 set of threads for the frame.
+
+## Addendum (2026-12-21) — Jolt 5.7.0
+
+Adopt [Jolt 5.7.0](https://github.com/jrouwe/JoltPhysics/releases/tag/v5.7.0)
+for the MSVC 14.52 fast floating-point fixes and the continuous collision fixes,
+including linear casts with an offset center of mass. Keep the existing JoltC ABI.
+Replacing the wrapper too would change initialization, temporary allocator ownership
+and the update call. It would also require reviewing the private system layout used
+by `csrc/ext.cpp`. See [the source comparison](../research/physics-api.md).
+
+- The engine job system implements the new `CreateJobs` by delegating once per handle
+  to `CreateJob`. A ready job can run inline before that function returns. A blocked
+  job only runs after the last dependency is released. The FFI regression checks both
+  submissions and executions.
+- Simulation ordering is now always deterministic in Jolt. The optional
+  `cross-platform-deterministic` feature still controls floating-point settings.
+  Run rollback and replay with matching builds. The upgrade promises no bitwise
+  equivalence with a 5.6 simulation.
+- The [convex hull stream changed](https://github.com/jrouwe/JoltPhysics/blob/v5.7.0/Docs/APIChanges.md).
+  The existing baked shape key includes the Jolt version. Scene physics rebuilds
+  mismatched shapes from retained geometry or asks for a fresh cook when the pack
+  contains only the baked mesh. Scene component schemas stay unchanged.
+
+### Upgrade measurement on ref-1
+
+`cargo bench -p engine_physics_jolt --bench physics`, once per revision to build,
+then the two executables in 5.6 / 5.7 / 5.7 / 5.6 order with no concurrent build.
+Both use the same Rust lock file from `65ea41ad` to isolate the backend change.
+The table reports the mean of two runs' medians and p99s, in ms per step at 60 Hz.
+The eight participants are seven engine workers plus the caller.
+
+| Scene | 1T median 5.6 → 5.7 | 1T p99 | Pool 8 median | Pool 8 p99 |
+|---|---:|---:|---:|---:|
+| pyramid, 20 levels | 0.0085 → 0.0105 | 0.6125 → 0.5785 | 0.027 → 0.022 | 0.3435 → 0.3515 |
+| pile of 1 000 mixed shapes | 2.4285 → 2.2525 | 3.005 → 2.970 | 0.815 → 0.7965 | 0.968 → 0.960 |
+| pile of 5 000 mixed shapes | 17.174 → 16.127 | 24.2965 → 19.007 | 4.2165 → 4.215 | 5.088 → 5.149 |
+| chain of 200 links (joints) | 0.172 → 0.171 | 0.3385 → 0.287 | 0.1385 → 0.128 | 0.266 → 0.2355 |
+| 200 orbits in a point gravity field | 0.050 → 0.052 | 0.071 → 0.068 | 0.048 → 0.0425 | 0.0915 → 0.105 |
+
+The 5,000-body pool medians overlap across runs (5.6 at 4.197–4.236 ms and
+5.7 at 4.156–4.274 ms). The chain improved in both pool runs. Single-thread
+pyramid and orbit medians rose by 2 µs each. The 4,096-ray batch had all hits
+and averaged 596 → 600.5 µs. Two samples per version are a local comparison,
+especially for small differences and tails. A previous run that overlapped
+compilation was discarded in full.

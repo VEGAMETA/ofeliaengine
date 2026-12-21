@@ -5,9 +5,9 @@ under "Local modifications". Every entry is also listed in `THIRD_PARTY_NOTICES.
 
 | Directory | Project | Version | License | Used by |
 |---|---|---|---|---|
-| `JoltPhysics/` (only `Jolt/` and `LICENSE`) | [Jolt Physics](https://github.com/jrouwe/JoltPhysics) | v5.6.0, commit `e77f175595e64cb44218cc9d9d56fc365ad0e36a` | MIT | `engine_physics_jolt` |
+| `JoltPhysics/` (only `Jolt/` and `LICENSE`) | [Jolt Physics](https://github.com/jrouwe/JoltPhysics) | v5.7.0, commit `cf16769bb0ede9c45d57d06068ff0689e9702f5c` | MIT | `engine_physics_jolt` |
 | `box2d/` (only `include/`, C sources and headers from `src/`, `LICENSE`) | [Box2D](https://github.com/erincatto/box2d) | v3.2.0, commit `178495ba35695aefe9c321e569d2277f06db3b90` | MIT | `engine_physics2d` |
-| `joltc/` (only `include/`, `src/`, `LICENSE`) | [JoltC](https://github.com/amerkoleci/joltc) | commit `886e088675bae3a086f8318c7803f8ee962c2f2c` (builds Jolt v5.6.0) | MIT | `engine_physics_jolt` |
+| `joltc/` (only `include/`, `src/`, `LICENSE`) | [JoltC](https://github.com/amerkoleci/joltc) | commit `886e088675bae3a086f8318c7803f8ee962c2f2c` (local Jolt 5.7 adapter below) | MIT | `engine_physics_jolt` |
 | `FidelityFX-SDK/` (only `LICENSE.txt`, `sdk/LICENSE.txt` and the files of the FSR 3.1 upscaler, frame interpolation, optical flow, Brixelizer, Brixelizer GI, the Vulkan backend and their shared code, headers and GLSL; not the frame interpolation swapchain) | [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | v1.1.4, commit `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` | MIT | `engine_ffx` (built for `engine_fsr`: upscaling, ADR 0060, and frame generation's interpolation, ADR 0091; and Brixelizer GI, ADR 0090); `engine_render`'s FSR 1 (`shaders/fsr1.slang` ports `sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1.h`, ADR 0075) |
 | `smaa/` (only `SMAA.hlsl` and `LICENSE.txt`) | [SMAA](https://github.com/iryoku/smaa) reference implementation | commit `71c806a838bdd7d517df19192a20f0c61b3ca29d` | MIT | `engine_render` (SMAA and MLAA after tone mapping, ADR 0075; included by `crates/engine_render/shaders/smaa_port.hlsli`; its area and search tables are `crates/engine_render/data/smaa_*.bin`, the bytes of the same commit's `Textures/AreaTex.h` and `SearchTex.h`) |
 | `recastnavigation/` (only `Recast/`, `Detour/`, `DetourCrowd/` without their `CMakeLists.txt`, and `License.txt`) | [Recast & Detour](https://github.com/recastnavigation/recastnavigation) | `main` after v1.6.0, commit `9f4ce64458dfae86e1239c525ddc219c4e9e06f1` (2026-02-27) | Zlib | `engine_nav` (ADR 0103) |
@@ -25,6 +25,16 @@ tests on both GPUs (ADR 0060, ADR 0090). Carry the local modifications over, or 
 the new version fixes.
 
 ## Local modifications
+
+### JoltC for Jolt 5.7 (ADR 0018)
+
+Keep the C header and ABI at `886e088675ba`. In `joltc/src/joltc.cpp`, the callback
+job system implements `CreateJobs` through the single-job path, which already queues
+ready jobs. The legacy deterministic simulation flag always reads true and writes
+have no effect. Collision estimation passes friction and restitution in
+`ContactSettings` and projects the returned friction vector onto the old tangent
+basis. On update, rerun the FFI layout and callback batch tests and check the
+system layout used by `engine_physics_jolt/csrc/ext.cpp`.
 
 ### Box2D: capsule mover through sensors (ADR 0125)
 

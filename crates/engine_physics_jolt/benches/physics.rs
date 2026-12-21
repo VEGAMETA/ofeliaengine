@@ -56,7 +56,7 @@ fn main() {
         .into_iter()
         .filter(|&w| w < logical)
         .collect();
-    println!("### Physics (Jolt 5.6.0 via JoltC), 60 Hz, 1 collision step\n");
+    println!("### Physics (Jolt 5.7.0 via JoltC), 60 Hz, 1 collision step\n");
     println!("| scene | bodies | threads | median ms | p99 ms | max ms |");
     println!("|---|---:|---:|---:|---:|---:|");
     let scenes: [(&str, Scene, usize); 5] = [

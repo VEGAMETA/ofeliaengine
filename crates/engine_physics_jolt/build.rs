@@ -1,4 +1,4 @@
-//! Builds the vendored Jolt Physics (third_party/JoltPhysics, v5.6.0) and JoltC
+//! Builds the vendored Jolt Physics (third_party/JoltPhysics, v5.7.0) and JoltC
 //! (third_party/joltc) as one static library. Both see the same defines, which must also
 //! match what the Rust bindings assume (32-bit object layers, single precision).
 //!

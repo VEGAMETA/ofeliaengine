@@ -8,6 +8,10 @@ Last updated: 2026-12-21.
 
 ## 0. Now (2026-12-21)
 
+- **Jolt 5.7.0** (ADR 0018). The JoltC ABI and scene components are unchanged.
+  Re-cook packs with baked colliders, especially meshes without source triangles.
+  The existing version key keeps 5.6 streams out of the 5.7 reader.
+
 - **MT integration review** (ADRs 0002 and 0103). The pool rejects previously
   used TLS addresses from other threads. Queued work holds no navigation
   contexts. Cancelling and consuming tickets before a tick keeps FIFO storage

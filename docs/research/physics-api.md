@@ -5,8 +5,18 @@ Checked on 2026-09-26. CLAUDE.md §8 plans physics in three steps:
 - **P1:** a Jolt backend through the JoltC C wrapper, as reference and fallback;
 - **P2:** our own solver.
 
-This note covers P0 and P1. No engine code was copied: the vendored libraries are compiled
-as-is, and the bindings are written from `joltc.h`.
+This note covers P0 and P1. The original bindings were written from `joltc.h`.
+
+## Jolt 5.7 update (checked 2026-12-21)
+
+[Jolt v5.7.0](https://github.com/jrouwe/JoltPhysics/blob/v5.7.0/Docs/APIChanges.md)
+(MIT, `cf16769bb0ed`) adds a pure virtual batch creation method. The
+[JoltC implementation at add2fadd57f0](https://github.com/amerkoleci/joltc/blob/add2fadd57f06468c1a5f70d0833ad6cf669a95d/src/joltc.cpp#L694-L734)
+(MIT) calls `CreateJob` for each handle, then queues dependency-free jobs as a
+batch. The single-job path already queues them. Counting only completed jobs can
+miss the duplicate submission. The engine instead keeps the previous C contract
+and patches three call sites in the wrapper (see `third_party/README.md`).
+The Jolt C++ tree matches the release. The table below records the original review.
 
 ## Sources
 
