@@ -3972,6 +3972,9 @@ impl Player {
                         game_cell.borrow_mut().tick(world, dt);
                         if let Some(own) = own_physics.borrow_mut().as_mut() {
                             let t_p3d = Instant::now();
+                            if let Err(e) = own.sync_joints(world) {
+                                say_once(physics_error, &e.to_string());
+                            }
                             if let Err(e) = own.step(world, dt) {
                                 say_once(physics_error, &e.to_string());
                             }
@@ -5495,6 +5498,11 @@ impl Player {
                 play_ms: self.saves.play_ms,
             },
         );
+        if game.physics().is_none()
+            && let Some(own) = self.own_physics.as_mut()
+        {
+            own.save(world, &mut image);
+        }
         game.before_save(world, &mut image);
         let header = engine_save::SaveHeader {
             slot: slot.to_owned(),
@@ -5563,6 +5571,12 @@ impl Player {
         // Scripts' timers set again, their `on_load` at the next tick (ADR 0114 §8).
         if let Some(scripts) = self.scripts.as_deref_mut() {
             scripts.after_load(world);
+        }
+        if game.physics().is_none()
+            && let Some(own) = self.own_physics.as_mut()
+            && let Err(e) = own.restore(world, &save)
+        {
+            say_once(&mut self.physics_error, &e.to_string());
         }
         game.after_load(world, &save, &report);
         Ok(report)
