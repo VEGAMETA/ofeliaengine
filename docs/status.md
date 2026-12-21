@@ -24,6 +24,8 @@ Last updated: 2026-12-17.
 - **[Entity cache audit](research/entity-cache-lifetime.md) (ADR 0125).** Sprite
   animation graphs and tile layers now retire on component removal and despawn.
   Reusing a source index no longer loses the replacement audio track.
+  Deleted editor rows and animation holds retire too. The GPU suite checks live
+  Rust and RHI memory across entity churn, scene loading and Play/Stop.
 
 - **2D lighting — scenes, editor, build and Luau (#539, #541, ADR 0125, E13-6 Stage 1 + Stage 2).**
   Opt-in 2D lights (`Light2d` `Pod` component: point, spot, directional, ambient; hard and

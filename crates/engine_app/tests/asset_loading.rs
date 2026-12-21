@@ -402,18 +402,26 @@ fn a_model_added_later_loads_in_the_background() {
     let tile = player
         .world_mut()
         .spawn((SceneId::new(), Transform::IDENTITY, model));
+    let removed = player.world_mut().spawn((Transform::IDENTITY, model));
     player.frame(&mut game).unwrap();
     assert!(
         player.world_mut().get::<MeshRenderer>(tile).is_none(),
         "not drawn in the frame that asked for it"
     );
     assert!(player.assets().loading() > 0);
+    // A second requester disappears before the completion is consumed. Its slot is
+    // reused immediately by an entity without a Model, which must stay untouched.
+    assert!(player.world_mut().despawn(removed));
+    let replacement = player.world_mut().spawn((Transform::IDENTITY,));
+    assert_eq!(removed.index(), replacement.index());
+    assert_ne!(removed, replacement);
     // Then drawn, its texture made, nothing left loading.
     let drawn = |player: &mut Player| {
         player.world_mut().get::<MeshRenderer>(tile).is_some() && player.assets().loading() == 0
     };
     let took = frames_until(&mut player, drawn).expect("drawn once loaded");
     println!("drawn {took} frames on");
+    assert!(player.world().get::<MeshRenderer>(replacement).is_none());
     assert_eq!(player.assets().textures_made(), 1);
     assert_eq!(player.assets().problem(model.mesh), None);
     let first = *player.world_mut().get::<MeshRenderer>(tile).unwrap();

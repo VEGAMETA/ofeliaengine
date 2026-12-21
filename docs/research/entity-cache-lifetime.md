@@ -34,16 +34,36 @@ not a heap trace of every subsystem.
 | Sprite, sort group, 2D light and occluder poses | Values indexed by slot compare the full entity. Their capacity follows the highest index reached, without a new allocation per generation. |
 | Scene export, prefab bases and editor Undo | Export maps are local. Prefab bases own a separate reference world. Undo snapshots intentionally retain prior identities for restoration. |
 
-## Follow-up candidates, outside these fixes
+## Lifecycle checks (2026-12-21)
 
-- `Assets::waiting` retries waiting models when loads complete. A despawn can
-  leave an ID until the next retry. Exercise a cancelled last load before
-  changing this path, since the waiting set also gates stale asset retirement.
-  Physics already drains `Model`. A second drain would steal notifications.
-- The editor's `collapsed` set can keep deleted IDs until scene reset.
-  Graph parameter overrides (`live_holds` and `held_params`) are released
-  explicitly or at the end of Play. Check deletion during a long session
-  separately from Undo and restoring the pre-Play scene.
+- The editor starts tracking `SceneId` removal when rows are first collapsed.
+  It drops deleted handles when collecting rows and reconciles on world reset.
+  Undo and Stop recreate a deleted object with a new entity handle. The editor
+  and player also retire graph parameter overrides on despawn, including when
+  the final animated model disappears. Tests recycle 128 generations.
+- `Assets::waiting` retries on completion, including failure. The loader has
+  no per-request cancellation while it is alive. Its retry drains the set and
+  resolves the full handle before putting back a model. The background loading
+  test removes a requester before completion and reuses its index. The surviving
+  requester must finish loading and the replacement must remain untouched.
+  Physics owns the destructive `Model` drain.
+- Run `cargo test -p engine_editor --test memory_stability -- --nocapture`.
+  The ordinary GPU suite includes this binary on both reference GPUs. It runs
+  alone so that debug `EngineAllocator` live bytes are process-wide. The RHI
+  checks count live suballocations and dedicated allocations on all heaps.
+  Native library allocations, driver internals and reserved pages are outside
+  these counters. Release builds only check RHI and entity counts.
+- The first Play session runs 13 waves of 1,024 sprite animators, including 64
+  one-chunk maps per wave. Each of 12 further sessions runs one wave. Each
+  session loads an additional scene and verifies its removal at Stop. Compare
+  the last eight samples against the fifth in each phase. Allow up to 128 KiB
+  of UI and history growth and no increase in live RHI bytes or allocation count.
+  With both removal callbacks temporarily disabled on RTX, live Rust bytes grew
+  from 18,920,105 to 25,563,153 across the eight repeats and the first comparison
+  already failed. The reference builds with cleanup passed on both GPUs.
+
+## Outside these fixes
+
 - Clearing an animator's graph field while keeping both components attached
   does not send a component removal. Deciding whether switching back resumes or
   restarts the graph is a playback policy, outside entity destruction.

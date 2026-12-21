@@ -3316,6 +3316,7 @@ impl Assets {
             world.remove::<Split>(e);
             self.waiting.remove(&e);
         }
+        self.prune_graph_holds(world);
         self.animate(world, alpha);
         self.sync_skins(world, skinning, geometry);
         // Parts whose model went or draws whole again (a model despawned alone leaves its
@@ -4660,6 +4661,11 @@ impl Assets {
         self.held_params.clear();
     }
 
+    // Keep overrides through a temporary graph change, never across entity generations.
+    fn prune_graph_holds(&mut self, world: &World) {
+        self.held_params.retain(|&(e, _, _)| world.contains(e));
+    }
+
     /// Parameter `slot` of entity `e`'s animation graph held at `value` for testing (ADR
     /// 0124's E12-5e), over what its animator and the game set, from its next tick until
     /// `None` lets it go or the run ends.
@@ -4863,6 +4869,24 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn animation_holds_retire_even_if_the_last_model_is_gone() {
+        let mut world = World::new();
+        let mut assets = Assets::new(PathBuf::new());
+        let mut e = world.spawn((Transform::IDENTITY,));
+        for _ in 0..128 {
+            assets.hold_graph_param(e, 0, Some(1.0));
+            assert!(world.despawn(e));
+            e = world.spawn((Transform::IDENTITY,));
+            assets.hold_graph_param(e, 1, Some(2.0));
+            assets.prune_graph_holds(&world);
+            assert_eq!(assets.held_params, [(e, 1, 2.0)]);
+        }
+        world.clear();
+        assets.prune_graph_holds(&world);
+        assert!(assets.held_params.is_empty());
+    }
 
     #[test]
     fn sprite_graphs_follow_both_components_and_entity_generations() {
