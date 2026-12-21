@@ -98,6 +98,30 @@ Command: `mt_bench --scenario mixed-bg --nav-mode async --duration-secs 600 --ca
 
 ---
 
+## Integration verification (2026-12-21)
+
+After the scheduler fixes in #566, the release Sponza navigation test (7 workers
+plus main, 1,000 routes, 40 measured runs) recorded medians of 1,807.1 µs serial
+and 286.0 µs batched in Rust. Luau took 3,334.8 µs in a loop and 563.6 µs in
+a batch (5.92×). This checks throughput separately from the soak above.
+
+The advisory Radeon GPU gate flagged 20 rows against stored baselines. On ref-1
+the largest VSM allocation discrepancy also appears on main. A targeted
+main/branch/branch/main comparison (`61160c73` and `d6e1a007`, one 45-frame run
+per leg with the gate's automatic retries, mean of each pair of reported medians)
+gave these GPU frame times in µs.
+
+| Scene | Main | Integration | Change |
+|---|---:|---:|---:|
+| intel_sponza_walk_vsm_discrete | 64,653.7 | 63,158.3 | −2.3% |
+| sponza | 24,491.1 | 24,033.9 | −1.9% |
+| sponza_day_player | 81,637.9 | 81,262.1 | −0.5% |
+
+Day player reflections varied from 7,998 to 9,498 µs on the branch against
+7,763–7,778 on main. The lower medians differ by 3.0%, the pair means by
+12.6%. Keep this pass under observation. Other flagged scenes were not
+individually A/B tested. No GPU baselines were changed.
+
 ## 4. Complete MT-1…MT-11 Decision Matrix
 
 | Item | Decision | Key Measurement | Report & PR |

@@ -55,7 +55,10 @@ not a heap trace of every subsystem.
   these counters. Release builds only check RHI and entity counts.
 - The first Play session runs 13 waves of 1,024 sprite animators, including 64
   one-chunk maps per wave. Each of 12 further sessions runs one wave. Each
-  session loads an additional scene and verifies its removal at Stop. Compare
+  session loads an additional scene and verifies its removal at Stop. Exercise
+  the editor for at least 1.2 seconds before the trial. A fixed five frames
+  missed a late 1.1 MB step on Radeon. Five alternating adapter runs and both
+  full GPU suites passed with this warm-up and unchanged thresholds. Compare
   the last eight samples against the fifth in each phase. Allow up to 128 KiB
   of UI and history growth and no increase in live RHI bytes or allocation count.
   With both removal callbacks temporarily disabled on RTX, live Rust bytes grew

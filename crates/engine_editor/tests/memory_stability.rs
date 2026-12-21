@@ -101,8 +101,14 @@ fn memory_stabilizes_across_entity_churn_and_play_sessions() {
         engine_editor::editor(&mut player, &settings, |_| Ok(Still)).unwrap();
     player.set_frame_time(Some(1.0 / 60.0));
     player.device().wait_for_pipeline_warm_up();
-    for _ in 0..5 {
+    // Some editor services refresh on wall time even with fixed simulation ticks.
+    // Exercise at least one full second before measuring either lifetime scenario.
+    let start = std::time::Instant::now();
+    for i in 1.. {
         frame(&mut player, &mut game, &mut overlay);
+        if i >= 5 && start.elapsed() >= std::time::Duration::from_millis(1200) {
+            break;
+        }
     }
     assert!(game.run_command(player.world_mut(), "play.where"));
     let initial = player.world().len();
