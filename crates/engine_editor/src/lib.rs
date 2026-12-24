@@ -34,6 +34,7 @@ pub mod icons;
 mod import;
 pub mod input;
 pub mod inspector;
+mod joint_handles;
 mod keying;
 mod lighting;
 mod marked;

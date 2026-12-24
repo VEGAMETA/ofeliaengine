@@ -60,7 +60,9 @@ pub(crate) const JPH_ACTIVATION_DONT_ACTIVATE: u32 = 1;
 pub(crate) const JPH_MOTION_QUALITY_DISCRETE: u32 = 0;
 pub(crate) const JPH_MOTION_QUALITY_LINEAR_CAST: u32 = 1;
 pub(crate) const JPH_OVERRIDE_MASS_CALCULATE_INERTIA: u32 = 1;
+pub(crate) const JPH_CONSTRAINT_SPACE_LOCAL_TO_BODY_COM: u32 = 0;
 pub(crate) const JPH_CONSTRAINT_SPACE_WORLD: u32 = 1;
+pub(crate) const JPH_SPRING_MODE_FREQUENCY_AND_DAMPING: u32 = 0;
 pub(crate) const JPH_BODY_TYPE_RIGID: u32 = 0;
 pub(crate) const JPH_VALIDATE_ACCEPT_ALL: u32 = 0;
 
@@ -1120,6 +1122,13 @@ pub(crate) struct EngineJoltCharacterContact {
     pub(crate) sensor: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EngineJoltSubPair {
+    pub(crate) a: u32,
+    pub(crate) b: u32,
+}
+
 unsafe extern "C" {
     pub(crate) fn engine_jolt_count_allocations();
     pub(crate) fn engine_jolt_allocations() -> u64;
@@ -1178,6 +1187,25 @@ unsafe extern "C" {
     pub(crate) fn engine_jolt_shape_restore(bytes: *const u8, size: usize) -> *mut JPH_Shape;
     pub(crate) fn engine_jolt_hit_surface(body: *const JPH_Body, sub_shape: JPH_SubShapeID) -> u64;
     pub(crate) fn engine_jolt_shape_format() -> u64;
+    pub(crate) fn engine_jolt_body_com_offset(body: *const JPH_Body, out_xyz: *mut f32);
+    pub(crate) fn engine_jolt_activate_body_if_dynamic(
+        world: *mut EngineJoltWorld,
+        body_id: JPH_BodyID,
+    );
+    pub(crate) fn engine_jolt_apply_collision_component(
+        world: *mut EngineJoltWorld,
+        group_id: u32,
+        bodies: *const JPH_BodyID,
+        body_count: u32,
+        disabled_pairs: *const EngineJoltSubPair,
+        pair_count: u32,
+        use_sparse: u32,
+    ) -> usize;
+    pub(crate) fn engine_jolt_clear_collision_groups(
+        world: *mut EngineJoltWorld,
+        bodies: *const JPH_BodyID,
+        body_count: u32,
+    );
 }
 
 /// Layout checks of the structs added for ADR 0066 (`csrc/ext.cpp`).
@@ -1196,12 +1224,14 @@ mod ext_layout {
         fn engine_jolt_offsetof_JPH_ShapeCastSettings_returnDeepestPoint() -> usize;
         fn engine_jolt_sizeof_JPH_ShapeCastResult() -> usize;
         fn engine_jolt_offsetof_JPH_ShapeCastResult_fraction() -> usize;
+        fn engine_jolt_sizeof_sub_pair() -> usize;
+        fn engine_jolt_sizeof_JPH_SpringSettings() -> usize;
     }
 
     #[test]
     fn extension_layouts_match_c() {
         // SAFETY: the functions only return constants.
-        let checks: [(&str, usize, usize); 9] = unsafe {
+        let checks: [(&str, usize, usize); 11] = unsafe {
             [
                 (
                     "CharacterDesc",
@@ -1247,6 +1277,16 @@ mod ext_layout {
                     "ShapeCastResult.fraction",
                     offset_of!(JPH_ShapeCastResult, fraction),
                     engine_jolt_offsetof_JPH_ShapeCastResult_fraction(),
+                ),
+                (
+                    "EngineJoltSubPair",
+                    size_of::<EngineJoltSubPair>(),
+                    engine_jolt_sizeof_sub_pair(),
+                ),
+                (
+                    "JPH_SpringSettings",
+                    size_of::<JPH_SpringSettings>(),
+                    engine_jolt_sizeof_JPH_SpringSettings(),
                 ),
             ]
         };

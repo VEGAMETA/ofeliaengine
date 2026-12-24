@@ -190,8 +190,8 @@ struct TriggerSync {
 
 /// A scene's physics world (see the module's documentation).
 pub struct ScenePhysics {
-    physics: JoltBackend,
-    sync: Option<PhysicsSync>,
+    pub(crate) physics: JoltBackend,
+    pub(crate) sync: Option<PhysicsSync>,
     /// Each collider's shape.
     shapes: Vec<ShapeId>,
     /// Shapes made for a placement, by collider and [`placement_key`]: the shape, and
@@ -202,7 +202,7 @@ pub struct ScenePhysics {
     settings: PhysicsSettings,
     collision_steps: u32,
     /// The moving bodies with ids, for saves (made with the pack's bodies).
-    saved: Option<engine_ecs::QueryState<(&'static RigidBody, &'static SceneId)>>,
+    pub(crate) saved: Option<engine_ecs::QueryState<(&'static RigidBody, &'static SceneId)>>,
     /// The blockout's bodies, by brush group (ADR 0110), and the groups seen by the last
     /// sync.
     blockout: HashMap<Entity, BlockoutBody>,
@@ -217,6 +217,13 @@ pub struct ScenePhysics {
     /// The triggers' bodies (ADR 0114 E7-3), by entity, and what their sync follows.
     triggers: HashMap<Entity, TriggerBody>,
     trigger_sync: Option<TriggerSync>,
+    /// Active 3D joints (E14.3), their live diagnostics, restored save frames, and sync state.
+    pub(crate) joints: HashMap<Entity, crate::joints::ActiveJoint>,
+    pub(crate) joint_diagnostics: HashMap<Entity, crate::joints::JointDiagnostic>,
+    pub(crate) restored_joint_frames: HashMap<u128, crate::joints::JointState>,
+    pub(crate) joint_sync: Option<crate::joints::JointSync>,
+    /// Bumped whenever `ScenePhysics` creates or destroys a body so `sync_joints` rescans.
+    pub(crate) body_epoch: u64,
     /// Steps taken: a step's contact events are heard once.
     steps: u64,
 }
@@ -294,6 +301,11 @@ impl ScenePhysics {
             model_sync: None,
             triggers: HashMap::new(),
             trigger_sync: None,
+            joints: HashMap::new(),
+            joint_diagnostics: HashMap::new(),
+            restored_joint_frames: HashMap::new(),
+            joint_sync: None,
+            body_epoch: 0,
             steps: 0,
         })
     }
@@ -546,6 +558,7 @@ impl ScenePhysics {
         }
         // A level's bodies all at once: the broad phase's tree built for them.
         self.physics.optimize_broad_phase();
+        self.body_epoch = self.body_epoch.wrapping_add(1);
         if self.saved.is_none() {
             self.saved = Some(engine_ecs::QueryState::new(world));
         }
@@ -636,6 +649,7 @@ impl ScenePhysics {
                     shapes,
                 },
             );
+            self.body_epoch = self.body_epoch.wrapping_add(1);
             made += 1;
         }
         let gone: Vec<Entity> = self
@@ -784,6 +798,7 @@ impl ScenePhysics {
             }
             if let Some(body) = self.make_model_body(world, e, model.mesh, &collider, place)? {
                 self.models.insert(e, body);
+                self.body_epoch = self.body_epoch.wrapping_add(1);
                 made += 1;
             }
         }
@@ -927,6 +942,7 @@ impl ScenePhysics {
 
     /// Model `e`'s body gone, and what it gave its entity (if the entity is still there).
     fn drop_model_body(&mut self, world: &mut World, e: Entity, old: ModelBody) {
+        self.detach_joints_for_body(old.body);
         self.physics.destroy_body(old.body);
         if old.moving
             && world
@@ -941,19 +957,22 @@ impl ScenePhysics {
 
     /// Releases the model bodies and their ECS links before replacing a scene's world.
     pub(crate) fn detach_models(&mut self, world: &mut World) {
+        self.clear_all_joints();
         for (entity, body) in std::mem::take(&mut self.models) {
             self.drop_model_body(world, entity, body);
         }
     }
 
-    /// The bodies of the scene's brushes and models in step ([`Self::sync_blockout`],
-    /// [`Self::sync_models`]): one call from `Game::before_ticks`. Returns how many bodies
-    /// it made.
+    /// The bodies of the scene's brushes, models, triggers and joints in step
+    /// ([`Self::sync_blockout`], [`Self::sync_models`], [`Self::sync_triggers`],
+    /// [`Self::sync_joints`]): one call from `Game::before_ticks`. Returns how many bodies
+    /// and constraints it made.
     pub fn sync_scene(&mut self, scene: &mut crate::SceneParts<'_>) -> Result<usize, AppError> {
         let groups = self.sync_blockout(scene.world, scene.blockout)?;
         let models = self.sync_models(scene.world, scene.assets)?;
         let triggers = self.sync_triggers(scene.world)?;
-        Ok(groups + models + triggers)
+        let joints = self.sync_joints(scene.world)?;
+        Ok(groups + models + triggers + joints)
     }
 
     /// The bodies of the world's triggers ([`Trigger`], ADR 0114 E7-3): a sensor per active
@@ -1081,6 +1100,7 @@ impl ScenePhysics {
     }
 
     fn drop_trigger_body(&mut self, old: TriggerBody) {
+        self.detach_joints_for_body(old.body);
         self.physics.destroy_body(old.body);
         self.physics.destroy_shape(old.shape);
     }
@@ -1101,6 +1121,7 @@ impl ScenePhysics {
     }
 
     fn drop_blockout_body(&mut self, old: BlockoutBody) {
+        self.detach_joints_for_body(old.body);
         self.physics.destroy_body(old.body);
         for s in old.shapes {
             self.physics.destroy_shape(s);
@@ -1129,35 +1150,37 @@ impl ScenePhysics {
         }
     }
 
-    /// Adds the physics' own state to a save (ADR 0104): gravity, and the velocities of
-    /// the moving bodies whose entities have ids. Call it from `Game::before_save`.
+    /// Adds the physics' own state to a save (ADR 0104): gravity, the velocities of the
+    /// moving bodies whose entities have ids, and bound local reference frames of active
+    /// joints (E14.3). Call it from `Game::before_save`.
     pub fn save(&mut self, world: &World, image: &mut engine_save::SaveImage) {
         let mut state = PhysicsState {
             gravity: self.physics.gravity(),
             bodies: Vec::new(),
+            joints: Vec::new(),
         };
+        self.collect_joint_states(world, &mut state.joints);
         let physics = &self.physics;
-        let Some(bodies) = self.saved.as_mut() else {
-            image.set_state(STATE, &state);
-            return;
-        };
-        bodies.for_each_readonly(world, |(body, id): (&RigidBody, &SceneId)| {
-            if let Some((linear, angular)) = physics.velocity(body.body()) {
-                let v = id.as_u128();
-                state.bodies.push(BodyState {
-                    id_high: (v >> 64) as u64,
-                    id_low: v as u64,
-                    linear,
-                    angular,
-                });
-            }
-        });
+        if let Some(bodies) = self.saved.as_mut() {
+            bodies.for_each_readonly(world, |(body, id): (&RigidBody, &SceneId)| {
+                if let Some((linear, angular)) = physics.velocity(body.body()) {
+                    let v = id.as_u128();
+                    state.bodies.push(BodyState {
+                        id_high: (v >> 64) as u64,
+                        id_low: v as u64,
+                        linear,
+                        angular,
+                    });
+                }
+            });
+        }
         image.set_state(STATE, &state);
     }
 
     /// Takes the physics back from a save (ADR 0104): gravity; every moving body to where
     /// its entity's `Transform` was saved, at its saved velocities, its interpolation
-    /// starting there. Call it from `Game::after_load`.
+    /// starting there; and bound local reference frames of joints (E14.3). Call it from
+    /// `Game::after_load`.
     ///
     /// # Errors
     ///
@@ -1197,6 +1220,10 @@ impl ScenePhysics {
                 .unwrap_or((Vec3::ZERO, Vec3::ZERO));
             physics.set_velocity(body.body(), linear, angular);
         });
+        self.install_restored_joint_states(&state.joints);
+        // Rebind any joints whose bodies already exist (same-world quickload); joints whose
+        // bodies are created later keep their saved frames until `sync_joints` binds them.
+        let _ = self.sync_joints(world);
         Ok(())
     }
 }
@@ -1210,6 +1237,7 @@ const STATE: &str = "physics";
 struct PhysicsState {
     gravity: Vec3,
     bodies: Vec<BodyState>,
+    joints: Vec<crate::joints::JointState>,
 }
 
 /// A moving body's velocities, by its entity's id.

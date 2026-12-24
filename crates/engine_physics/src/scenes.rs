@@ -86,11 +86,11 @@ pub fn chain(world: &mut dyn PhysicsBackend, links: u32) -> Result<Vec<BodyId>, 
             allow_sleeping: false,
             ..BodyDesc::dynamic(shape, center)
         })?;
-        world.create_constraint(&ConstraintDesc::Point {
-            a: body,
-            b: previous,
-            anchor: Vec3::new(i as f32 * 0.8, top, 0.0),
-        })?;
+        world.create_constraint(&ConstraintDesc::point_world(
+            body,
+            previous,
+            Vec3::new(i as f32 * 0.8, top, 0.0),
+        ))?;
         bodies.push(body);
         previous = Some(body);
     }

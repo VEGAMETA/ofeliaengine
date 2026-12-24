@@ -687,19 +687,48 @@ impl History {
     /// of it stay); the copy of `entity` goes right after it among its siblings. Returns
     /// that copy, or `None` without an open action.
     pub fn duplicate_subtree(&mut self, world: &mut World, entity: Entity) -> Option<Entity> {
-        if self.open.is_none() || !world.contains(entity) {
-            return None;
+        self.duplicate_subtrees(world, &[entity])
+            .into_iter()
+            .next()
+            .map(|(_, copy)| copy)
+    }
+
+    /// Copies every root in `roots` and their descendants together as part of the open
+    /// action so cross-root entity references inside the selection (such as standalone
+    /// [`engine_app::Joint`] entities referencing their sibling bodies) point at the new
+    /// copies while references outside the selection stay unchanged. Returns
+    /// `(original, copy)` pairs for the duplicated roots.
+    pub fn duplicate_subtrees(
+        &mut self,
+        world: &mut World,
+        roots: &[Entity],
+    ) -> Vec<(Entity, Entity)> {
+        if self.open.is_none() || roots.is_empty() {
+            return Vec::new();
         }
-        // The subtree in pre-order, and a new scene id for each.
-        let mut order = Vec::new();
-        let mut stack = vec![entity];
-        while let Some(e) = stack.pop() {
-            order.push(e);
-            let kids: Vec<Entity> = scene_children(world, e).collect();
-            stack.extend(kids.into_iter().rev());
+        // All subtrees in pre-order, tracking which entries are roots and deduplicating.
+        let mut order: Vec<(Entity, bool)> = Vec::new();
+        let mut seen: HashSet<Entity> = HashSet::new();
+        for &root in roots {
+            if !world.contains(root) || !seen.insert(root) {
+                continue;
+            }
+            let mut stack = vec![(root, true)];
+            while let Some((e, is_root)) = stack.pop() {
+                order.push((e, is_root));
+                let kids: Vec<Entity> = scene_children(world, e).collect();
+                for kid in kids.into_iter().rev() {
+                    if seen.insert(kid) {
+                        stack.push((kid, false));
+                    }
+                }
+            }
+        }
+        if order.is_empty() {
+            return Vec::new();
         }
         let mut renamed: HashMap<SceneId, SceneId> = HashMap::with_capacity(order.len());
-        for &e in &order {
+        for &(e, _) in &order {
             let id = match world.get::<SceneId>(e) {
                 Some(&id) => id,
                 None => {
@@ -711,8 +740,8 @@ impl History {
             renamed.insert(id, SceneId::new());
         }
         let new_id = |id: SceneId| renamed.get(&id).copied();
-        let mut copies: Vec<(SceneId, EntityState)> = Vec::with_capacity(order.len());
-        for (i, &e) in order.iter().enumerate() {
+        let mut copies: Vec<(Entity, bool, SceneId, EntityState)> = Vec::with_capacity(order.len());
+        for &(e, is_root) in &order {
             let mut state = self.snapshot(world, e);
             for record in &mut state.components {
                 match &mut record.value {
@@ -735,22 +764,27 @@ impl History {
                     }
                 }
             }
-            state.parent = match (i, state.parent) {
-                // The copy of `entity`: right after it, under the same parent.
-                (0, parent) => parent.map(|(p, index)| (p, index + 1)),
-                (_, parent) => parent.map(|(p, index)| (new_id(p).unwrap_or(p), index)),
+            state.parent = match (is_root, state.parent) {
+                // The copy of each root: right after it, under the same parent.
+                (true, parent) => parent.map(|(p, index)| (p, index + 1)),
+                (false, parent) => parent.map(|(p, index)| (new_id(p).unwrap_or(p), index)),
             };
-            let id = world.get::<SceneId>(e).copied().and_then(new_id)?;
-            copies.push((id, state));
+            let Some(id) = world.get::<SceneId>(e).copied().and_then(new_id) else {
+                continue;
+            };
+            copies.push((e, is_root, id, state));
         }
-        let spawned: Vec<Entity> = copies.iter().map(|(id, _)| world.spawn((*id,))).collect();
+        let spawned: Vec<Entity> = copies
+            .iter()
+            .map(|(_, _, id, _)| world.spawn((*id,)))
+            .collect();
         let index = id_index(world);
         let skip = Skip::of(world);
-        for (&e, (_, state)) in spawned.iter().zip(&copies) {
+        for (&e, (_, _, _, state)) in spawned.iter().zip(&copies) {
             restore_components(world, &mut self.codecs, &skip, &index, e, state);
         }
         // Parents before children (pre-order), each at its recorded place.
-        for (&e, (_, state)) in spawned.iter().zip(&copies) {
+        for (&e, (_, _, _, state)) in spawned.iter().zip(&copies) {
             if let Some((p, i)) = state.parent
                 && let Some(&parent) = index.get(&p)
             {
@@ -760,7 +794,11 @@ impl History {
         for &e in &spawned {
             self.touch_new(world, e);
         }
-        spawned.first().copied()
+        spawned
+            .iter()
+            .zip(&copies)
+            .filter_map(|(&copy, &(orig, is_root, _, _))| is_root.then_some((orig, copy)))
+            .collect()
     }
 
     /// Gives entities new scene ids as part of the open action (a subtree made a prefab's

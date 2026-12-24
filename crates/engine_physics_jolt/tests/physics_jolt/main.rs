@@ -3,6 +3,7 @@
 
 mod characters;
 mod colliders;
+mod constraints;
 mod ecs_sync;
 mod jolt;
 mod queries;
