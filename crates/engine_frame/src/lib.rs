@@ -77,6 +77,8 @@ pub use antialiasing::{
 
 /// The scene renderer's features a view draws with (ADR 0099 step 4).
 pub use engine_render::forward::ViewFeatures;
+/// Per-viewport GPU lighting diagnostic modes (E14.4, ADR 0073, ADR 0088).
+pub use engine_render::lighting_debug::LightingDebugMode;
 pub use renderer::{
     FrameContext, FrameError, FrameRenderer, GeneratedFrame, GeneratedTarget, PrepareContext,
     SceneDraws, SceneInput, SceneTargets, ViewCamera, ViewFrame, ViewTarget,

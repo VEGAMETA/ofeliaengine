@@ -561,6 +561,11 @@ fn numeric_choices(
     {
         return Some(&["Direct", "Texture"]);
     }
+    if world.component_id::<engine_runtime::ReflectionProbe>() == Some(component)
+        && path == "manual"
+    {
+        return Some(&["Auto", "Manual"]);
+    }
     None
 }
 

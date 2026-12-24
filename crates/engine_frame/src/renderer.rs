@@ -21,6 +21,7 @@ use engine_render::graph::{
     Access, Buffer, FrameGraph, ImportedTexture, LoadOp, ShaderStages, StoreOp, Texture,
     TextureDesc, TextureState,
 };
+use engine_render::lighting_debug::LightingDebugMode;
 use engine_render::material::{MaterialFrame, MaterialTable};
 use engine_render::mesh::GeometryFrame;
 use engine_render::motion_blur::{MotionBlur, MotionBlurCamera};
@@ -960,6 +961,9 @@ impl FrameRenderer {
             },
             _ => settings.antialiasing,
         };
+        if settings.lighting_debug.is_debug() && antialiasing.samples != Msaa::X1 {
+            antialiasing.samples = Msaa::X1;
+        }
         if previous.is_none_or(|p| p.antialiasing.upscale != antialiasing.upscale) {
             let upscaler = match antialiasing.upscaler() {
                 Some(kind) => match self.create_upscaler(kind, device, bindless)? {
@@ -1122,6 +1126,14 @@ impl FrameRenderer {
         if settings.kind.motion_blur().is_some() && self.motion_blur.is_none() {
             self.motion_blur = Some(Box::new(MotionBlur::new(device, bindless)?));
         }
+        if settings.lighting_debug.is_debug() {
+            if settings.lighting_debug != LightingDebugMode::DirectLighting {
+                self.forward.set_lighting_debug(device, bindless, true)?;
+            }
+            if settings.lighting_debug == LightingDebugMode::Reflections {
+                self.forward.set_reflections(device, bindless, true)?;
+            }
+        }
         // A view into an image of its own (ADR 0112): its tone mapper, keeping the alpha,
         // and nothing after.
         if let Some(format) = settings.target_format {
@@ -1239,7 +1251,11 @@ impl FrameRenderer {
             }
         }
 
-        if previous.is_some_and(|p| p.antialiasing != antialiasing || p.output != output) {
+        if previous.is_some_and(|p| {
+            p.antialiasing != antialiasing
+                || p.output != output
+                || p.settings.lighting_debug != settings.lighting_debug
+        }) {
             view.reset_pending = true;
             view.resets.changes += 1;
         }
@@ -1634,25 +1650,56 @@ impl FrameRenderer {
                     gi: scene.gi,
                     features: prepared.settings.features,
                 };
+                let debug_mode = prepared.settings.lighting_debug;
                 let passes = match scene.draws {
-                    SceneDraws::List(draws) => self.forward.add_passes(
-                        fg,
-                        ctx.ring,
-                        ctx.bindless,
-                        scene.geometry,
-                        scene.materials,
-                        draws,
-                        &forward_view,
-                    ),
-                    SceneDraws::Scene(frame) => self.forward.add_scene_passes(
-                        fg,
-                        ctx.ring,
-                        ctx.bindless,
-                        scene.geometry,
-                        scene.materials,
-                        frame,
-                        &forward_view,
-                    ),
+                    SceneDraws::List(draws) => {
+                        if debug_mode == LightingDebugMode::Lit {
+                            self.forward.add_passes(
+                                fg,
+                                ctx.ring,
+                                ctx.bindless,
+                                scene.geometry,
+                                scene.materials,
+                                draws,
+                                &forward_view,
+                            )
+                        } else {
+                            self.forward.add_passes_debug(
+                                fg,
+                                ctx.ring,
+                                ctx.bindless,
+                                scene.geometry,
+                                scene.materials,
+                                draws,
+                                &forward_view,
+                                debug_mode,
+                            )
+                        }
+                    }
+                    SceneDraws::Scene(frame) => {
+                        if debug_mode == LightingDebugMode::Lit {
+                            self.forward.add_scene_passes(
+                                fg,
+                                ctx.ring,
+                                ctx.bindless,
+                                scene.geometry,
+                                scene.materials,
+                                frame,
+                                &forward_view,
+                            )
+                        } else {
+                            self.forward.add_scene_passes_debug(
+                                fg,
+                                ctx.ring,
+                                ctx.bindless,
+                                scene.geometry,
+                                scene.materials,
+                                frame,
+                                &forward_view,
+                                debug_mode,
+                            )
+                        }
+                    }
                 }
                 .ok_or(FrameError::RingFull)?;
                 if let (Some(skinning), Some(motion)) = (scene.skinning, &passes.motion) {
@@ -1880,9 +1927,9 @@ impl FrameRenderer {
             _ => resolved,
         };
 
-        // 5. Bloom and tone mapping, at the output size.
-        let bloom = settings
-            .bloom
+        // 5. Bloom and tone mapping, at the output size. Diagnostic lighting views skip
+        // bloom so glow never bleeds across pure GI, reflections, or probe spheres.
+        let bloom = (settings.bloom && !prepared.settings.lighting_debug.is_debug())
             .then(|| self.bloom.add_passes(fg, ctx.bindless, resolved));
         // With a filter after tone mapping, the tone mapper writes its perceptual image
         // at the output size, and the filter writes the view's target.

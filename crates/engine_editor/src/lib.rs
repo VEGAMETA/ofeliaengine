@@ -37,6 +37,7 @@ pub mod inspector;
 mod joint_handles;
 mod keying;
 mod lighting;
+mod lighting_handles;
 mod marked;
 mod material;
 mod mixer;

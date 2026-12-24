@@ -314,6 +314,63 @@ fn the_editors_frames_do_not_allocate() {
         "{} allocations in 120 frames with the trace preview",
         allocations - previous
     );
+    // Selected ReflectionProbe and GiVolume with overlays, handles, and live Lighting Status.
+    assert!(game.run_command(player.world_mut(), "view.2d"));
+    let gi_entity = player.world_mut().spawn((
+        SceneId::new(),
+        Name::new("GI Volume"),
+        Transform::from_xyz(0.0, 1.5, 0.0),
+        engine_runtime::GiVolume::new(Vec3::new(4.0, 2.0, 4.0), 2.0),
+    ));
+    let probe_entity = player.world_mut().spawn((
+        SceneId::new(),
+        Name::new("Reflection Probe"),
+        Transform::from_xyz(0.0, 1.5, 0.0),
+        engine_runtime::ReflectionProbe::new(Vec3::new(3.0, 2.0, 3.0)),
+    ));
+    assert!(game.run_command(player.world_mut(), "view.gi_probes"));
+    for &(entity, label) in [(gi_entity, "GI Volume"), (probe_entity, "Reflection Probe")].iter() {
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        game.select(Some(entity));
+        for n in 0..240 {
+            if n == 120 {
+                COUNTING.with(|c| c.set(true));
+            }
+            frame(n, &mut player, &mut game, &mut overlay);
+        }
+        COUNTING.with(|c| c.set(false));
+        let prev = ALLOCATIONS.load(Ordering::Relaxed);
+        println!(
+            "{} allocations in 120 frames with selected {label}",
+            prev - before
+        );
+    }
+    // GPU lighting diagnostic modes (Indirect GI, Reflections, Probe Status) must also stay
+    // allocation-free in steady state.
+    for &(cmd, label) in [
+        ("view.indirect_gi", "Indirect GI"),
+        ("view.reflections", "Reflections"),
+        ("view.probe_status", "Probe Status"),
+    ]
+    .iter()
+    {
+        assert!(game.run_command(player.world_mut(), cmd));
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        for n in 0..160 {
+            if n == 40 {
+                COUNTING.with(|c| c.set(true));
+            }
+            frame(n, &mut player, &mut game, &mut overlay);
+        }
+        COUNTING.with(|c| c.set(false));
+        let after = ALLOCATIONS.load(Ordering::Relaxed);
+        println!(
+            "{} allocations in 120 frames in {label} debug mode",
+            after - before
+        );
+    }
+    assert!(game.run_command(player.world_mut(), "view.lit"));
+    let after_lighting = ALLOCATIONS.load(Ordering::Relaxed);
     // Drive real network ticks even on a fast GPU. Warm the history rings
     // and both movement directions before measuring the live counters.
     assert!(game.run_command(player.world_mut(), "multiplayer.toggle"));
@@ -325,7 +382,7 @@ fn the_editors_frames_do_not_allocate() {
         frame(n, &mut player, &mut game, &mut overlay);
     }
     COUNTING.with(|c| c.set(false));
-    let previous = allocations;
+    let previous = after_lighting;
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     println!(
         "{} allocations in 120 multiplayer frames",

@@ -62,6 +62,7 @@ use crate::graph::{
     ResolveMode, ShaderStages, StoreOp, Texture, TextureDesc,
 };
 use crate::hiz::{self, DepthPyramid, PyramidLayout};
+use crate::lighting_debug::{LightingDebugMode, LightingDebugPipelines};
 use crate::lights::{
     LightData, LightLayout, ViewAxis, Z_BINS, cull_lights, write_bins, write_lights, write_rects,
 };
@@ -1612,6 +1613,9 @@ pub struct ForwardRenderer {
     /// Probe-volume GI's shading pipelines (ADR 0088), described when first turned on.
     gi: Option<Box<GiShading>>,
     gi_on: bool,
+    /// Per-viewport GPU lighting diagnostic pipelines (E14.4, ADR 0073, ADR 0088),
+    /// lazily created on first non-`Lit` diagnostic view.
+    lighting_debug: Option<Box<LightingDebugPipelines>>,
     /// Pipelines for multisampled targets (MSAA, ADR 0075): 2, 4, 8 samples, made by
     /// [`Self::set_samples`].
     msaa: [Option<Box<msaa::MsaaPipelines>>; 3],
@@ -2452,6 +2456,7 @@ impl ForwardRenderer {
             decals_on: false,
             gi: None,
             gi_on: false,
+            lighting_debug: None,
             msaa: [None, None, None],
             depth_resolves: {
                 let modes = device.adapter().depth_resolve_modes;
@@ -2528,7 +2533,20 @@ impl ForwardRenderer {
         ring: &mut UploadRing,
         bindless: &'g Bindless,
         view: &ForwardView<'g>,
+        debug_mode: LightingDebugMode,
     ) -> Option<ForwardPasses> {
+        if matches!(
+            debug_mode,
+            LightingDebugMode::DirectLighting
+                | LightingDebugMode::IndirectGi
+                | LightingDebugMode::Reflections
+        ) {
+            let black = ForwardView {
+                clear: Some([0.0, 0.0, 0.0, 1.0]),
+                ..*view
+            };
+            return Some(empty_frame(fg, &black, false));
+        }
         if view.environment.is_none() {
             return Some(empty_frame(fg, view, false));
         }
@@ -2762,6 +2780,31 @@ impl ForwardRenderer {
     /// Whether global illumination is on.
     pub fn global_illumination(&self) -> bool {
         self.gi_on
+    }
+
+    /// Lazily initializes the GPU lighting diagnostic pipelines (E14.4, ADR 0073,
+    /// ADR 0088). Passing `false` is a no-op; renderers that only draw in
+    /// [`LightingDebugMode::Lit`] never create these pipelines.
+    pub fn set_lighting_debug(
+        &mut self,
+        device: &Device,
+        bindless: &Bindless,
+        enabled: bool,
+    ) -> Result<(), RhiError> {
+        if enabled && self.lighting_debug.is_none() {
+            self.lighting_debug = Some(Box::new(LightingDebugPipelines::new(
+                device,
+                bindless,
+                self.color_format,
+                self.depth_format,
+            )?));
+        }
+        Ok(())
+    }
+
+    /// Whether the GPU lighting diagnostic pipelines have been created.
+    pub fn lighting_debug_ready(&self) -> bool {
+        self.lighting_debug.is_some()
     }
 
     /// Turns the sun's contact shadows on with `settings`, or off (`None`, the default;
@@ -3403,9 +3446,34 @@ impl ForwardRenderer {
         draws: &[DrawItem],
         view: &ForwardView<'g>,
     ) -> Option<ForwardPasses> {
+        self.add_passes_debug(
+            fg,
+            ring,
+            bindless,
+            geometry,
+            materials,
+            draws,
+            view,
+            LightingDebugMode::Lit,
+        )
+    }
+
+    /// Like [`Self::add_passes`], selecting a per-viewport GPU lighting diagnostic mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_passes_debug<'g>(
+        &'g self,
+        fg: &mut FrameGraph<'g>,
+        ring: &mut UploadRing,
+        bindless: &'g Bindless,
+        geometry: &GeometryFrame<'g>,
+        materials: &MaterialFrame<'g>,
+        draws: &[DrawItem],
+        view: &ForwardView<'g>,
+        debug_mode: LightingDebugMode,
+    ) -> Option<ForwardPasses> {
         engine_profiler::zone!("render::forward::add_passes");
         if draws.is_empty() {
-            return self.empty_frame(fg, ring, bindless, view);
+            return self.empty_frame(fg, ring, bindless, view, debug_mode);
         }
         let mut setup = self.setup(fg, view);
         let imported = self.import(fg, ring, bindless, view, &setup)?;
@@ -3452,6 +3520,7 @@ impl ForwardRenderer {
         let passes = layout.and_then(|layout| {
             self.declare(
                 fg, ring, bindless, geometry, materials, view, &setup, &layout, &imported, None,
+                debug_mode,
             )
         });
         if let Some((probes, _)) = imported.probes {
@@ -3485,9 +3554,34 @@ impl ForwardRenderer {
         scene: &SceneFrame<'g>,
         view: &ForwardView<'g>,
     ) -> Option<ForwardPasses> {
+        self.add_scene_passes_debug(
+            fg,
+            ring,
+            bindless,
+            geometry,
+            materials,
+            scene,
+            view,
+            LightingDebugMode::Lit,
+        )
+    }
+
+    /// Like [`Self::add_scene_passes`], selecting a per-viewport GPU lighting diagnostic mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_scene_passes_debug<'g>(
+        &'g self,
+        fg: &mut FrameGraph<'g>,
+        ring: &mut UploadRing,
+        bindless: &'g Bindless,
+        geometry: &GeometryFrame<'g>,
+        materials: &MaterialFrame<'g>,
+        scene: &SceneFrame<'g>,
+        view: &ForwardView<'g>,
+        debug_mode: LightingDebugMode,
+    ) -> Option<ForwardPasses> {
         engine_profiler::zone!("render::forward::add_scene_passes");
         if scene.instances() == 0 {
-            return self.empty_frame(fg, ring, bindless, view);
+            return self.empty_frame(fg, ring, bindless, view, debug_mode);
         }
         let mut setup = self.setup(fg, view);
         let imported = self.import(fg, ring, bindless, view, &setup)?;
@@ -3557,6 +3651,7 @@ impl ForwardRenderer {
         let passes = layout.and_then(|layout| {
             self.declare(
                 fg, ring, bindless, geometry, materials, view, &setup, &layout, &imported, None,
+                debug_mode,
             )
         });
         if let Some((probes, _)) = imported.probes {
@@ -3708,6 +3803,7 @@ impl ForwardRenderer {
                 laid,
                 &capture_imported,
                 Some(shadow),
+                LightingDebugMode::Lit,
             )?;
             probes.add_face_pass(fg, bindless, textures, &environment, color, depth, face);
         }

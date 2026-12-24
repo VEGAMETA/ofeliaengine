@@ -194,3 +194,73 @@ Options **1d, 2c** and hit shading at a coarse mip, as follows (`engine_render::
     Engine's idea) and by the camera's view.
   - Brixelizer GI built from the FidelityFX SDK as the reference: cost and memory on
     both GPUs, the same shots. ADR 0084's bar: ours must cost less.
+
+## Addendum (2026-12-24): E14.4 PR 1 — Authoring Tools, `Player` Lighting API & Overflow Fix
+
+- **`ProbeGrid::covering()` overflow safety (`engine_render::gi`):** extents and axis counts
+  now compute in `f64` / `u64` with checked multiplications and non-finite/extreme input
+  sanitization, so extreme `half_extents` and tiny/degenerate `spacing` never overflow `u32`
+  counts or atlas dimensions.
+- **Encapsulated `Player` API (`engine_app`, Codex 3A):** added `LightingStatus` (`Copy`,
+  zero allocations — ray query support, GI enabled/active, grid dimensions & probe count,
+  convergence progress, GI VRAM bytes, reflection probe slot occupancy/limit/pending/waiting)
+  plus `Player::lighting_status()`, `Player::refresh_gi()` (calls `ProbeGi::refresh()` and
+  resets `Player::gi_converged` without recreating GPU resources or calling `wait_idle()`),
+  `Player::refresh_reflection_probe(entity)` (generation-safe across entity deletion and
+  index reuse), and `Player::refresh_reflection_probes()`.
+- **Editor authoring (`engine_editor`, Codex 1C PR 1, 2A):**
+  - `Add → Light`: added `Reflection Probe`, `GI Volume`, and `Scene Environment`;
+    `settings/lighting.settings` remains a new-scene template (ADR 0127).
+  - Six draggable face handles with snapping, Undo/Redo, and Escape cancel. Dragging a
+    `GiVolume` previews its oriented box and actual world-aligned AABB (`GiVolume::grid()`)
+    and commits only on mouse release so `Player::sync_probes` never stalls with
+    `wait_idle()` mid-drag.
+  - `ReflectionProbe` displays its oriented box and outer blend zone via
+    `ReflectionProbe::at()`; `GiVolume` displays both its oriented box, its actual world
+    AABB, and capped probe grid markers (`≤ 1,024`, `View → GI Probes`).
+  - Inspector `Lighting Status` section with zero-allocation live stats, multi-`GiVolume`
+    and multi-`SceneEnvironment` warnings, slot-limit warnings, and `Recapture Probe`,
+    `Recapture All`, and `Refresh GI` actions (also in the Command Palette).
+  - Verified on ref-1 (RTX 4060 Ti and Radeon 2-CU): 0 steady-state allocations in
+    `editor_frame_zero_alloc` with selected `GiVolume` and `ReflectionProbe`.
+
+### Addendum (2026-12-24, E14.4 PR 2): per-viewport GPU lighting diagnostics
+
+Following Codex's E14.4 decision (`1C + 2A + 3A`), PR 2 adds six per-viewport GPU lighting
+visualization modes (`LightingDebugMode`: `Lit`, `DirectLighting`, `IndirectGi`,
+`Reflections`, `GiProbes`, `ProbeStatus`) wired through `engine_render`, `engine_frame`,
+`engine_app`, and `engine_editor`:
+
+- **Standalone debug shaders & lazy pipelines (`crates/engine_render/shaders/lighting_debug.slang`,
+  `crates/engine_render/src/lighting_debug.rs`):** six dedicated Slang entry points
+  (`debugFullscreenVertex`, `debugIndirectGiFragment`, `debugReflectionsFragment`,
+  `debugProbeVertex`, `debugProbeIrradianceFragment`, `debugProbeStatusFragment`). None of
+  the existing `.spv` shaders are modified. `LightingDebugPipelines` is lazily created on
+  first non-`Lit` diagnostic view; default `Lit` views create zero pipelines, zero extra
+  passes, zero transient resources, and zero VGPR changes.
+- **Pure Indirect GI separated from sky:** `debugIndirectGiFragment` evaluates
+  `volume_irradiance(...) * covered / PI` directly from `ProbeGi`'s irradiance atlas,
+  moments atlas, and probe buffer without `giResolve`'s sky SH fallback (sky pixels output
+  pure black).
+- **Zero-readback GPU probe spheres (`GiProbes`, `ProbeStatus`):** instanced procedural UV
+  spheres (432 vertices/instance, zero vertex buffer) read `ProbeGi::probes` directly in
+  `debugProbeVertex` to place each sphere at `rest_position + record.xyz`, depth-tested
+  against the lit scene. `GiProbes` samples `ProbeGi::irradiance` directly on the GPU;
+  `ProbeStatus` classifies active (green), relocated (amber), and disabled (red) probes on
+  the GPU with zero CPU readback.
+- **Per-viewport & editor UX:** `ViewSettings::lighting_debug`, `Player::set_lighting_debug`,
+  and editor `ViewMode` chip + Command Palette commands (`view.direct_lighting`,
+  `view.indirect_gi`, `view.reflections`, `view.lighting_gi_probes`, `view.probe_status`).
+  Reflection probe captures always force `Lit`; Play mode forces `Lit` and restores the
+  editor's debug mode on Stop; diagnostic views skip bloom and clamp MSAA to 1× for clean
+  inspection.
+- **Verification on ref-1 (RTX 4060 Ti & Radeon 2-CU):**
+  - `lighting_debug` (2/2 on both GPUs): verifies zero debug pipeline creation in `Lit`,
+    distinct physically expected outputs across all 6 modes (`IndirectGi` sky = 0.00 vs
+    `Lit` sky = 176.8, `IndirectGi` scene = 162.0), graceful degradation without GI / ray
+    queries, and entity deletion + `Entity` index reuse.
+  - `editor_frame_zero_alloc` (both GPUs): 0 allocations in 120 steady-state frames for
+    `Indirect GI`, `Reflections`, and `Probe Status` modes.
+  - Golden images (`engine_golden`): 75/75 passed on both GPUs.
+  - `perf_gate --registers` (both GPUs): 253 pipelines, 0 register increases, 0 new, 0 gone;
+    `perf_gate`: 0 regressions on RTX 4060 Ti and Radeon 2-CU.

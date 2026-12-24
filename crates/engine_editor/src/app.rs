@@ -79,6 +79,7 @@ use crate::joint_handles::{
     preview_any as joint_preview_any, static_diagnostic as joint_static_diagnostic,
     static_diagnostic_2d as joint2d_static_diagnostic,
 };
+use crate::lighting_handles::{LightingDrag, LightingHandles, LightingKind, push_gi_grid_markers};
 use crate::paint::{UiText, paint};
 use crate::script::{self, Effect, Script};
 use crate::session::{
@@ -102,10 +103,10 @@ use engine_app::scripts::{ErrorStops, Place, Resume};
 use engine_app::{
     AppError, AssetMeta, AudioListener, AudioSource, AudioSource3D, Brush, BrushGroup, BrushOp,
     BrushShape, ColliderState, Game, Joint, Joint2d, JointDiagnostic, JointTarget, Light2d,
-    LightKind2d, MaterialFile, Model, ModelCollider, Occluder2d, Overlay, OverlayOutput,
-    OverlayPass, Player, PlayerSettings, ReverbZone, Setup, Window, builtin,
+    LightKind2d, LightingStatus, MaterialFile, Model, ModelCollider, Occluder2d, Overlay,
+    OverlayOutput, OverlayPass, Player, PlayerSettings, ReverbZone, Setup, Window, builtin,
 };
-use engine_core::math::{Affine3A, Quat, Vec2, Vec3, Vec4, look_at, vulkan_orthographic};
+use engine_core::math::{Affine3A, Mat3, Quat, Vec2, Vec3, Vec4, look_at, vulkan_orthographic};
 use engine_ecs::{ComponentId, Entity, GlobalTransform, QueryState, Transform, World};
 use engine_input::Key;
 use engine_platform::window::{MouseButton, WindowEvent, WindowEventKind};
@@ -117,7 +118,10 @@ use engine_render::pick::{
 use engine_render::unlit::{Unlit, UnlitView};
 use engine_render::wire::{LineBatch, LineLists, WireStyle, WireView, Wireframer};
 use engine_render2d::{Canvas, ClipRect, GlyphTexture, Order, Quad, QuadMode, Renderer2d, View2d};
-use engine_runtime::{Camera, Disabled, PointLight, SpotLight, Sun, look_rotation};
+use engine_runtime::{
+    Camera, Disabled, GiVolume, PointLight, ReflectionProbe, SceneEnvironment, SceneSky, SpotLight,
+    Sun, look_rotation,
+};
 use engine_scene::{
     AssetId, AssetPaths, AssetRef, ClipEvent, ClipImport, KeptBlocks, LoadOptions, Name,
     PrefabInstance, PrefabPart, RootOrder, SaveOptions, SceneId, SceneRegistry,
@@ -141,7 +145,7 @@ pub type Start<G> = fn(&mut Player) -> Result<G, Error>;
 /// entity's name), its label in its group, and its icon, the same in the menu, the tree and
 /// the palette. The menu groups them ([`ADD_MESHES`], [`ADD_BLOCKOUT`], [`ADD_LIGHTS`],
 /// [`ADD_SOUND`]).
-const ADD: [(&str, &str, &str); 28] = [
+const ADD: [(&str, &str, &str); 31] = [
     ("Point", "Point", icons::NODE_3D),
     ("Cube", "Cube", icons::CUBE),
     ("Sphere", "Sphere", icons::SPHERE),
@@ -170,13 +174,16 @@ const ADD: [(&str, &str, &str); 28] = [
     ("Occluder 2D", "Occluder 2D", icons::CUBE),
     ("Joint", "Joint", icons::CUBE),
     ("Joint 2D", "Joint 2D", icons::CUBE),
+    ("Reflection Probe", "Reflection Probe", icons::SPHERE),
+    ("GI Volume", "GI Volume", icons::CUBE),
+    ("Scene Environment", "Scene Environment", icons::SUN),
 ];
 
 /// The add menu's groups: its meshes, its blockout brushes, its lights (the owner,
 /// 2026-10-21: grouped, brushes too).
 const ADD_MESHES: [usize; 4] = [1, 2, 3, 4];
 const ADD_BLOCKOUT: [usize; 8] = [9, 10, 11, 12, 13, 14, 15, 16];
-const ADD_LIGHTS: [usize; 3] = [5, 6, 7];
+const ADD_LIGHTS: [usize; 6] = [5, 6, 7, 28, 29, 30];
 const ADD_2D_LIGHTING: [usize; 5] = [21, 22, 23, 24, 25];
 /// Its sounds (ADR 0107 E11, `docs/research/ux/sound.md`): one heard as it is, one in the
 /// world, the listener, a reverb zone.
@@ -800,6 +807,7 @@ struct FrameLists {
     /// In Play, the Graph section's rows and its numbers' texts (ADR 0124's E12-5e).
     live_fields: Vec<Field<'static>>,
     live_values: Vec<&'static str>,
+    lighting_fields: Vec<Field<'static>>,
     sections: Vec<Section<'static>>,
     /// The mixer's strips, and the picked bus's outputs (E11-1).
     strips: Vec<crate::shell::StripView<'static>>,
@@ -1373,7 +1381,7 @@ struct CommandIds {
     /// The prefab of the selection's instance opened in a tab (E5-5b).
     open_prefab: CommandId,
     /// The view's modes (ADR 0116), in `ViewMode::ALL`'s order.
-    view_modes: [CommandId; 4],
+    view_modes: [CommandId; 9],
     /// Components and scripts for the selection (E7-4a): Add Component…, Attach Script…,
     /// New Script….
     add_component: CommandId,
@@ -1402,6 +1410,14 @@ struct CommandIds {
     new_tile_set: CommandId,
     /// View: Sound Ranges (E11-4c): every source's reach and every zone, dim.
     sound_ranges: CommandId,
+    /// View: GI Probes (E14.4): probe grid overlay for the scene's active `GiVolume`.
+    gi_probes: CommandId,
+    /// Lighting: recapture the selected `ReflectionProbe` (E14.4).
+    recapture_probe: CommandId,
+    /// Lighting: recapture every `ReflectionProbe` in the scene (E14.4).
+    recapture_all_probes: CommandId,
+    /// Lighting: refresh the active `GiVolume` without recreating GPU resources (E14.4).
+    refresh_gi: CommandId,
     docks_beside_code: CommandId,
     /// The navigation mesh baked from the brushes, over the viewport (E2b-4b).
     navigation: CommandId,
@@ -1671,6 +1687,11 @@ fn commands() -> (Commands, CommandIds) {
             c.register("view.unlit", "View", "Unlit"),
             c.register("view.wireframe", "View", "Wireframe"),
             c.register("view.lit_wireframe", "View", "Lit + Wireframe"),
+            c.register("view.direct_lighting", "View", "Direct Lighting"),
+            c.register("view.indirect_gi", "View", "Indirect GI"),
+            c.register("view.reflections", "View", "Reflections"),
+            c.register("view.lighting_gi_probes", "View", "Lighting: GI Probes"),
+            c.register("view.probe_status", "View", "Probe Status"),
         ],
         add_component: c.register("scene.add_component", "Scene", "Add Component…"),
         attach_script: c.register("scene.attach_script", "Scene", "Attach Script…"),
@@ -1692,6 +1713,10 @@ fn commands() -> (Commands, CommandIds) {
         tile_brush: c.register("tiles.brush", "Tiles", "Pick Brush…"),
         new_tile_set: c.register("image.new_tile_set", "Image", "New Tile Set…"),
         sound_ranges: c.register("view.sound_ranges", "View", "Sound Ranges"),
+        gi_probes: c.register("view.gi_probes", "View", "GI Probes"),
+        recapture_probe: c.register("lighting.recapture_probe", "Lighting", "Recapture Probe"),
+        recapture_all_probes: c.register("lighting.recapture_all", "Lighting", "Recapture All"),
+        refresh_gi: c.register("lighting.refresh_gi", "Lighting", "Refresh GI"),
         docks_beside_code: c.register("view.docks_beside_code", "View", "Scene Docks Beside Code"),
         navigation: c.register("view.navigation", "View", "Navigation"),
         nav_bake: c.register("navigation.bake", "Navigation", "Bake Scene"),
@@ -2877,7 +2902,7 @@ fn in_proportion(start: [f64; 4], mut values: [f64; 4], part: usize) -> [f64; 4]
     values
 }
 
-/// How the viewport shades the scene (ADR 0116): Godot's Display menu, Unreal's view modes.
+/// How the viewport shades the scene (ADR 0116, E14.4): Godot's Display menu, Unreal's view modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ViewMode {
     /// As the game shows it.
@@ -2889,11 +2914,31 @@ enum ViewMode {
     Wireframe,
     /// The lit scene with the edges in front.
     LitWireframe,
+    /// Direct sun and local lights only (no indirect GI, sky ambient/IBL, or reflections).
+    DirectLighting,
+    /// Pure probe GI diffuse irradiance separated from sky fallback.
+    IndirectGi,
+    /// Specular reflections (SSR over reflection probes over sky environment).
+    Reflections,
+    /// Lit scene with GPU probe spheres colored by the live irradiance atlas.
+    GiProbes,
+    /// Lit scene with GPU probe spheres colored by active/relocated/disabled state.
+    ProbeStatus,
 }
 
 impl ViewMode {
     /// In the menu's order.
-    const ALL: [Self; 4] = [Self::Lit, Self::Unlit, Self::Wireframe, Self::LitWireframe];
+    const ALL: [Self; 9] = [
+        Self::Lit,
+        Self::Unlit,
+        Self::Wireframe,
+        Self::LitWireframe,
+        Self::DirectLighting,
+        Self::IndirectGi,
+        Self::Reflections,
+        Self::GiProbes,
+        Self::ProbeStatus,
+    ];
 
     /// What its chip and its menu read.
     fn label(self) -> &'static str {
@@ -2902,6 +2947,11 @@ impl ViewMode {
             Self::Unlit => "Unlit",
             Self::Wireframe => "Wireframe",
             Self::LitWireframe => "Lit + Wireframe",
+            Self::DirectLighting => "Direct Lighting",
+            Self::IndirectGi => "Indirect GI",
+            Self::Reflections => "Reflections",
+            Self::GiProbes => "GI Probes",
+            Self::ProbeStatus => "Probe Status",
         }
     }
 
@@ -2912,11 +2962,30 @@ impl ViewMode {
             Self::Unlit => "unlit",
             Self::Wireframe => "wireframe",
             Self::LitWireframe => "lit_wireframe",
+            Self::DirectLighting => "direct_lighting",
+            Self::IndirectGi => "indirect_gi",
+            Self::Reflections => "reflections",
+            Self::GiProbes => "gi_probes",
+            Self::ProbeStatus => "probe_status",
         }
     }
 
     fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.name() == name)
+    }
+
+    /// GPU lighting diagnostic mode applied to the main viewport.
+    fn lighting_debug(self) -> engine_app::LightingDebugMode {
+        match self {
+            Self::DirectLighting => engine_app::LightingDebugMode::DirectLighting,
+            Self::IndirectGi => engine_app::LightingDebugMode::IndirectGi,
+            Self::Reflections => engine_app::LightingDebugMode::Reflections,
+            Self::GiProbes => engine_app::LightingDebugMode::GiProbes,
+            Self::ProbeStatus => engine_app::LightingDebugMode::ProbeStatus,
+            Self::Lit | Self::Unlit | Self::Wireframe | Self::LitWireframe => {
+                engine_app::LightingDebugMode::Lit
+            }
+        }
     }
 }
 
@@ -3019,7 +3088,15 @@ fn icon_of(world: &World, e: Entity) -> Option<&'static str> {
     let (glyph, kind) = kind_of(world, e);
     matches!(
         kind,
-        "Camera" | "Sun" | "Light" | "Sound" | "Reverb zone" | "Listener"
+        "Camera"
+            | "Sun"
+            | "Light"
+            | "Sound"
+            | "Reverb zone"
+            | "Listener"
+            | "Reflection probe"
+            | "GI volume"
+            | "Environment"
     )
     .then_some(glyph)
 }
@@ -3047,6 +3124,14 @@ enum Reach {
     JointLimit,
     /// An invalid or broken 3D physics joint diagnostic highlight.
     JointError,
+    /// A reflection probe's oriented box (E14.4).
+    Probe,
+    /// A reflection probe's outer blend zone (E14.4).
+    ProbeBlend,
+    /// A GI volume's oriented authored box (E14.4).
+    GiVolume,
+    /// A GI volume's world-aligned AABB used by the renderer (E14.4).
+    GiBounds,
 }
 
 impl Reach {
@@ -3063,6 +3148,85 @@ impl Reach {
             Reach::Joint => Vec4::new(0.25, 0.9, 1.0, 0.9),
             Reach::JointLimit => Vec4::new(1.0, 0.72, 0.2, 0.85),
             Reach::JointError => Vec4::new(1.0, 0.28, 0.25, 0.95),
+            Reach::Probe => Vec4::new(0.45, 0.85, 1.0, 0.85),
+            Reach::ProbeBlend => Vec4::new(0.45, 0.85, 1.0, 0.38),
+            Reach::GiVolume => Vec4::new(1.0, 0.78, 0.32, 0.85),
+            Reach::GiBounds => Vec4::new(1.0, 0.52, 0.24, 0.55),
+        }
+    }
+}
+
+/// Clickable lighting action buttons inside the Inspector's `Lighting` section (E14.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LightingAction {
+    RecaptureProbe(Entity),
+    RecaptureAll,
+    RefreshGi,
+}
+
+/// Which pre-allocated text buffer backs a row of [`LightingInspector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LightingTextSlot {
+    GiState,
+    GiGrid,
+    GiVram,
+    ProbeSlots,
+    ProbePending,
+    WarningSlots,
+    WarningGi,
+    WarningEnv,
+    NoRayQueries,
+}
+
+/// One row of the Inspector's live `Lighting` diagnostics section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LightingRow {
+    Text(&'static str, LightingTextSlot),
+    Problem(&'static str, LightingTextSlot),
+    Button(&'static str, &'static str, LightingAction),
+}
+
+/// Pre-allocated scratch buffers for the Inspector's live `Lighting` diagnostics section,
+/// avoiding per-frame heap allocations.
+#[derive(Debug, Default)]
+struct LightingInspector {
+    gi_state: String,
+    gi_grid: String,
+    gi_vram: String,
+    probe_slots: String,
+    probe_pending: String,
+    warning_slots: String,
+    warning_gi: String,
+    warning_env: String,
+    rows: Vec<LightingRow>,
+}
+
+impl LightingInspector {
+    fn clear(&mut self) {
+        self.gi_state.clear();
+        self.gi_grid.clear();
+        self.gi_vram.clear();
+        self.probe_slots.clear();
+        self.probe_pending.clear();
+        self.warning_slots.clear();
+        self.warning_gi.clear();
+        self.warning_env.clear();
+        self.rows.clear();
+    }
+
+    fn text(&self, slot: LightingTextSlot) -> &str {
+        match slot {
+            LightingTextSlot::GiState => &self.gi_state,
+            LightingTextSlot::GiGrid => &self.gi_grid,
+            LightingTextSlot::GiVram => &self.gi_vram,
+            LightingTextSlot::ProbeSlots => &self.probe_slots,
+            LightingTextSlot::ProbePending => &self.probe_pending,
+            LightingTextSlot::WarningSlots => &self.warning_slots,
+            LightingTextSlot::WarningGi => &self.warning_gi,
+            LightingTextSlot::WarningEnv => &self.warning_env,
+            LightingTextSlot::NoRayQueries => {
+                "Ray queries unavailable on this GPU — GI volume inactive"
+            }
         }
     }
 }
@@ -4091,6 +4255,27 @@ struct Editor {
     hovered_phys_joint: Option<JointAnchor>,
     phys_joint_drag: Option<JointDrag>,
     phys_joint_label: String,
+    /// The active reflection probe's or GI volume's face handles (E14.4), the hovered face,
+    /// an active drag (preview-only for GI volumes), and its viewport label.
+    lighting_handles: LightingHandles,
+    hovered_lighting: Option<Side>,
+    lighting_drag: Option<LightingDrag>,
+    lighting_label: String,
+    /// View: GI Probes (E14.4): probe grid crosses for the active GI volume.
+    show_gi_probes: bool,
+    gi_probe_lines: Vec<[Vec3; 2]>,
+    /// Latest snapshot from `Player::lighting_status()` (zero allocations).
+    lighting_status: LightingStatus,
+    /// Reusable text & action bindings for the Inspector's live `Lighting` section.
+    lighting_inspector: LightingInspector,
+    lighting_section: Option<usize>,
+    /// Deferred lighting actions applied to `Player` in `EditorGame::sync_assets`.
+    pending_recapture_probe: Option<Entity>,
+    pending_recapture_all: bool,
+    pending_refresh_gi: bool,
+    /// Active entity counts for multi-component warnings (recomputed per frame without allocs).
+    gi_volume_count: u32,
+    scene_env_count: u32,
     /// The gizmo's handle under the pointer.
     hovered_handle: Option<Handle>,
     /// The gizmo along the active entity's axes (Space), else the world's.
@@ -4555,6 +4740,12 @@ fn kind_of(world: &World, e: Entity) -> (&'static str, &'static str) {
         (icons::REVERB, "Reverb zone")
     } else if world.get::<AudioListener>(e).is_some() {
         (icons::LISTENER, "Listener")
+    } else if world.get::<ReflectionProbe>(e).is_some() {
+        (icons::SPHERE, "Reflection probe")
+    } else if world.get::<GiVolume>(e).is_some() {
+        (icons::CUBE, "GI volume")
+    } else if world.get::<SceneEnvironment>(e).is_some() {
+        (icons::SUN, "Environment")
     } else {
         (icons::NODE_3D, "Entity")
     }
@@ -4747,6 +4938,21 @@ fn spawn(world: &mut World, what: usize, name: &str, at: Vec3) -> Entity {
         }
         27 => {
             world.insert(e, Joint2d::default());
+        }
+        28 => {
+            world.insert(e, ReflectionProbe::new(Vec3::new(5.0, 3.0, 5.0)));
+        }
+        29 => {
+            world.insert(e, GiVolume::new(Vec3::new(8.0, 4.0, 8.0), 1.0));
+        }
+        30 => {
+            world.insert(
+                e,
+                SceneEnvironment {
+                    sky: Some(SceneSky::default()),
+                    fog: None,
+                },
+            );
         }
         9..=16 => {
             let brush = match what {
@@ -5173,6 +5379,20 @@ impl Editor {
             hovered_phys_joint: None,
             phys_joint_drag: None,
             phys_joint_label: String::new(),
+            lighting_handles: LightingHandles::default(),
+            hovered_lighting: None,
+            lighting_drag: None,
+            lighting_label: String::new(),
+            show_gi_probes: false,
+            gi_probe_lines: Vec::new(),
+            lighting_status: LightingStatus::default(),
+            lighting_inspector: LightingInspector::default(),
+            lighting_section: None,
+            pending_recapture_probe: None,
+            pending_recapture_all: false,
+            pending_refresh_gi: false,
+            gi_volume_count: 0,
+            scene_env_count: 0,
             hovered_handle: None,
             local_axes: false,
             key_preset: KeyPreset::default(),
@@ -5833,6 +6053,7 @@ impl Editor {
         // its curves where they show (E12-4d).
         self.follow_own_clip_facts();
         self.follow_curves();
+        self.prepare_lighting_inspector(world);
         let properties = self.inspector.properties();
         let mut values: Vec<&str> = recycle(std::mem::take(&mut self.lists.values));
         let mut spans = std::mem::take(&mut self.lists.spans);
@@ -6128,7 +6349,10 @@ impl Editor {
         let mut live_values: Vec<&str> = recycle(std::mem::take(&mut self.lists.live_values));
         let mut live_fields: Vec<Field<'_>> = recycle(std::mem::take(&mut self.lists.live_fields));
         let joint_diag_fields: [Field<'_>; 1];
+        let mut lighting_fields: Vec<Field<'_>> =
+            recycle(std::mem::take(&mut self.lists.lighting_fields));
         self.live_section = None;
+        self.lighting_section = None;
         let bus_values: [&str; 3];
         let snapshot_value: [&str; 1];
         self.mixer_section = None;
@@ -6770,6 +6994,32 @@ impl Editor {
                 sections.push(Section {
                     title: "Skeleton",
                     fields: &[],
+                    script: "",
+                    removable: false,
+                });
+            }
+            if !self.lighting_inspector.rows.is_empty() {
+                for &row in &self.lighting_inspector.rows {
+                    let (name, widget) = match row {
+                        LightingRow::Text(name, slot) => {
+                            (name, Widget::Text(self.lighting_inspector.text(slot)))
+                        }
+                        LightingRow::Problem(name, slot) => {
+                            (name, Widget::Problem(self.lighting_inspector.text(slot)))
+                        }
+                        LightingRow::Button(name, label, _) => (name, Widget::Button(label)),
+                    };
+                    lighting_fields.push(Field {
+                        name,
+                        widget,
+                        changed: false,
+                        key: None,
+                    });
+                }
+                self.lighting_section = Some(sections.len());
+                sections.push(Section {
+                    title: "Lighting Status",
+                    fields: &lighting_fields,
                     script: "",
                     removable: false,
                 });
@@ -8178,6 +8428,7 @@ impl Editor {
         self.lists.material_values = recycle(material_values);
         self.lists.live_fields = recycle(live_fields);
         self.lists.live_values = recycle(live_values);
+        self.lists.lighting_fields = recycle(lighting_fields);
         self.lists.values = recycle(values);
         self.lists.spans = spans;
         self.lists.tree = recycle(items);
@@ -9071,7 +9322,9 @@ impl Editor {
             }
         }
         if let Some(event) = response.field {
-            if Some(event.section) == self.graph_section {
+            if Some(event.section) == self.lighting_section {
+                self.edit_lighting(event);
+            } else if Some(event.section) == self.graph_section {
                 self.edit_graph_node(world, event);
             } else if Some(event.section) == self.live_section {
                 self.edit_live_param(world, event);
@@ -9882,6 +10135,7 @@ impl Editor {
                 }
                 self.history.commit(world);
             }
+            FieldAction::Click => {}
         }
     }
 
@@ -10533,6 +10787,7 @@ impl Editor {
             && self.side_drag.is_none()
             && self.sound_drag.is_none()
             && self.phys_joint_drag.is_none()
+            && self.lighting_drag.is_none()
             && self.collider_edit.is_none()
             && self.collider_trace.is_none()
             && self.face_edit.as_ref().is_none_or(|f| !f.dragging())
@@ -10562,6 +10817,7 @@ impl Editor {
                     && self.hovered_side.is_none()
                     && self.hovered_sound.is_none()
                     && self.hovered_phys_joint.is_none()
+                    && self.hovered_lighting.is_none()
                     && !on_face
             });
         }
@@ -10942,10 +11198,15 @@ impl Editor {
         // player picks it.
         let mut listener = false;
         let mut hearing: Option<(Entity, i32)> = None;
+        self.gi_probe_lines.clear();
+        let mut first_gi_entity: Option<Entity> = None;
         if let Some(q) = self.scene_ids.as_mut() {
             for (e, _) in q.iter_readonly(world) {
                 if Some(e) == self.camera {
                     continue;
+                }
+                if first_gi_entity.is_none() && world.get::<GiVolume>(e).is_some() {
+                    first_gi_entity = Some(e);
                 }
                 listener |= world.get::<AudioListener>(e).is_some();
                 if let Some(c) = world.get::<Camera>(e)
@@ -11202,6 +11463,80 @@ impl Editor {
                     let out = half + Vec3::splat(zone.fade);
                     cuboid(at, axes, out, Reach::ZoneFade, true, &mut line);
                 }
+            } else if let Some(probe) = world.get::<ReflectionProbe>(e) {
+                // Use `ReflectionProbe::at` so the viewport gizmo matches the renderer's
+                // exact oriented box (rotation + scale) and outer blend zone (E14.4).
+                let rp = probe.at(g);
+                let pm = Mat3::from_quat(rp.parallax.rotation);
+                let p_axes = [pm.x_axis, pm.y_axis, pm.z_axis];
+                cuboid(
+                    rp.parallax.center,
+                    p_axes,
+                    rp.parallax.half_extents,
+                    Reach::Probe,
+                    false,
+                    &mut line,
+                );
+                let im = Mat3::from_quat(rp.influence.rotation);
+                let i_axes = [im.x_axis, im.y_axis, im.z_axis];
+                cuboid(
+                    rp.influence.center,
+                    i_axes,
+                    rp.influence.half_extents,
+                    Reach::ProbeBlend,
+                    true,
+                    &mut line,
+                );
+            } else if let Some(vol) = world.get::<GiVolume>(e) {
+                // During an active face drag on this GI volume, preview the dragged bounds
+                // without mutating `GiVolume` until mouse release (avoids `wait_idle`).
+                let (eff_world, eff_half) = match &self.lighting_drag {
+                    Some(d)
+                        if d.entity == e && d.kind == LightingKind::GiVolume && !d.cancelled =>
+                    {
+                        (d.preview_world(), d.preview_half)
+                    }
+                    _ => (g.0, vol.half_extents.abs()),
+                };
+                let em = eff_world.matrix3;
+                let e_center = Vec3::from(eff_world.translation);
+                let e_axes = [
+                    Vec3::from(em.x_axis).normalize_or(Vec3::X),
+                    Vec3::from(em.y_axis).normalize_or(Vec3::Y),
+                    Vec3::from(em.z_axis).normalize_or(Vec3::Z),
+                ];
+                let e_lengths = Vec3::new(
+                    Vec3::from(em.x_axis).length(),
+                    Vec3::from(em.y_axis).length(),
+                    Vec3::from(em.z_axis).length(),
+                );
+                cuboid(
+                    e_center,
+                    e_axes,
+                    eff_half * e_lengths,
+                    Reach::GiVolume,
+                    false,
+                    &mut line,
+                );
+                // Actual world-aligned AABB and probe grid used by the renderer (`GiVolume::grid`).
+                let preview_vol = GiVolume {
+                    half_extents: eff_half,
+                    ..*vol
+                };
+                let grid = preview_vol.grid(&GlobalTransform(eff_world));
+                let aabb_min = grid.origin;
+                let aabb_max = grid.max();
+                cuboid(
+                    (aabb_min + aabb_max) * 0.5,
+                    [Vec3::X, Vec3::Y, Vec3::Z],
+                    (aabb_max - aabb_min) * 0.5,
+                    Reach::GiBounds,
+                    true,
+                    &mut line,
+                );
+                if self.gi_probe_lines.is_empty() {
+                    push_gi_grid_markers(grid, &mut self.gi_probe_lines);
+                }
             } else if let Some(camera) = world.get::<engine_runtime::Camera>(e) {
                 let aspect = rect[2] as f32 / rect[3].max(1) as f32;
                 let corners = |depth: f32| {
@@ -11288,6 +11623,16 @@ impl Editor {
                     line(a.extend(z), b.extend(z), Reach::Zone);
                 }
             }
+        }
+        // View: GI Probes (E14.4): show the active GI volume's probe grid markers even when
+        // no GI volume is selected.
+        if self.show_gi_probes
+            && self.gi_probe_lines.is_empty()
+            && let Some(e) = first_gi_entity
+            && let (Some(vol), Some(g)) =
+                (world.get::<GiVolume>(e), world.get::<GlobalTransform>(e))
+        {
+            push_gi_grid_markers(vol.grid(g), &mut self.gi_probe_lines);
         }
     }
 
@@ -11702,6 +12047,8 @@ impl Editor {
             self.handles.clear();
             self.sound_handles.clear();
             self.phys_joint_handles.clear();
+            self.lighting_handles.clear();
+            self.hovered_lighting = None;
             self.hovered_side = None;
             return;
         }
@@ -11710,6 +12057,8 @@ impl Editor {
             self.handles.clear();
             self.sound_handles.clear();
             self.phys_joint_handles.clear();
+            self.lighting_handles.clear();
+            self.hovered_lighting = None;
             self.hovered_side = None;
             return;
         }
@@ -11721,6 +12070,8 @@ impl Editor {
             self.phys_joint_handles.clear();
             self.hovered_sound = None;
             self.hovered_phys_joint = None;
+            self.lighting_handles.clear();
+            self.hovered_lighting = None;
             self.hovered_side = None;
             return;
         }
@@ -11731,6 +12082,8 @@ impl Editor {
             self.handles.clear();
             self.sound_handles.clear();
             self.phys_joint_handles.clear();
+            self.lighting_handles.clear();
+            self.hovered_lighting = None;
             self.hovered_side = None;
             return;
         }
@@ -11741,6 +12094,8 @@ impl Editor {
             self.handles.clear();
             self.sound_handles.clear();
             self.phys_joint_handles.clear();
+            self.lighting_handles.clear();
+            self.hovered_lighting = None;
             self.hovered_side = None;
             return;
         }
@@ -11755,8 +12110,9 @@ impl Editor {
             self.hovered_handle = None;
             return;
         }
-        // The active 3D physics joint's anchor A and B handles (E14.3).
-        if self.phys_joint_handles_frame(world, &view, cursor, scale) {
+        if self.phys_joint_handles_frame(world, &view, cursor, scale)
+            || self.lighting_handles_frame(world, &view, cursor, scale)
+        {
             self.hovered_handle = None;
             return;
         }
@@ -13193,7 +13549,8 @@ impl Editor {
             && self.gizmo_drag.is_none()
             && self.box_drag.is_none()
             && self.side_drag.is_none()
-            && self.sound_drag.is_none();
+            && self.sound_drag.is_none()
+            && self.lighting_drag.is_none();
         self.hovered_phys_joint = match cursor {
             Some(at) if free && view.contains(at) => self.phys_joint_handles.hit(at, scale),
             _ => None,
@@ -13251,6 +13608,369 @@ impl Editor {
             self.phys_joint_label.push_str(&transform::short(v.y));
             self.phys_joint_label.push(')');
         }
+    }
+
+    /// Rebuilds the pre-allocated `Lighting Status` inspector rows for the active entity
+    /// (when it owns a `ReflectionProbe`, `GiVolume`, or `SceneEnvironment`) and counts
+    /// active `GiVolume` / `SceneEnvironment` entities for multi-component warnings, with
+    /// zero per-frame heap allocations.
+    fn prepare_lighting_inspector(&mut self, world: &World) {
+        self.lighting_inspector.clear();
+        let mut gi_count = 0u32;
+        let mut env_count = 0u32;
+        if let Some(q) = self.scene_ids.as_mut() {
+            for (e, _) in q.iter_readonly(world) {
+                if world.get::<GiVolume>(e).is_some() {
+                    gi_count += 1;
+                }
+                if world.get::<SceneEnvironment>(e).is_some() {
+                    env_count += 1;
+                }
+            }
+        }
+        self.gi_volume_count = gi_count;
+        self.scene_env_count = env_count;
+        let Some(e) = self.active() else {
+            return;
+        };
+        let has_probe = world.get::<ReflectionProbe>(e).is_some();
+        let has_gi = world.get::<GiVolume>(e).is_some();
+        let has_env = world.get::<SceneEnvironment>(e).is_some();
+        if !has_probe && !has_gi && !has_env {
+            return;
+        }
+        let s = self.lighting_status;
+        let ins = &mut self.lighting_inspector;
+        if has_probe {
+            if s.reflection_probe_limit == 0 {
+                ins.probe_slots.push_str("disabled");
+            } else {
+                let _ = write!(
+                    ins.probe_slots,
+                    "{} / {}",
+                    s.reflection_probes, s.reflection_probe_limit
+                );
+            }
+            ins.rows
+                .push(LightingRow::Text("slots", LightingTextSlot::ProbeSlots));
+            let _ = write!(ins.probe_pending, "{} pending", s.reflection_pending);
+            ins.rows
+                .push(LightingRow::Text("capture", LightingTextSlot::ProbePending));
+            if s.reflection_waiting > 0 {
+                let _ = write!(
+                    ins.warning_slots,
+                    "{} reflection {} waiting for a free slot (limit {}).",
+                    s.reflection_waiting,
+                    if s.reflection_waiting == 1 {
+                        "probe is"
+                    } else {
+                        "probes are"
+                    },
+                    s.reflection_probe_limit
+                );
+                ins.rows.push(LightingRow::Problem(
+                    "limit",
+                    LightingTextSlot::WarningSlots,
+                ));
+            }
+            ins.rows.push(LightingRow::Button(
+                "probe",
+                "Recapture Probe",
+                LightingAction::RecaptureProbe(e),
+            ));
+            ins.rows.push(LightingRow::Button(
+                "probes",
+                "Recapture All",
+                LightingAction::RecaptureAll,
+            ));
+        }
+        if has_gi {
+            if !s.ray_queries {
+                ins.rows.push(LightingRow::Problem(
+                    "ray queries",
+                    LightingTextSlot::NoRayQueries,
+                ));
+            } else {
+                if !s.gi_enabled {
+                    ins.gi_state.push_str("Disabled");
+                } else if !s.gi_active {
+                    ins.gi_state.push_str("Inactive");
+                } else if s.gi_converged {
+                    let _ = write!(
+                        ins.gi_state,
+                        "Converged ({}/{})",
+                        s.gi_updates_done, s.gi_updates_total
+                    );
+                } else {
+                    let pct = (s.gi_progress() * 100.0).round() as u32;
+                    let _ = write!(
+                        ins.gi_state,
+                        "Converging ({}/{} \u{b7} {}%)",
+                        s.gi_updates_done, s.gi_updates_total, pct
+                    );
+                }
+                ins.rows
+                    .push(LightingRow::Text("GI", LightingTextSlot::GiState));
+            }
+            if s.gi_active {
+                let [cx, cy, cz] = s.gi_grid_counts;
+                let _ = write!(
+                    ins.gi_grid,
+                    "{cx} \u{d7} {cy} \u{d7} {cz} ({} probes)",
+                    s.gi_probe_count
+                );
+            } else if let (Some(vol), Some(g)) =
+                (world.get::<GiVolume>(e), world.get::<GlobalTransform>(e))
+            {
+                let grid = vol.grid(g);
+                let [cx, cy, cz] = grid.counts;
+                let _ = write!(
+                    ins.gi_grid,
+                    "{cx} \u{d7} {cy} \u{d7} {cz} ({} probes, planned)",
+                    grid.probe_count()
+                );
+            }
+            if !ins.gi_grid.is_empty() {
+                ins.rows
+                    .push(LightingRow::Text("grid", LightingTextSlot::GiGrid));
+            }
+            if s.gi_vram_bytes >= 1 << 20 {
+                let _ = write!(
+                    ins.gi_vram,
+                    "{:.2} MiB",
+                    s.gi_vram_bytes as f64 / (1024.0 * 1024.0)
+                );
+            } else if s.gi_vram_bytes >= 1024 {
+                let _ = write!(ins.gi_vram, "{:.1} KiB", s.gi_vram_bytes as f64 / 1024.0);
+            } else {
+                let _ = write!(ins.gi_vram, "{} B", s.gi_vram_bytes);
+            }
+            ins.rows
+                .push(LightingRow::Text("VRAM", LightingTextSlot::GiVram));
+            if gi_count > 1 {
+                let _ = write!(
+                    ins.warning_gi,
+                    "{gi_count} GI Volume entities in scene; only the first is active."
+                );
+                ins.rows
+                    .push(LightingRow::Problem("warning", LightingTextSlot::WarningGi));
+            }
+            ins.rows.push(LightingRow::Button(
+                "volume",
+                "Refresh GI",
+                LightingAction::RefreshGi,
+            ));
+        }
+        if has_env && env_count > 1 {
+            let _ = write!(
+                ins.warning_env,
+                "{env_count} Scene Environment entities in scene; only the first is active."
+            );
+            ins.rows.push(LightingRow::Problem(
+                "warning",
+                LightingTextSlot::WarningEnv,
+            ));
+        }
+    }
+
+    /// Handles clicks on action buttons inside the Inspector's `Lighting Status` section.
+    fn edit_lighting(&mut self, event: FieldEvent) {
+        if !matches!(event.action, FieldAction::Click) {
+            return;
+        }
+        let Some(&LightingRow::Button(_, _, action)) =
+            self.lighting_inspector.rows.get(event.field)
+        else {
+            return;
+        };
+        match action {
+            LightingAction::RecaptureProbe(e) => {
+                self.pending_recapture_probe = Some(e);
+            }
+            LightingAction::RecaptureAll => {
+                self.pending_recapture_all = true;
+            }
+            LightingAction::RefreshGi => {
+                self.pending_refresh_gi = true;
+            }
+        }
+    }
+
+    /// Interactive 6-face handle dragging for `ReflectionProbe` (live updates) and
+    /// `GiVolume` (preview-only during drag, committed on mouse release so
+    /// `Player::sync_probes` never calls `wait_idle()` mid-drag).
+    fn lighting_handles_frame(
+        &mut self,
+        world: &mut World,
+        view: &ViewProj,
+        cursor: Option<Vec2>,
+        scale: f32,
+    ) -> bool {
+        if let Some(mut drag) = self.lighting_drag.take() {
+            if !self.input.held(Button::Left) {
+                if drag.kind == LightingKind::GiVolume && !drag.cancelled && drag.dirty {
+                    let e = drag.entity;
+                    self.history.begin("Resize GI Volume", Some(drag.merge));
+                    self.history.touch(world, e);
+                    if let Some(vol) = world.get_mut::<GiVolume>(e) {
+                        vol.half_extents = drag.preview_half;
+                    }
+                    if let Some(t) = world.get_mut::<Transform>(e) {
+                        t.translation = drag.preview_translation;
+                    }
+                    self.history.commit(world);
+                }
+                self.layout_lighting_handles(world, view);
+                return false;
+            }
+            if self.ui.input().keys.contains(&UiKey::Escape) && !drag.cancelled {
+                if drag.kind == LightingKind::ReflectionProbe {
+                    self.history.revert(world, drag.merge);
+                }
+                drag.cancel();
+            } else if !drag.cancelled
+                && let Some(at) = cursor
+                && let Some((half, translation)) = drag.change(
+                    view,
+                    at,
+                    &self.snapping,
+                    self.input.shift(),
+                    self.input.ctrl(),
+                )
+                && drag.kind == LightingKind::ReflectionProbe
+            {
+                let e = drag.entity;
+                self.history
+                    .begin("Resize Reflection Probe", Some(drag.merge));
+                self.history.touch(world, e);
+                if let Some(probe) = world.get_mut::<ReflectionProbe>(e) {
+                    probe.half_extents = half;
+                }
+                if let Some(t) = world.get_mut::<Transform>(e) {
+                    t.translation = translation;
+                }
+                self.history.commit(world);
+            }
+            if drag.kind == LightingKind::GiVolume && !drag.cancelled {
+                self.lighting_handles.layout(
+                    view,
+                    drag.entity,
+                    drag.kind,
+                    drag.preview_world(),
+                    drag.preview_half,
+                );
+            } else {
+                self.layout_lighting_handles(world, view);
+            }
+            self.hovered_lighting = Some(drag.side);
+            self.lighting_drag = Some(drag);
+            self.write_lighting_label(world);
+            return true;
+        }
+        self.layout_lighting_handles(world, view);
+        let free = !self.camera_drag
+            && self.command_palette.is_none()
+            && !self.add_open
+            && self.open_choice.is_none()
+            && self.renaming.is_none()
+            && self.gizmo_drag.is_none()
+            && self.box_drag.is_none()
+            && self.side_drag.is_none()
+            && self.sound_drag.is_none()
+            && self.phys_joint_drag.is_none();
+        self.hovered_lighting = match cursor {
+            Some(at) if free && view.contains(at) => self.lighting_handles.hit(at, scale),
+            _ => None,
+        };
+        self.write_lighting_label(world);
+        if let (Some(side), Some(e), Some(kind)) = (
+            self.hovered_lighting,
+            self.lighting_handles.entity,
+            self.lighting_handles.kind,
+        ) && self.input.pressed(Button::Left)
+            && let (Some(local), Some(global)) =
+                (world.get::<Transform>(e), world.get::<GlobalTransform>(e))
+            && let Some(half) = match kind {
+                LightingKind::ReflectionProbe => {
+                    world.get::<ReflectionProbe>(e).map(|p| p.half_extents)
+                }
+                LightingKind::GiVolume => world.get::<GiVolume>(e).map(|v| v.half_extents),
+            }
+        {
+            let parent_world = world
+                .parent(e)
+                .and_then(|p| world.get::<GlobalTransform>(p))
+                .map_or(Affine3A::IDENTITY, |g| g.0);
+            self.press_at = None;
+            self.gestures += 1;
+            self.lighting_drag = Some(LightingDrag::start(
+                e,
+                kind,
+                side,
+                half,
+                *local,
+                parent_world,
+                global.0,
+                self.gestures,
+            ));
+            return true;
+        }
+        false
+    }
+
+    /// Lays out the active reflection probe's or GI volume's six face handles.
+    fn layout_lighting_handles(&mut self, world: &World, view: &ViewProj) {
+        let Some(e) = self.active() else {
+            self.lighting_handles.clear();
+            return;
+        };
+        let Some(global) = world.get::<GlobalTransform>(e) else {
+            self.lighting_handles.clear();
+            return;
+        };
+        if let Some(probe) = world.get::<ReflectionProbe>(e) {
+            self.lighting_handles.layout(
+                view,
+                e,
+                LightingKind::ReflectionProbe,
+                global.0,
+                probe.half_extents,
+            );
+        } else if let Some(vol) = world.get::<GiVolume>(e) {
+            self.lighting_handles.layout(
+                view,
+                e,
+                LightingKind::GiVolume,
+                global.0,
+                vol.half_extents,
+            );
+        } else {
+            self.lighting_handles.clear();
+        }
+    }
+
+    /// Formats the hovered or dragged lighting face's extent label without heap allocations.
+    fn write_lighting_label(&mut self, world: &World) {
+        self.lighting_label.clear();
+        let (Some(side), Some(e), Some(kind)) = (
+            self.hovered_lighting,
+            self.lighting_handles.entity,
+            self.lighting_handles.kind,
+        ) else {
+            return;
+        };
+        let size = match &self.lighting_drag {
+            Some(d) if d.entity == e => d.value,
+            _ => match kind {
+                LightingKind::ReflectionProbe => world
+                    .get::<ReflectionProbe>(e)
+                    .map_or(0.0, |p| p.half_extents[side.axis].abs() * 2.0),
+                LightingKind::GiVolume => world
+                    .get::<GiVolume>(e)
+                    .map_or(0.0, |v| v.half_extents[side.axis].abs() * 2.0),
+            },
+        };
+        let _ = write!(self.lighting_label, "{size:.2} m");
     }
 
     /// The active brush's handles, alone in the selection or not; none for anything else.
@@ -14008,6 +14728,7 @@ impl Editor {
         self.side_drag = None;
         self.sound_drag = None;
         self.phys_joint_drag = None;
+        self.lighting_drag = None;
         self.box_drag = None;
         self.camera_drag = false;
         self.gizmo_shown = false;
@@ -14016,6 +14737,8 @@ impl Editor {
         self.sound_handles.clear();
         self.phys_joint_handles.clear();
         self.hovered_phys_joint = None;
+        self.lighting_handles.clear();
+        self.hovered_lighting = None;
         if let Some(camera) = self.camera.take() {
             world.despawn(camera);
         }
@@ -14568,6 +15291,7 @@ impl Editor {
         self.side_drag = None;
         self.sound_drag = None;
         self.phys_joint_drag = None;
+        self.lighting_drag = None;
         self.box_drag = None;
         self.camera_drag = false;
         self.gizmo_shown = false;
@@ -14576,6 +15300,8 @@ impl Editor {
         self.sound_handles.clear();
         self.phys_joint_handles.clear();
         self.hovered_phys_joint = None;
+        self.lighting_handles.clear();
+        self.hovered_lighting = None;
         self.selection.clear();
         self.anchor = None;
         self.reveal = None;
@@ -16943,7 +17669,11 @@ impl Editor {
                     }
                 }
             }
-            FieldAction::Toggle | FieldAction::Lock | FieldAction::Play | FieldAction::Key => {}
+            FieldAction::Toggle
+            | FieldAction::Lock
+            | FieldAction::Play
+            | FieldAction::Key
+            | FieldAction::Click => {}
         }
     }
 
@@ -18580,7 +19310,11 @@ impl Editor {
                 let edit = self.graphs[g].anim_reset(row);
                 self.graph_edit(world, g, &format!("Reset {name}"), None, edit);
             }
-            FieldAction::Pick | FieldAction::Lock | FieldAction::Play | FieldAction::Key => {}
+            FieldAction::Pick
+            | FieldAction::Lock
+            | FieldAction::Play
+            | FieldAction::Key
+            | FieldAction::Click => {}
         }
     }
 
@@ -21756,6 +22490,7 @@ impl Editor {
             self.side_drag = None;
             self.sound_drag = None;
             self.phys_joint_drag = None;
+            self.lighting_drag = None;
             if let Some(edit) = &mut self.collider_edit {
                 edit.cancel();
             }
@@ -22259,6 +22994,31 @@ impl Editor {
             } else {
                 "Sound ranges hidden"
             }));
+        } else if id == ids.gi_probes {
+            self.show_gi_probes = !self.show_gi_probes;
+            self.say(String::from(if self.show_gi_probes {
+                "GI probe grid shown"
+            } else {
+                "GI probe grid hidden"
+            }));
+        } else if id == ids.recapture_probe {
+            match self
+                .active()
+                .filter(|&e| world.get::<ReflectionProbe>(e).is_some())
+            {
+                Some(e) => {
+                    self.pending_recapture_probe = Some(e);
+                }
+                None => {
+                    self.say(String::from(
+                        "Select an entity with ReflectionProbe to recapture it",
+                    ));
+                }
+            }
+        } else if id == ids.recapture_all_probes {
+            self.pending_recapture_all = true;
+        } else if id == ids.refresh_gi {
+            self.pending_refresh_gi = true;
         } else if id == ids.place_blend {
             self.blend_place_asked = true;
         } else if id == ids.anim_states {
@@ -24071,8 +24831,11 @@ impl Editor {
                     "{name}: drop an image from the FileSystem dock onto it"
                 ));
             }
-            FieldAction::Text { .. } | FieldAction::Lock | FieldAction::Play | FieldAction::Key => {
-            }
+            FieldAction::Text { .. }
+            | FieldAction::Lock
+            | FieldAction::Play
+            | FieldAction::Key
+            | FieldAction::Click => {}
         }
     }
 
@@ -27626,7 +28389,11 @@ impl Editor {
                     BusRow::Name => {}
                 }
             }
-            FieldAction::Lock | FieldAction::Pick | FieldAction::Play | FieldAction::Key => {}
+            FieldAction::Lock
+            | FieldAction::Pick
+            | FieldAction::Play
+            | FieldAction::Key
+            | FieldAction::Click => {}
         }
     }
 
@@ -32148,10 +32915,11 @@ impl<G> EditorGame<G> {
         use engine_physics::PhysicsBackend as _;
         let physics3d = player.physics().map(|p| p.backend().stats());
         let physics2d = player.physics2d().map(engine_app::ScenePhysics2d::stats);
-        self.shared
-            .borrow_mut()
+        let mut shared = self.shared.borrow_mut();
+        shared
             .profile
             .note_graph(report, player.graph(), physics3d, physics2d);
+        shared.lighting_status = player.lighting_status();
     }
 
     /// Gives the player the asset paths of scenes the editor loaded, and learns the
@@ -32161,6 +32929,31 @@ impl<G> EditorGame<G> {
         self.play_frame(player);
         let mut shared = self.shared.borrow_mut();
         shared.fixed_frame = player.frame_time();
+        if let Some(entity) = shared.pending_recapture_probe.take() {
+            if player.refresh_reflection_probe(entity) {
+                shared.say(String::from("Reflection probe queued for recapture"));
+            } else {
+                shared.say(String::from("Reflection probe is not in an active slot"));
+            }
+        }
+        if core::mem::take(&mut shared.pending_recapture_all) {
+            player.refresh_reflection_probes();
+            shared.say(String::from("All reflection probes queued for recapture"));
+        }
+        if core::mem::take(&mut shared.pending_refresh_gi) {
+            if player.refresh_gi() {
+                shared.say(String::from("GI volume refreshing"));
+            } else {
+                shared.say(String::from("No active GI volume to refresh"));
+            }
+        }
+        shared.lighting_status = player.lighting_status();
+        let lighting_debug = if shared.game_view() {
+            engine_app::LightingDebugMode::Lit
+        } else {
+            shared.view_mode.lighting_debug()
+        };
+        player.set_lighting_debug(lighting_debug);
         if !shared.pending_assets.is_empty() {
             player.assets_mut().add_paths(&shared.pending_assets);
             shared.pending_assets = AssetPaths::new();
@@ -33290,6 +34083,21 @@ impl<G> EditorGame<G> {
         let shared = self.shared.borrow();
         let [s, d, k, t] = shared.model_lines.each_ref().map(Vec::len);
         [shared.collider_edges.len(), s, d, k, t]
+    }
+
+    /// Latest live lighting status reported by `Player::lighting_status` (for tests).
+    pub fn lighting_status(&self) -> LightingStatus {
+        self.shared.borrow().lighting_status
+    }
+
+    /// Active GPU lighting diagnostic mode selected in the editor viewport (for tests).
+    pub fn lighting_debug_mode(&self) -> engine_app::LightingDebugMode {
+        self.shared.borrow().view_mode.lighting_debug()
+    }
+
+    /// Number of GI probe grid marker segments currently staged for the 3D overlay (for tests).
+    pub fn gi_probe_line_count(&self) -> usize {
+        self.shared.borrow().gi_probe_lines.len()
     }
 
     /// The navigation mesh's edges the overlay shows now (View: Navigation): for tests.
@@ -35814,6 +36622,59 @@ fn sound_shape(world: &World, e: Entity) -> Option<Shape> {
     })
 }
 
+/// Draws the active reflection probe's or GI volume's six face handles (E14.4).
+fn draw_lighting_handles(
+    editor: &mut Editor,
+    rect: [u32; 4],
+    glyphs: &GlyphTexture,
+    canvas: &mut Canvas,
+) {
+    if editor.lighting_handles.at.is_empty() {
+        return;
+    }
+    let scale = editor.scale.max(0.5);
+    canvas.set_clip(Some(clip_of(rect)));
+    let order = Order::layer(-1);
+    let base_color = match editor.lighting_handles.kind {
+        Some(LightingKind::GiVolume) => Vec4::new(1.0, 0.85, 0.45, 1.0),
+        _ => Vec4::new(0.6, 0.9, 1.0, 1.0),
+    };
+    for &(side, at) in &editor.lighting_handles.at {
+        let lit = editor.hovered_lighting == Some(side);
+        let color = if lit {
+            Vec4::new(1.0, 0.62, 0.18, 1.0)
+        } else {
+            base_color
+        };
+        canvas.draw(
+            &Quad::solid(at, Vec2::splat(11.0 * scale))
+                .color(Vec4::new(0.08, 0.08, 0.1, 0.85))
+                .order(order),
+        );
+        canvas.draw(
+            &Quad::solid(at, Vec2::splat(7.0 * scale))
+                .color(color)
+                .order(order),
+        );
+    }
+    if let Some(side) = editor.hovered_lighting
+        && !editor.lighting_label.is_empty()
+        && let Some(&(_, at)) = editor.lighting_handles.at.iter().find(|(s, _)| *s == side)
+    {
+        let text = std::mem::take(&mut editor.lighting_label);
+        label(
+            &mut editor.text,
+            glyphs,
+            canvas,
+            at - Vec2::new(0.0, 20.0 * scale),
+            &text,
+            scale,
+        );
+        editor.lighting_label = text;
+    }
+    canvas.set_clip(None);
+}
+
 /// The active sound's or zone's handles (E11-4b), drawn as the brush's sides are, with the
 /// label of the one under the pointer or dragged above it.
 fn draw_sound_handles(
@@ -36361,6 +37222,12 @@ impl Overlay for EditorOverlay {
                             color: [1.0, 0.95, 0.35, 1.0],
                             hidden: 0.45,
                         },
+                        // GI probe grid markers (E14.4, capped at 1,024 probes).
+                        LineBatch {
+                            lines: &editor.gi_probe_lines,
+                            color: [1.0, 0.82, 0.32, 0.85],
+                            hidden: 0.2,
+                        },
                         // The characters' skeletons, in front of their meshes (E12-1c).
                         LineBatch {
                             lines: other_bones,
@@ -36525,6 +37392,7 @@ impl Overlay for EditorOverlay {
                 draw_sides(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_sound_handles(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_phys_joint_handles(editor, rect, &self.glyphs, &mut self.canvas);
+                draw_lighting_handles(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_faces(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_collider_handles(editor, rect, &mut self.canvas);
                 draw_joints(editor, rect, &self.glyphs, &mut self.canvas);
@@ -51255,6 +52123,166 @@ return Coin
         let j2d_after = *world.get::<Joint2d>(j2d_entity).unwrap();
         assert!(!j2d_after.auto_target_anchor);
         assert!(j2d_after.anchor_b.length() > 0.01);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lighting_authoring_handles_preview_undo_and_warnings() {
+        let dir = project("e14-4-lighting");
+        let (mut world, mut ed) = start(&dir);
+
+        // Add Reflection Probe (28), GI Volume (29), Scene Environment (30).
+        ed.add(&mut world, 28);
+        let probe = ed.active().unwrap();
+        assert!(world.get::<ReflectionProbe>(probe).is_some());
+
+        ed.add(&mut world, 29);
+        let gi = ed.active().unwrap();
+        assert!(world.get::<GiVolume>(gi).is_some());
+
+        ed.add(&mut world, 30);
+        let env = ed.active().unwrap();
+        assert!(world.get::<SceneEnvironment>(env).is_some());
+
+        // Second GI volume & second SceneEnvironment trigger Inspector warnings.
+        ed.add(&mut world, 29);
+        let gi2 = ed.active().unwrap();
+        ed.add(&mut world, 30);
+        let env2 = ed.active().unwrap();
+        ed.select_only(gi);
+        ed.update(&mut world);
+        assert_eq!(ed.gi_volume_count, 2);
+        assert_eq!(ed.scene_env_count, 2);
+        assert!(
+            ed.lighting_inspector
+                .warning_gi
+                .contains("2 GI Volume entities"),
+            "{}",
+            ed.lighting_inspector.warning_gi
+        );
+        assert!(ed.lighting_section.is_some());
+
+        ed.select_only(env);
+        ed.update(&mut world);
+        assert!(
+            ed.lighting_inspector
+                .warning_env
+                .contains("2 Scene Environment entities"),
+            "{}",
+            ed.lighting_inspector.warning_env
+        );
+
+        // Remove duplicates so warnings clear.
+        world.despawn(gi2);
+        world.despawn(env2);
+
+        // Dragging a GI volume face previews bounds without mutating `GiVolume` until release!
+        ed.select_only(gi);
+        ed.orbit.target = Vec3::ZERO;
+        ed.orbit.yaw = 0.5;
+        ed.orbit.pitch = 0.45;
+        ed.orbit.distance = 22.0;
+        ed.update(&mut world);
+        assert!(
+            !ed.lighting_handles.at.is_empty(),
+            "GI face handles laid out"
+        );
+        assert!(
+            !ed.gi_probe_lines.is_empty(),
+            "GI probe markers drawn when selected"
+        );
+        let orig_half = world.get::<GiVolume>(gi).unwrap().half_extents;
+        let orig_pos = world.get::<Transform>(gi).unwrap().translation;
+        let (side, handle_pos) = ed.lighting_handles.at[0];
+        let p0 = [handle_pos.x, handle_pos.y];
+        mouse(&mut ed, p0, Some(true));
+        ed.update(&mut world);
+        assert!(ed.lighting_drag.is_some(), "GI face drag started");
+
+        // Move mouse outward while holding Left: GiVolume must NOT mutate mid-drag!
+        let p1 = [handle_pos.x + 60.0, handle_pos.y - 20.0];
+        mouse(&mut ed, p1, None);
+        ed.update(&mut world);
+        assert_eq!(
+            world.get::<GiVolume>(gi).unwrap().half_extents,
+            orig_half,
+            "GiVolume must stay unchanged mid-drag to avoid GPU wait_idle()"
+        );
+        assert!(
+            ed.lighting_drag.as_ref().unwrap().dirty,
+            "preview tracks dragged bounds"
+        );
+        let preview_half = ed.lighting_drag.as_ref().unwrap().preview_half;
+        assert_ne!(preview_half[side.axis], orig_half[side.axis]);
+
+        // Release mouse: commits the new half_extents + translation in ONE undo step.
+        mouse(&mut ed, p1, Some(false));
+        ed.update(&mut world);
+        assert!(ed.lighting_drag.is_none());
+        let committed_half = world.get::<GiVolume>(gi).unwrap().half_extents;
+        assert!((committed_half[side.axis] - preview_half[side.axis]).abs() < 1e-4);
+
+        // Undo reverts both half_extents and translation in one step; Redo re-applies.
+        ed.run(&mut world, ed.ids.undo);
+        assert_eq!(world.get::<GiVolume>(gi).unwrap().half_extents, orig_half);
+        assert_eq!(world.get::<Transform>(gi).unwrap().translation, orig_pos);
+        ed.run(&mut world, ed.ids.redo);
+        assert_eq!(
+            world.get::<GiVolume>(gi).unwrap().half_extents,
+            committed_half
+        );
+
+        // Dragging a ReflectionProbe face updates live, and Escape reverts cleanly.
+        ed.select_only(probe);
+        ed.update(&mut world);
+        assert!(!ed.lighting_handles.at.is_empty());
+        let p_orig = world.get::<ReflectionProbe>(probe).unwrap().half_extents;
+        let (p_side, hp) = ed.lighting_handles.at[0];
+        mouse(&mut ed, [hp.x, hp.y], None);
+        ed.update(&mut world);
+        mouse(&mut ed, [hp.x, hp.y], Some(true));
+        ed.update(&mut world);
+        assert!(
+            ed.lighting_drag.is_some(),
+            "probe drag did not start at {hp:?} (side={p_side:?}, view={:?}, hovered={:?})",
+            ed.view_rect,
+            ed.hovered_lighting
+        );
+        let target_world = Vec3::new(7.0, 0.0, 0.0);
+        let p_to = on_view(&ed, target_world);
+        mouse(&mut ed, p_to, None);
+        ed.update(&mut world);
+        assert_ne!(
+            world.get::<ReflectionProbe>(probe).unwrap().half_extents,
+            p_orig,
+            "ReflectionProbe updates live during drag (drag={:?})",
+            ed.lighting_drag
+        );
+        // Escape cancels and reverts the ReflectionProbe drag.
+        key(&mut ed, 0x1B, 0x01, true);
+        ed.update(&mut world);
+        assert_eq!(
+            world.get::<ReflectionProbe>(probe).unwrap().half_extents,
+            p_orig
+        );
+        mouse(&mut ed, p_to, Some(false));
+        ed.update(&mut world);
+
+        // Commands queue lighting actions and toggle View: GI Probes.
+        let id_recapture = ed.ids.recapture_probe;
+        ed.run(&mut world, id_recapture);
+        assert_eq!(ed.pending_recapture_probe, Some(probe));
+        let id_all = ed.ids.recapture_all_probes;
+        ed.run(&mut world, id_all);
+        assert!(ed.pending_recapture_all);
+        let id_gi = ed.ids.refresh_gi;
+        ed.run(&mut world, id_gi);
+        assert!(ed.pending_refresh_gi);
+        let id_view = ed.ids.gi_probes;
+        assert!(!ed.show_gi_probes);
+        ed.run(&mut world, id_view);
+        assert!(ed.show_gi_probes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
