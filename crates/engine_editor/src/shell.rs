@@ -483,6 +483,8 @@ pub enum Widget<'a> {
     /// problem, a condition that does not compile at its place), in the error colour,
     /// wrapped.
     Problem(&'a str),
+    /// A clickable action button in the value column (emits [`FieldAction::Click`]).
+    Button(&'a str),
 }
 
 /// One property in the inspector.
@@ -592,6 +594,8 @@ pub enum FieldAction {
     Key,
     /// The field's lock was clicked: shut or opened.
     Lock,
+    /// A [`Widget::Button`] row was clicked.
+    Click,
     /// The checkbox was clicked.
     Toggle,
     /// The choice was clicked: its list opens or closes.
@@ -6092,6 +6096,32 @@ fn inspector_dock(
                                         missing,
                                     } => {
                                         choice(ui, current, open, missing, p, &mut action, popups);
+                                    }
+                                    Widget::Button(label) => {
+                                        let hovered = ui.is_hovered(ui.id("button"));
+                                        let id = ui.row(
+                                            "button",
+                                            Style {
+                                                size: [Size::Grow(1.0), Size::Fixed(22.0)],
+                                                padding: [8.0, 0.0, 8.0, 0.0],
+                                                radius: 3.0,
+                                                background: Some(if hovered {
+                                                    p.field_hover
+                                                } else {
+                                                    p.field
+                                                }),
+                                                border: Some((p.header, 1.0)),
+                                                align_main: Align::Center,
+                                                align_cross: Align::Center,
+                                                ..Style::default()
+                                            },
+                                            |ui| {
+                                                text(ui, "text", label, TEXT, p.text);
+                                            },
+                                        );
+                                        if ui.sense(id, false).clicked {
+                                            action = Some(FieldAction::Click);
+                                        }
                                     }
                                 }
                                 // Every row keeps the reset button's place, so fields line

@@ -194,3 +194,32 @@ Options **1d, 2c** and hit shading at a coarse mip, as follows (`engine_render::
     Engine's idea) and by the camera's view.
   - Brixelizer GI built from the FidelityFX SDK as the reference: cost and memory on
     both GPUs, the same shots. ADR 0084's bar: ours must cost less.
+
+## Addendum (2026-12-24): E14.4 PR 1 — Authoring Tools, `Player` Lighting API & Overflow Fix
+
+- **`ProbeGrid::covering()` overflow safety (`engine_render::gi`):** extents and axis counts
+  now compute in `f64` / `u64` with checked multiplications and non-finite/extreme input
+  sanitization, so extreme `half_extents` and tiny/degenerate `spacing` never overflow `u32`
+  counts or atlas dimensions.
+- **Encapsulated `Player` API (`engine_app`, Codex 3A):** added `LightingStatus` (`Copy`,
+  zero allocations — ray query support, GI enabled/active, grid dimensions & probe count,
+  convergence progress, GI VRAM bytes, reflection probe slot occupancy/limit/pending/waiting)
+  plus `Player::lighting_status()`, `Player::refresh_gi()` (calls `ProbeGi::refresh()` and
+  resets `Player::gi_converged` without recreating GPU resources or calling `wait_idle()`),
+  `Player::refresh_reflection_probe(entity)` (generation-safe across entity deletion and
+  index reuse), and `Player::refresh_reflection_probes()`.
+- **Editor authoring (`engine_editor`, Codex 1C PR 1, 2A):**
+  - `Add → Light`: added `Reflection Probe`, `GI Volume`, and `Scene Environment`;
+    `settings/lighting.settings` remains a new-scene template (ADR 0127).
+  - Six draggable face handles with snapping, Undo/Redo, and Escape cancel. Dragging a
+    `GiVolume` previews its oriented box and actual world-aligned AABB (`GiVolume::grid()`)
+    and commits only on mouse release so `Player::sync_probes` never stalls with
+    `wait_idle()` mid-drag.
+  - `ReflectionProbe` displays its oriented box and outer blend zone via
+    `ReflectionProbe::at()`; `GiVolume` displays both its oriented box, its actual world
+    AABB, and capped probe grid markers (`≤ 1,024`, `View → GI Probes`).
+  - Inspector `Lighting Status` section with zero-allocation live stats, multi-`GiVolume`
+    and multi-`SceneEnvironment` warnings, slot-limit warnings, and `Recapture Probe`,
+    `Recapture All`, and `Refresh GI` actions (also in the Command Palette).
+  - Verified on ref-1 (RTX 4060 Ti and Radeon 2-CU): 0 steady-state allocations in
+    `editor_frame_zero_alloc` with selected `GiVolume` and `ReflectionProbe`.

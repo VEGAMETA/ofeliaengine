@@ -81,36 +81,94 @@ pub struct ProbeGrid {
 impl ProbeGrid {
     /// Probes over the box `min..max`, at most `spacing` apart (the outer ones on its
     /// faces, at least two per axis), and at most `max_probes` of them (capped at
-    /// [`MAX_PROBES`]; the spacing grows to fit).
+    /// [`MAX_PROBES`]; the spacing grows to fit). Non-finite or extreme inputs are
+    /// sanitized so counts and atlas dimensions never overflow.
     pub fn covering(min: Vec3, max: Vec3, spacing: f32, max_probes: u32) -> Self {
-        let size = (max - min).max(Vec3::splat(1e-3));
+        let sanitize = |v: Vec3| {
+            Vec3::new(
+                if v.x.is_finite() { v.x } else { 0.0 },
+                if v.y.is_finite() { v.y } else { 0.0 },
+                if v.z.is_finite() { v.z } else { 0.0 },
+            )
+        };
+        let min = sanitize(min);
+        let max = sanitize(max);
+        // Compute spans in f64 so `max - min` never overflows f32 for extreme coordinates,
+        // and keep spans bounded so the resulting spacing stays finite in f32.
+        const MIN_EXTENT: f64 = 1e-3;
+        const MAX_EXTENT: f64 = 1e30;
+        let size = [
+            (f64::from(max.x) - f64::from(min.x)).clamp(MIN_EXTENT, MAX_EXTENT),
+            (f64::from(max.y) - f64::from(min.y)).clamp(MIN_EXTENT, MAX_EXTENT),
+            (f64::from(max.z) - f64::from(min.z)).clamp(MIN_EXTENT, MAX_EXTENT),
+        ];
         let max_probes = max_probes.clamp(8, MAX_PROBES);
-        let mut step = spacing.max(1e-3);
+        let max_axis_probes = u64::from(MAX_ATLAS / MOMENTS_TILE);
+        let mut step = if spacing.is_finite() {
+            f64::from(spacing).max(MIN_EXTENT)
+        } else if spacing.is_sign_positive() && spacing.is_infinite() {
+            MAX_EXTENT
+        } else {
+            MIN_EXTENT
+        };
+        let max_size = size[0].max(size[1]).max(size[2]);
+        let min_feasible_step = max_size / max_axis_probes as f64;
+        if step < min_feasible_step {
+            step = min_feasible_step;
+        }
         loop {
-            let counts = ((size / step).ceil() + 1.0).max(Vec3::splat(2.0));
-            let counts = [counts.x as u32, counts.y as u32, counts.z as u32];
-            let fits = counts[0] * counts[1] * counts[2] <= max_probes
-                && counts[0] * counts[1] * MOMENTS_TILE <= MAX_ATLAS
-                && counts[2] * MOMENTS_TILE <= MAX_ATLAS;
-            if fits {
-                let spaces = Vec3::new(
-                    (counts[0] - 1) as f32,
-                    (counts[1] - 1) as f32,
-                    (counts[2] - 1) as f32,
-                );
-                return Self {
-                    origin: min,
-                    spacing: size / spaces,
-                    counts,
-                };
+            let count_axis = |extent: f64| -> Option<u32> {
+                let c = (extent / step).ceil() + 1.0;
+                if !c.is_finite() || c > max_axis_probes as f64 {
+                    return None;
+                }
+                Some((c as u32).max(2))
+            };
+            if let (Some(cx), Some(cy), Some(cz)) = (
+                count_axis(size[0]),
+                count_axis(size[1]),
+                count_axis(size[2]),
+            ) {
+                let xy = u64::from(cx).checked_mul(u64::from(cy));
+                let fits = xy
+                    .and_then(|xy| xy.checked_mul(u64::from(cz)))
+                    .is_some_and(|total| total <= u64::from(max_probes))
+                    && xy
+                        .and_then(|xy| xy.checked_mul(u64::from(MOMENTS_TILE)))
+                        .is_some_and(|w| w <= u64::from(MAX_ATLAS))
+                    && u64::from(cz)
+                        .checked_mul(u64::from(MOMENTS_TILE))
+                        .is_some_and(|h| h <= u64::from(MAX_ATLAS));
+                if fits {
+                    let counts = [cx, cy, cz];
+                    let spaces = [f64::from(cx - 1), f64::from(cy - 1), f64::from(cz - 1)];
+                    return Self {
+                        origin: min,
+                        spacing: Vec3::new(
+                            (size[0] / spaces[0]) as f32,
+                            (size[1] / spaces[1]) as f32,
+                            (size[2] / spaces[2]) as f32,
+                        ),
+                        counts,
+                    };
+                }
             }
             step *= 1.1;
+            if !step.is_finite() || step >= max_size {
+                return Self {
+                    origin: min,
+                    spacing: Vec3::new(size[0] as f32, size[1] as f32, size[2] as f32),
+                    counts: [2, 2, 2],
+                };
+            }
         }
     }
 
     /// Probes in the grid.
     pub fn probe_count(&self) -> u32 {
-        self.counts[0] * self.counts[1] * self.counts[2]
+        self.counts[0]
+            .saturating_mul(self.counts[1])
+            .saturating_mul(self.counts[2])
     }
 
     /// The far corner: the rest position of the last probe.
@@ -194,8 +252,14 @@ impl GiSettings {
         }
     }
 
-    fn updates(&self) -> u32 {
+    /// Total convergence updates required before steady-state windowing
+    /// (`bounces.max(3) + samples`).
+    pub fn updates_total(&self) -> u32 {
         self.bounces.max(3) + self.samples
+    }
+
+    fn updates(&self) -> u32 {
+        self.updates_total()
     }
 }
 
@@ -570,6 +634,11 @@ impl ProbeGi {
     /// Updates done since it was made or refreshed.
     pub fn updates_done(&self) -> u32 {
         self.updates.get()
+    }
+
+    /// Total updates needed to finish convergence.
+    pub fn updates_total(&self) -> u32 {
+        self.settings.updates_total()
     }
 
     /// Whether any update was declared (in this frame's graph or an earlier one): until
@@ -1138,5 +1207,64 @@ impl<'g> GiFrame<'g> {
                 })
             });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_valid_grid(grid: ProbeGrid, max_probes: u32) {
+        let cap = max_probes.clamp(8, MAX_PROBES);
+        for axis in 0..3 {
+            assert!(grid.counts[axis] >= 2, "counts={:?}", grid.counts);
+            assert!(grid.origin[axis].is_finite(), "origin={}", grid.origin);
+            assert!(
+                grid.spacing[axis].is_finite() && grid.spacing[axis] > 0.0,
+                "spacing={}",
+                grid.spacing
+            );
+        }
+        let [x, y, z] = grid.counts;
+        let total = u64::from(x) * u64::from(y) * u64::from(z);
+        assert!(total <= u64::from(cap), "total={total} cap={cap}");
+        assert!(u64::from(x) * u64::from(y) * u64::from(MOMENTS_TILE) <= u64::from(MAX_ATLAS));
+        assert!(u64::from(z) * u64::from(MOMENTS_TILE) <= u64::from(MAX_ATLAS));
+        assert_eq!(grid.probe_count() as u64, total);
+    }
+
+    #[test]
+    fn probe_grid_covering_handles_extreme_extents_and_tiny_spacing_without_overflow() {
+        let huge = ProbeGrid::covering(Vec3::ZERO, Vec3::splat(1e6), 1e-3, 16_384);
+        assert_valid_grid(huge, 16_384);
+
+        let maxed = ProbeGrid::covering(Vec3::splat(-1e6), Vec3::splat(1e6), 1e-6, MAX_PROBES);
+        assert_valid_grid(maxed, MAX_PROBES);
+
+        let extreme = ProbeGrid::covering(
+            Vec3::splat(-f32::MAX),
+            Vec3::splat(f32::MAX),
+            1e-9,
+            u32::MAX,
+        );
+        assert_valid_grid(extreme, u32::MAX);
+
+        let elongated = ProbeGrid::covering(Vec3::ZERO, Vec3::new(1e7, 2.0, 2.0), 1e-3, MAX_PROBES);
+        assert_valid_grid(elongated, MAX_PROBES);
+    }
+
+    #[test]
+    fn probe_grid_covering_sanitizes_non_finite_and_degenerate_inputs() {
+        for (min, max, spacing, cap) in [
+            (Vec3::splat(f32::NAN), Vec3::splat(10.0), 1.0, 1000),
+            (Vec3::ZERO, Vec3::splat(f32::INFINITY), 0.5, 1000),
+            (Vec3::ZERO, Vec3::splat(10.0), f32::NAN, 1000),
+            (Vec3::ZERO, Vec3::splat(10.0), -2.0, 1000),
+            (Vec3::ZERO, Vec3::splat(10.0), 0.0, 1000),
+            (Vec3::ZERO, Vec3::splat(10.0), f32::INFINITY, 1000),
+            (Vec3::splat(5.0), Vec3::splat(-5.0), 1.0, 4),
+        ] {
+            assert_valid_grid(ProbeGrid::covering(min, max, spacing, cap), cap);
+        }
     }
 }

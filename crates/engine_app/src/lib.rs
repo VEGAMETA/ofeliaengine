@@ -138,8 +138,8 @@ pub use physics2d::{
     SensorEvent2d, SensorEvents2d,
 };
 pub use player::{
-    AppError, MAX_UI_CANVASES, Player, Presentation, SCOPE_GAME_WINDOW, SCOPE_MAIN_VIEW,
-    SCOPE_PREVIEWS, SCOPE_UI_OVERLAY, SceneInfo, Setup, UiLayer,
+    AppError, LightingStatus, MAX_UI_CANVASES, Player, Presentation, SCOPE_GAME_WINDOW,
+    SCOPE_MAIN_VIEW, SCOPE_PREVIEWS, SCOPE_UI_OVERLAY, SceneInfo, Setup, UiLayer,
 };
 /// Previews the player draws (ADR 0112): an asset's parts alone, read back.
 pub use previews::{
