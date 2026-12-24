@@ -247,3 +247,10 @@ defined; defined but unused (a warning). A non-zero exit code on errors, for bui
 - **We implement a subset of Fluent** (messages, terms, attributes, variables, selects, `NUMBER`,
   `DATETIME`; no custom functions at first); the dev guide says which.
 - **Luau** (item 9) calls the same lookup.
+
+## Editing Fluent source (2026-12-22)
+
+Use the existing Fluent parser to locate entries in the original source.
+Replace only the selected entry so comments and surrounding formatting survive.
+Check the catalog with the same compiler as the game. Keep edits in source
+control through ordinary FTL files and rebuild compiled packs separately.

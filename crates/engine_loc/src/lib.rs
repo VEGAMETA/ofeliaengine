@@ -27,6 +27,8 @@ mod compile;
 mod id;
 mod localizer;
 mod project;
+mod source;
+pub use source::{SourceEntry, source_entries};
 mod table;
 
 pub use args::{Args, Value};

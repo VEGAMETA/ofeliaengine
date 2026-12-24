@@ -1928,8 +1928,8 @@ Left in the core: recording on the job system.
   - **E14.4** Lighting and GI
   - **E14.5** Camera and post-processing
   - **E14.6** Video
-  - **E14.7** Localization
-  - **E14.8** Save games
+  - **E14.7** [Localization table](dev-guide/localization.md#editing-in-the-editor) implemented with Fluent diagnostics, language creation and undo.
+  - **E14.8** [Save inspector](dev-guide/saves.md#inspect-saves-without-loading-a-level) implemented with backups, field comparisons and an in-memory cloud test. Steamworks configuration remains game-specific.
   - **E14.9** Multiplayer and network simulation
   - **MT-12** Non-temporal stores and CPU cache pressure, immediately after E14. Compare ordinary copies with SSE2 and runtime-dispatched AVX2 streaming stores (16 KiB–64 MiB) for texture, mesh and software video uploads on the RTX 4060 Ti and Radeon 2-CU. Separate cached and write-combined mappings, include the issuing thread's fence cost and keep zstd output cached ([ADR 0057](adr/0057-texture-streaming.md)). Measure throughput, L2/L3 misses, frame and audio p99 and audio underruns under load. Adopt only where repeatable gains justify the change without regressions.
   - **Editor follow-ups** Project-wide Luau symbol rename and find-all-references, then show Play-mode changes in the scene tree.

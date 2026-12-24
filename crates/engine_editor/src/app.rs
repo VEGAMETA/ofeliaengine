@@ -208,6 +208,8 @@ const MESSAGE_SECONDS: f32 = 4.0;
 
 /// The bottom bar's Profiler tab (E6-5).
 const PROFILER_TAB: usize = 5;
+const SAVES_TAB: usize = 6;
+const LOC_TAB: usize = 7;
 /// The bottom tab of the script debugger's panel (ADR 0119 E9-1b-3).
 const DEBUGGER_TAB: usize = 2;
 /// The bottom bar's Audio tab: the mixer (E11-1).
@@ -566,6 +568,10 @@ pub fn editor<G: Game>(
         scene_id,
         player.assets().paths().clone(),
     )?;
+    editor.save_inspector.folder = player.save_folder().to_path_buf();
+    editor
+        .translations
+        .configure(&editor.root, settings.text.as_ref());
     // The panels are drawn in the frame's format at its white level: SDR, or HDR at
     // Windows' SDR white (ADR 0038); `output_changed` follows the display.
     let output = player.output();
@@ -1185,6 +1191,8 @@ struct CommandIds {
     history: CommandId,
     /// The profiler's panel (E6-5) opened or closed, and "Open in Tracy" (E14.1).
     profiler: CommandId,
+    save_inspector: CommandId,
+    translations: CommandId,
     open_tracy: CommandId,
     /// The mixer (E11-1): the Audio tab, a bus added to it, Play's changes taken back.
     mixer: CommandId,
@@ -1442,6 +1450,8 @@ fn commands() -> (Commands, CommandIds) {
         tasks: c.register("view.tasks", "View", "Tasks"),
         history: c.register("view.history", "View", "History"),
         profiler: c.register("view.profiler", "View", "Profiler"),
+        save_inspector: c.register("view.saves", "View", "Save Games and Cloud"),
+        translations: c.register("view.translations", "View", "Localization Table"),
         open_tracy: c.register("profiler.open_tracy", "Profiler", "Open in Tracy"),
         mixer: c.register("view.mixer", "View", "Audio Mixer"),
         add_bus: c.register("audio.add_bus", "Audio", "Add Bus"),
@@ -3924,6 +3934,8 @@ struct Editor {
     /// The frames for the profiler's panel (E6-5), and its text made with the frame: the
     /// header, the bars, the stages' and passes' rows.
     profile: crate::profile::Profile,
+    save_inspector: crate::data::Saves,
+    translations: crate::data::Localization,
     profiler_text: crate::profile::ProfilerText,
     /// The scene dock shows the History (E6-4) instead of the tree; its rows (name, the
     /// scene when another tab's, done, current), made with the frame.
@@ -5035,6 +5047,8 @@ impl Editor {
             history_shown: false,
             history_rows: Vec::new(),
             profile: crate::profile::Profile::default(),
+            save_inspector: crate::data::Saves::default(),
+            translations: crate::data::Localization::default(),
             profiler_text: crate::profile::ProfilerText::default(),
             pending_assets: AssetPaths::new(),
             history: {
@@ -5513,6 +5527,8 @@ impl Editor {
     /// The frame's editing (see [`Self::update`]).
     #[allow(clippy::too_many_lines)]
     fn update_frame(&mut self, world: &mut World) {
+        self.save_inspector.poll();
+        self.translations.poll();
         if let Some(page) = self.project_settings.as_mut().filter(|p| p.active) {
             page.poll();
             page.navigation.set_stats(&self.nav_stats);
@@ -7930,12 +7946,23 @@ impl Editor {
                 "Audio",
                 "Animation",
                 "Profiler",
+                "Saves",
+                if self.translations.dirty() {
+                    "Localization *"
+                } else {
+                    "Localization"
+                },
             ],
             active_bottom: self.bottom,
             output: output_view,
             tasks: (self.bottom == Some(1)).then_some(task_rows.as_slice()),
             history: self.history_shown.then_some(history_rows.as_slice()),
             profiler: profiler_view,
+            data: match self.bottom {
+                Some(SAVES_TAB) => Some(&self.save_inspector.panel),
+                Some(LOC_TAB) => Some(&self.translations.panel),
+                _ => None,
+            },
             mixer: mixer_view,
             animation: animation_view,
             debugger: debugger_view,
@@ -8638,10 +8665,43 @@ impl Editor {
                 AUDIO_TAB => self.run(world, self.ids.mixer),
                 ANIMATION_TAB => self.run(world, self.ids.animation),
                 PROFILER_TAB => self.run(world, self.ids.profiler),
+                SAVES_TAB => self.run(world, self.ids.save_inspector),
+                LOC_TAB => self.run(world, self.ids.translations),
                 _ => self.say(String::from(
                     "Only the Output, the Tasks, the Debugger, the Audio mixer and the Profiler \
                      are there yet (ADR 0107's phases)",
                 )),
+            }
+        }
+        if self.bottom == Some(LOC_TAB) {
+            if let Some(r) = response.data_search {
+                if r.cancelled {
+                    self.translations.panel.search("");
+                } else if r.changed || r.committed {
+                    self.translations.panel.search(self.ui.edited_text());
+                }
+            }
+            if let Some(r) = response.data_edit {
+                if r.cancelled {
+                    self.translations.act(crate::data::Action::Button(4));
+                } else if r.changed || r.committed {
+                    self.translations.changed(self.ui.edited_text());
+                }
+            }
+            if let Some(action) = response.data_action {
+                self.translations.act(action);
+            }
+        }
+        if self.bottom == Some(SAVES_TAB) {
+            if let Some(r) = response.data_search {
+                self.save_inspector.panel.search(if r.cancelled {
+                    ""
+                } else {
+                    self.ui.edited_text()
+                });
+            }
+            if let Some(action) = response.data_action {
+                self.save_inspector.act(action);
             }
         }
         if let Some(r) = response.output_filter {
@@ -21094,6 +21154,10 @@ impl Editor {
     fn run(&mut self, world: &mut World, id: CommandId) {
         self.commands.ran(id);
         let ids = self.ids;
+        if self.bottom == Some(LOC_TAB) && self.translations.dirty() && id == ids.save {
+            self.translations.act(crate::data::Action::Button(3));
+            return;
+        }
         if self.collider_trace.is_some() {
             if id == ids.delete || id == ids.trace_collider {
                 return;
@@ -21354,6 +21418,20 @@ impl Editor {
             };
         } else if id == ids.history {
             self.history_shown = !self.history_shown;
+        } else if id == ids.translations {
+            self.bottom = if self.bottom == Some(LOC_TAB) {
+                None
+            } else {
+                self.translations.open();
+                Some(LOC_TAB)
+            };
+        } else if id == ids.save_inspector {
+            self.bottom = if self.bottom == Some(SAVES_TAB) {
+                None
+            } else {
+                self.save_inspector.refresh();
+                Some(SAVES_TAB)
+            };
         } else if id == ids.profiler {
             self.bottom = if self.bottom == Some(PROFILER_TAB) {
                 None
@@ -30358,6 +30436,7 @@ impl Editor {
     /// Autosaves the unsaved changes now and waits until the session is on the disk:
     /// before Play and before a restart.
     fn save_session(&mut self, world: &mut World) {
+        self.translations.flush();
         self.keep_autosave(world, true);
         self.keep_script_autosaves(world, true);
         self.keep_material_autosaves(world, true);
@@ -30371,6 +30450,7 @@ impl Editor {
     /// Ends the session at a clean exit: the unsaved changes autosaved, every write on the
     /// disk, the lock released.
     fn end_session(&mut self, world: &mut World) {
+        self.translations.flush();
         if self.session.is_none() {
             return;
         }
@@ -49268,6 +49348,32 @@ return Coin
         assert_eq!(ed.scripts[0].found, []);
         assert!(texts(&ed, "1 error").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_commands_open_the_docks_and_exit_finishes_a_translation_write() {
+        let dir = project("data-docks");
+        let (mut world, mut ed) = start(&dir);
+        ed.save_inspector.folder = dir.join("saves");
+        ed.translations.configure(&dir, None);
+        ed.run(&mut world, ed.ids.save_inspector);
+        ed.update(&mut world);
+        assert_eq!(ed.bottom, Some(SAVES_TAB));
+        assert!(!texts(&ed, "Pin baseline").is_empty());
+        ed.run(&mut world, ed.ids.translations);
+        ed.translations.flush();
+        ed.update(&mut world);
+        assert_eq!(ed.bottom, Some(LOC_TAB));
+        assert!(!texts(&ed, "Add locale").is_empty());
+        ed.translations.act(crate::data::Action::Button(1));
+        ed.translations.changed("play = Play");
+        ed.run(&mut world, ed.ids.save);
+        ed.end_session(&mut world);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("loc/en/messages.ftl")).unwrap(),
+            "play = Play\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

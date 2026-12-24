@@ -147,12 +147,84 @@ world.spawn((Timer::repeating(0.5), Tween::new("Transform.translation", &[0.0, 0
 ## Where they go
 
 - **`Saved Games\<studio>\<title>`,** Windows' folder for saves. Set the studio with
-  `settings.saves.studio`; Steam Cloud syncs this folder.
+  `settings.saves.studio`. Steam synchronization requires Steamworks setup.
 - **A file per slot.** A save is written to a temporary file and swapped in, and the
   previous one is kept as `.bak`. If the power goes off mid-save, the last good save
   still loads.
 - **A checksum detects a damaged file.** By default nothing more stops a player editing
   saves, as in most single-player games. Signing or encryption is coming as a setting.
+
+## Inspect saves without loading a level
+
+Open **Saves** in the bottom dock or find **View → Save Games and Cloud** in
+the command palette. The panel uses the running player's save folder, including a
+custom `settings.saves.folder`. **Refresh** scans the folder again. A damaged slot
+reports its own error. Select its `.save.bak` entry to inspect the previous copy.
+The panel never swaps or applies files.
+
+Select a section or component to fold its children. Filter by field, id or value
+to reveal matches even inside a closed section. Select a row for its full path.
+**Pin baseline** keeps the decoded snapshot. Select another slot or a newer
+version of the same slot to see both saved values. **Clear comparison** returns
+to the selected save. Matching uses section names, stable entity ids and field
+paths. Local `~N` ids are specific to their file and appear separately. A type
+version warning calls for a migration check. An unlinked game or script type can
+be valid in the game. The inspector flags explicit missing entity references.
+Successful inspection does not prove that every value will fit the running game.
+
+### What should survive a load?
+
+For a heat shader driven by another object, give the heat source a stable
+`SceneId`. Store the accumulated heat and phase in a reflected component or
+Luau props, and keep the entity reference on the consumer. Rebind the material
+from the restored values in `Game::after_load` before presenting a frame. A Luau
+`on_load` runs on the next tick. Check that the source still exists and define a
+fallback if it was destroyed. Save an explicit phase instead of deriving it from
+time since the process started. For non-ECS state use the named hooks above.
+GPU textures, history and arbitrary shader buffers have no automatic snapshot.
+A simulation that needs exact continuity must retain sufficient CPU state to
+reconstruct it. A cosmetic effect can restart or warm up.
+
+For music, inspect `AudioSource.position` (seconds), `playing` and
+`restart_on_load`. An ordinary looping source resumes its position by default.
+Set `restart_on_load` to restart it. The playback position does not capture an
+effect's internal buffers or a live hardware voice.
+
+## User files and cloud testing
+
+Resolve a game-relative name in Rust with
+`engine_save::user_path(player.save_folder(), "user://profiles/one.json")`.
+The root maps to the existing save directory. Use forward slashes. Invalid paths
+return `None`. This is a lexical path helper for trusted game code. It does not
+grant scripts filesystem access or resolve filesystem links. Windows remains the
+supported host. A future host can supply a different root for the same names.
+Use `slot_path` for actual save slots, which handles filename normalization.
+
+1. In **Saves → Steam preview** check the root, subdirectory, files and total
+   bytes. **Test sync** copies missing `*.save` files to a 64 MiB in-memory
+   replica and checks the bytes after reading them back. No account is needed.
+   Backups, temporary files and input settings stay out.
+2. Save over a slot during Play. Run **Test sync** again. Different versions
+   produce a conflict. Click the row to inspect the memory copy, pin it and
+   select the disk slot to compare. Missing local files remain in memory.
+   **Reset test** forgets the test copy. Closing the editor loses it too.
+3. For real [Steam Auto-Cloud](https://partner.steamgames.com/doc/features/cloud),
+   configure the game's AppID in Steamworks. Set byte and file quotas. For the
+   default folder use `WinSavedGames`, the subdirectory displayed by the editor,
+   `*.save`, and recursion off. Map a custom directory to the appropriate root.
+   For shared PCs put each account in its own folder and match it with
+   `{64BitSteamID}` in Steamworks. The default game folder is shared by the
+   Windows user. The engine does not look up a Steam ID. For future OS ports
+   configure the cross-platform root and its overrides in Steamworks.
+4. Use a developer-only configuration and a disposable test slot. Exit the game,
+   wait for Steam to synchronize, and verify on a second PC with the same account.
+   Valve documents `testappcloudpaths <AppId>` and resetting it to `0` for
+   developer-only testing. The editor cannot confirm server-side settings.
+
+An application using its own provider can implement `engine_save::cloud::Replica`
+and call `cloud::sync` on a worker. It supports listing, reading and conditional
+creation. The host chooses the account and decides conflicts explicitly. Avoid
+running two synchronizers on the same files.
 
 ## Not there yet
 

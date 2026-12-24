@@ -2566,3 +2566,12 @@ workflow (Codex decisions 1A + 2A + 3A, also recorded in ADR 0003).
       tabs (`0.165 ms/frame`, `+35 µs/frame`).
     - Radeon 2-CU: **0 allocs** closed (`1.228 ms/frame`), **0 allocs** open across all 5
       tabs (`0.699 ms/frame`, smaller 3D viewport while the bottom dock is open).
+
+## E14.8 and E14.7 data panels (2026-12-22)
+
+Keep both tools in the bottom dock with a shared filter, paged list and detail
+view. File work runs on demand outside the UI thread. Saves are read-only,
+including backups. Pinning a decoded snapshot lets developers compare slots
+even if a game overwrites one. The cloud test uses an in-memory replica and
+requires no account. Translation edits use source files, with separate undo
+history and a check for external edits. See the [editor comparisons](../research/ux/save-inspector-and-translation-table.md).

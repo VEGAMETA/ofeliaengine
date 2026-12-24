@@ -31,6 +31,9 @@
 //! ```
 
 mod apply;
+pub mod cloud;
+mod user;
+pub use user::user_path;
 mod body;
 mod capture;
 mod file;
@@ -44,8 +47,8 @@ pub use body::LoadedSave;
 pub use capture::{CaptureOptions, SaveImage, Transient, anonymous_entities, capture};
 pub use engine_scene::SceneId;
 pub use file::{
-    Encoding, SaveHeader, SlotInfo, WriteStats, decode, encode, list_slots, read_header, read_save,
-    slot_path, text_file, write_save,
+    Encoding, SaveHeader, SlotInfo, WriteStats, decode, encode, inspect, list_slots, read_header,
+    read_save, slot_path, text_file, write_save,
 };
 pub use text::dump;
 
