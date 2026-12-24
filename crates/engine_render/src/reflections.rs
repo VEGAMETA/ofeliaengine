@@ -1753,6 +1753,45 @@ impl ReflectionPasses {
         ssr
     }
 
+    /// Declares a view's reflection passes for [`crate::lighting_debug::LightingDebugMode::Reflections`]:
+    /// runs SSR when active, then overwrites `inputs.color` with pure specular reflections
+    /// (`weight * reflection`: SSR over reflection probes over sky environment).
+    pub(crate) fn add_debug_view_passes<'g>(
+        &'g self,
+        fg: &mut FrameGraph<'g>,
+        bindless: &'g Bindless,
+        prepared: &Prepared<'g>,
+        inputs: &ViewInputs,
+        debug: &'g crate::lighting_debug::LightingDebugPipelines,
+    ) -> Option<Texture> {
+        engine_profiler::zone!("render::reflections::add_debug_view_passes");
+        let ssr = prepared
+            .ssr
+            .map(|state| self.add_ssr_passes(fg, bindless, prepared, inputs, state));
+        let probes = inputs.probes.filter(|_| prepared.probes > 0);
+        let mut flags = crate::lighting_debug::REFLECT_FLAG_ENV;
+        if probes.is_some() {
+            flags |= crate::lighting_debug::REFLECT_FLAG_PROBES;
+        }
+        if ssr.is_some() {
+            flags |= crate::lighting_debug::REFLECT_FLAG_SSR;
+        }
+        debug.add_reflections_pass(
+            fg,
+            bindless,
+            prepared.address,
+            inputs.color,
+            inputs.depth,
+            inputs.normal_roughness,
+            inputs.weight,
+            Some(inputs.environment.prefiltered),
+            probes.map(|t| t.array),
+            ssr,
+            flags,
+        );
+        ssr
+    }
+
     /// Screen-space reflections' passes: the nearest-depth pyramid, the trace, the spatial
     /// and temporal filters. Returns this frame's result (its history).
     #[allow(clippy::too_many_lines)]

@@ -59,6 +59,7 @@ pub mod gpu_scene;
 pub mod grading;
 pub mod graph;
 pub mod hiz;
+pub mod lighting_debug;
 pub mod lights;
 pub mod local_shadows;
 pub mod material;

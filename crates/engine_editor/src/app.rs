@@ -1365,7 +1365,7 @@ struct CommandIds {
     /// The prefab of the selection's instance opened in a tab (E5-5b).
     open_prefab: CommandId,
     /// The view's modes (ADR 0116), in `ViewMode::ALL`'s order.
-    view_modes: [CommandId; 4],
+    view_modes: [CommandId; 9],
     /// Components and scripts for the selection (E7-4a): Add Component…, Attach Script…,
     /// New Script….
     add_component: CommandId,
@@ -1660,6 +1660,11 @@ fn commands() -> (Commands, CommandIds) {
             c.register("view.unlit", "View", "Unlit"),
             c.register("view.wireframe", "View", "Wireframe"),
             c.register("view.lit_wireframe", "View", "Lit + Wireframe"),
+            c.register("view.direct_lighting", "View", "Direct Lighting"),
+            c.register("view.indirect_gi", "View", "Indirect GI"),
+            c.register("view.reflections", "View", "Reflections"),
+            c.register("view.lighting_gi_probes", "View", "Lighting: GI Probes"),
+            c.register("view.probe_status", "View", "Probe Status"),
         ],
         add_component: c.register("scene.add_component", "Scene", "Add Component…"),
         attach_script: c.register("scene.attach_script", "Scene", "Attach Script…"),
@@ -2870,7 +2875,7 @@ fn in_proportion(start: [f64; 4], mut values: [f64; 4], part: usize) -> [f64; 4]
     values
 }
 
-/// How the viewport shades the scene (ADR 0116): Godot's Display menu, Unreal's view modes.
+/// How the viewport shades the scene (ADR 0116, E14.4): Godot's Display menu, Unreal's view modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ViewMode {
     /// As the game shows it.
@@ -2882,11 +2887,31 @@ enum ViewMode {
     Wireframe,
     /// The lit scene with the edges in front.
     LitWireframe,
+    /// Direct sun and local lights only (no indirect GI, sky ambient/IBL, or reflections).
+    DirectLighting,
+    /// Pure probe GI diffuse irradiance separated from sky fallback.
+    IndirectGi,
+    /// Specular reflections (SSR over reflection probes over sky environment).
+    Reflections,
+    /// Lit scene with GPU probe spheres colored by the live irradiance atlas.
+    GiProbes,
+    /// Lit scene with GPU probe spheres colored by active/relocated/disabled state.
+    ProbeStatus,
 }
 
 impl ViewMode {
     /// In the menu's order.
-    const ALL: [Self; 4] = [Self::Lit, Self::Unlit, Self::Wireframe, Self::LitWireframe];
+    const ALL: [Self; 9] = [
+        Self::Lit,
+        Self::Unlit,
+        Self::Wireframe,
+        Self::LitWireframe,
+        Self::DirectLighting,
+        Self::IndirectGi,
+        Self::Reflections,
+        Self::GiProbes,
+        Self::ProbeStatus,
+    ];
 
     /// What its chip and its menu read.
     fn label(self) -> &'static str {
@@ -2895,6 +2920,11 @@ impl ViewMode {
             Self::Unlit => "Unlit",
             Self::Wireframe => "Wireframe",
             Self::LitWireframe => "Lit + Wireframe",
+            Self::DirectLighting => "Direct Lighting",
+            Self::IndirectGi => "Indirect GI",
+            Self::Reflections => "Reflections",
+            Self::GiProbes => "GI Probes",
+            Self::ProbeStatus => "Probe Status",
         }
     }
 
@@ -2905,11 +2935,30 @@ impl ViewMode {
             Self::Unlit => "unlit",
             Self::Wireframe => "wireframe",
             Self::LitWireframe => "lit_wireframe",
+            Self::DirectLighting => "direct_lighting",
+            Self::IndirectGi => "indirect_gi",
+            Self::Reflections => "reflections",
+            Self::GiProbes => "gi_probes",
+            Self::ProbeStatus => "probe_status",
         }
     }
 
     fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.name() == name)
+    }
+
+    /// GPU lighting diagnostic mode applied to the main viewport.
+    fn lighting_debug(self) -> engine_app::LightingDebugMode {
+        match self {
+            Self::DirectLighting => engine_app::LightingDebugMode::DirectLighting,
+            Self::IndirectGi => engine_app::LightingDebugMode::IndirectGi,
+            Self::Reflections => engine_app::LightingDebugMode::Reflections,
+            Self::GiProbes => engine_app::LightingDebugMode::GiProbes,
+            Self::ProbeStatus => engine_app::LightingDebugMode::ProbeStatus,
+            Self::Lit | Self::Unlit | Self::Wireframe | Self::LitWireframe => {
+                engine_app::LightingDebugMode::Lit
+            }
+        }
     }
 }
 
@@ -32460,6 +32509,12 @@ impl<G> EditorGame<G> {
             }
         }
         shared.lighting_status = player.lighting_status();
+        let lighting_debug = if shared.game_view() {
+            engine_app::LightingDebugMode::Lit
+        } else {
+            shared.view_mode.lighting_debug()
+        };
+        player.set_lighting_debug(lighting_debug);
         if !shared.pending_assets.is_empty() {
             player.assets_mut().add_paths(&shared.pending_assets);
             shared.pending_assets = AssetPaths::new();
@@ -33594,6 +33649,11 @@ impl<G> EditorGame<G> {
     /// Latest live lighting status reported by `Player::lighting_status` (for tests).
     pub fn lighting_status(&self) -> LightingStatus {
         self.shared.borrow().lighting_status
+    }
+
+    /// Active GPU lighting diagnostic mode selected in the editor viewport (for tests).
+    pub fn lighting_debug_mode(&self) -> engine_app::LightingDebugMode {
+        self.shared.borrow().view_mode.lighting_debug()
     }
 
     /// Number of GI probe grid marker segments currently staged for the 3D overlay (for tests).

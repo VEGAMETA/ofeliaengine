@@ -136,15 +136,58 @@ fn editor_lighting_tools_refresh_probes_gi_and_survive_play_stop() {
     }
     step(&mut player, &mut game, &mut overlay);
 
-    // Play / Stop round-trip preserves lighting components and runtime state.
+    // Switch through all 5 GPU lighting diagnostic modes in Edit mode and verify Player tracks them.
+    for (cmd, expected) in [
+        (
+            "view.direct_lighting",
+            engine_app::LightingDebugMode::DirectLighting,
+        ),
+        (
+            "view.indirect_gi",
+            engine_app::LightingDebugMode::IndirectGi,
+        ),
+        (
+            "view.reflections",
+            engine_app::LightingDebugMode::Reflections,
+        ),
+        (
+            "view.lighting_gi_probes",
+            engine_app::LightingDebugMode::GiProbes,
+        ),
+        (
+            "view.probe_status",
+            engine_app::LightingDebugMode::ProbeStatus,
+        ),
+    ] {
+        assert!(game.run_command(player.world_mut(), cmd), "command {cmd}");
+        step(&mut player, &mut game, &mut overlay);
+        assert_eq!(game.lighting_debug_mode(), expected);
+        assert_eq!(player.lighting_debug(), expected);
+    }
+
+    // Play / Stop round-trip forces Lit during Play and restores the editor debug mode on Stop,
+    // while preserving lighting components and runtime state.
     assert!(game.run_command(player.world_mut(), "play.play"));
     for _ in 0..4 {
         step(&mut player, &mut game, &mut overlay);
     }
+    assert_eq!(
+        player.lighting_debug(),
+        engine_app::LightingDebugMode::Lit,
+        "Play mode must render Lit even when editor debug mode is active"
+    );
     assert!(game.run_command(player.world_mut(), "play.stop"));
     for _ in 0..4 {
         step(&mut player, &mut game, &mut overlay);
     }
+    assert_eq!(
+        player.lighting_debug(),
+        engine_app::LightingDebugMode::ProbeStatus,
+        "Stop must restore the editor's active lighting debug mode"
+    );
+    assert!(game.run_command(player.world_mut(), "view.lit"));
+    step(&mut player, &mut game, &mut overlay);
+    assert_eq!(player.lighting_debug(), engine_app::LightingDebugMode::Lit);
     let probe_after = engine_scene::find_named(player.world_mut(), "Room Probe").unwrap();
     let gi_after = engine_scene::find_named(player.world_mut(), "Level GI").unwrap();
     assert!(

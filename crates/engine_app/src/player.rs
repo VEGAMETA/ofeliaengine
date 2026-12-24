@@ -636,6 +636,8 @@ pub struct Player {
     gi_remake: bool,
     /// The volume has converged since it was made: the probes were captured again.
     gi_converged: bool,
+    /// Per-viewport GPU lighting diagnostic mode for the main view (default: `Lit`).
+    lighting_debug: engine_render::lighting_debug::LightingDebugMode,
     /// The pack's textures hold their tails: from now on probes capture and the volume's
     /// rays trace the scene's materials (before, unloaded textures would read as white).
     scene_ready: bool,
@@ -1349,6 +1351,7 @@ impl Player {
             gi_settings,
             gi_remake: false,
             gi_converged: false,
+            lighting_debug: engine_render::lighting_debug::LightingDebugMode::Lit,
             scene_ready: false,
             scene_settled: false,
             present_format: present,
@@ -2965,6 +2968,17 @@ impl Player {
         true
     }
 
+    /// Sets the GPU lighting diagnostic mode for the main viewport (default:
+    /// [`engine_render::lighting_debug::LightingDebugMode::Lit`]).
+    pub fn set_lighting_debug(&mut self, mode: engine_render::lighting_debug::LightingDebugMode) {
+        self.lighting_debug = mode;
+    }
+
+    /// Current GPU lighting diagnostic mode of the main viewport.
+    pub fn lighting_debug(&self) -> engine_render::lighting_debug::LightingDebugMode {
+        self.lighting_debug
+    }
+
     /// Live read-only lighting status (allocation-free): ray query capability, GI grid,
     /// convergence and VRAM usage, and reflection probe slot occupancy.
     pub fn lighting_status(&self) -> LightingStatus {
@@ -4325,6 +4339,7 @@ impl Player {
         if self.dlss.is_some() {
             view_settings.frame_generation = FrameGeneration::Dlss;
         }
+        view_settings.lighting_debug = self.lighting_debug;
         marker(
             &mut self.latency,
             &self.swapchain,

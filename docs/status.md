@@ -1925,7 +1925,7 @@ Left in the core: recording on the job system.
   - **E14.2** Navigation tools (merged in `#554`)
   - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(integration of PRs `#556`–`#563`, `#565`. `#556` MT-1 baseline, `#557` MT-2 registered main + `P − 1` pool, `#558` MT-3/MT-4 locality & ETW audio audit, `#559` MT-6 Jolt on `Player::jobs`, `#560`+`#561` MT-5 `SharedNavMesh`/`NavQueryPool`/`NavPathQueue` + Luau `path_batch`/`request_path`/`poll_path`/`cancel_path`, `#562` MT-7/8/9 render/audio/ECS audit, `#563` MT-10 unified `clamp(P/2, 1, 4)` background CPU pool, `#565` MT-11 2/4/6/8C scaling simulation & 10-minute soak)*
   - **E14.3** Physics joints and constraints *(open PRs `#567`–`#573`, awaiting coordinator review/merge)*
-  - **E14.4** Lighting and GI *(Codex `1C + 2A + 3A`: PR 1 authoring tools, `Player` lighting API & `ProbeGrid::covering` overflow fix implemented; PR 2 per-viewport GPU lighting debug modes next)*
+  - **E14.4** Lighting and GI *(Codex `1C + 2A + 3A`: PR 1 #574 authoring tools, `Player` lighting API & `ProbeGrid::covering` overflow fix; PR 2 per-viewport GPU lighting debug modes — `Lit`, `DirectLighting`, `IndirectGi`, `Reflections`, `GiProbes`, `ProbeStatus` — implemented and verified on RTX 4060 Ti & Radeon 2-CU, pending review/merge)*
   - **E14.5** Camera and post-processing
   - **E14.6** Video
   - **E14.7** [Localization table](dev-guide/localization.md#editing-in-the-editor) implemented with Fluent diagnostics, language creation and undo.

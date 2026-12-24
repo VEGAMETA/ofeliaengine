@@ -285,16 +285,16 @@ pub enum GiSky {
 /// `GiVolume` in `gi.slang` (96 bytes).
 #[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
-struct GiVolumeData {
-    origin: [f32; 4],
-    spacing: [f32; 4],
-    inv_spacing: [f32; 4],
-    counts: [u32; 4],
-    atlas: [f32; 4],
-    irradiance: u32,
-    moments: u32,
-    sampler: u32,
-    view_bias: f32,
+pub(crate) struct GiVolumeData {
+    pub(crate) origin: [f32; 4],
+    pub(crate) spacing: [f32; 4],
+    pub(crate) inv_spacing: [f32; 4],
+    pub(crate) counts: [u32; 4],
+    pub(crate) atlas: [f32; 4],
+    pub(crate) irradiance: u32,
+    pub(crate) moments: u32,
+    pub(crate) sampler: u32,
+    pub(crate) view_bias: f32,
 }
 
 /// `TraceFrame` in `gi.slang` (272 bytes).
@@ -727,7 +727,7 @@ impl ProbeGi {
         frame
     }
 
-    fn volume_data(&self) -> GiVolumeData {
+    pub(crate) fn volume_data(&self) -> GiVolumeData {
         let g = &self.grid;
         let smallest = g.spacing.min_element();
         let reach = 1.5 * g.spacing.length();
@@ -807,6 +807,16 @@ impl<'g> GiFrame<'g> {
     /// Pixels per resolved sample along each axis ([`GiSettings::resolve_scale`]).
     pub fn resolve_scale(&self) -> u32 {
         self.gi.settings.resolve_scale
+    }
+
+    /// Packed volume description for GPU shaders.
+    pub(crate) fn volume_data(&self) -> GiVolumeData {
+        self.gi.volume_data()
+    }
+
+    /// Total number of probes in the volume grid.
+    pub(crate) fn probe_count(&self) -> u32 {
+        self.gi.grid.probe_count()
     }
 
     /// Declares this frame's updates: while the volume converges, rays from every probe
