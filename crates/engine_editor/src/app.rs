@@ -100,7 +100,7 @@ use engine_app::{
     OverlayPass, Player, PlayerSettings, PostAutoExposure, PostBloom, PostDof, PostGrading,
     PostProcess, PostViewportOverrides, ReverbZone, Setup, ToneCurveOverride, Window, builtin,
 };
-use engine_core::math::{Affine3A, Quat, Vec2, Vec3, Vec4, look_at, vulkan_orthographic};
+use engine_core::math::{Affine3A, Mat3, Quat, Vec2, Vec3, Vec4, look_at, vulkan_orthographic};
 use engine_ecs::{ComponentId, Entity, GlobalTransform, QueryState, Transform, World};
 use engine_frame::{Antialiasing, Msaa, PostAntialiasing, SmaaQuality, Upscale, UpscalerKind};
 use engine_input::Key;
@@ -130,7 +130,11 @@ use std::time::{Duration, Instant};
 type Error = Box<dyn std::error::Error>;
 
 type GlobalPostQuery = QueryState<
-    (Entity, Option<&'static engine_runtime::Inactive>),
+    (
+        Entity,
+        &'static PostProcess,
+        Option<&'static engine_runtime::Inactive>,
+    ),
     (engine_ecs::With<PostProcess>, engine_ecs::Without<Camera>),
 >;
 
@@ -240,6 +244,138 @@ enum PostResetKind {
     AscCdl,
     ChannelMixer,
     AllGrading,
+}
+
+/// How the main viewport previews a scene [`Camera`] entity (E14.5 PR 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CameraPreviewMode {
+    /// Read-only preview: viewport navigation is locked so the camera cannot be bumped.
+    LookThrough,
+    /// Interactive flight/look directly editing the camera's local [`Transform`] (respecting
+    /// parent transforms) with single-gesture Undo merging.
+    Pilot,
+}
+
+/// Active Look Through / Pilot Camera state (E14.5 PR 2).
+#[derive(Debug, Clone, Copy)]
+struct CameraPreview {
+    target: Entity,
+    mode: CameraPreviewMode,
+    /// Free editor orbit camera saved on entry and restored on exit.
+    saved_orbit: OrbitCamera,
+    /// Undo merge key for the current continuous pilot movement (`None` while idle).
+    pilot_merge: Option<u64>,
+    /// Last world pose written by Pilot so external changes (Undo/Redo/Inspector) resync orbit.
+    last_pose: Option<(Vec3, Quat)>,
+}
+
+/// Active Pick Focus Distance state (E14.5 PR 2).
+#[derive(Debug, Clone, Copy)]
+struct FocusPick {
+    /// Entity whose [`PostProcess::depth_of_field`] receives the picked plane distance.
+    target: Entity,
+    /// Scene camera entity defining the focus plane (`None` falls back to editor camera).
+    camera: Option<Entity>,
+}
+
+/// Target aspect ratio of a scene camera: its explicit reference resolution when set, else 16:9.
+fn camera_aspect(camera: &Camera) -> f32 {
+    camera
+        .reference_size()
+        .map_or(16.0 / 9.0, |(w, h)| w as f32 / h.max(1) as f32)
+}
+
+/// Fits a rectangle of `aspect` (`width / height`) centered inside physical pixel `rect`.
+fn fit_aspect_rect(rect: [u32; 4], aspect: f32) -> [f32; 4] {
+    let x = rect[0] as f32;
+    let y = rect[1] as f32;
+    let w = rect[2].max(1) as f32;
+    let h = rect[3].max(1) as f32;
+    let view_aspect = w / h;
+    let target = aspect.max(0.05);
+    if view_aspect > target {
+        let gw = (h * target).min(w);
+        let pad = (w - gw) * 0.5;
+        [x + pad, y, x + pad + gw, y + h]
+    } else {
+        let gh = (w / target).min(h);
+        let pad = (h - gh) * 0.5;
+        [x, y + pad, x + w, y + pad + gh]
+    }
+}
+
+/// Orthonormal world rotation extracted from an [`Affine3A`].
+fn affine_rotation(a: &Affine3A) -> Quat {
+    let m = a.matrix3;
+    let right = Vec3::from(m.x_axis).try_normalize().unwrap_or(Vec3::X);
+    let up = Vec3::from(m.y_axis).try_normalize().unwrap_or(Vec3::Y);
+    let back = Vec3::from(m.z_axis).try_normalize().unwrap_or(Vec3::Z);
+    let forward = (-back).try_normalize().unwrap_or(-Vec3::Z);
+    let ortho_right = forward.cross(up).try_normalize().unwrap_or(right);
+    let ortho_up = ortho_right.cross(forward).normalize_or_zero();
+    Quat::from_mat3(&Mat3::from_cols(ortho_right, ortho_up, -forward)).normalize()
+}
+
+/// Fresh world `(position, rotation)` of `e` walking its parent [`Transform`] chain.
+fn world_pose_of(world: &World, e: Entity) -> (Vec3, Quat) {
+    let a = world_affine(world, e);
+    (Vec3::from(a.translation), affine_rotation(&a))
+}
+
+/// Writes desired world `(world_pos, world_rot)` into `e`'s local [`Transform`], preserving
+/// local `scale` and respecting any parent hierarchy.
+fn write_world_pose_to_local(world: &mut World, e: Entity, world_pos: Vec3, world_rot: Quat) {
+    let (local_pos, local_rot) = if let Some(parent) = world.parent(e) {
+        let parent_affine = world_affine(world, parent);
+        let parent_rot = affine_rotation(&parent_affine);
+        (
+            parent_affine.inverse().transform_point3(world_pos),
+            (parent_rot.conjugate() * world_rot).normalize(),
+        )
+    } else {
+        (world_pos, world_rot.normalize())
+    };
+    if let Some(t) = world.get_mut::<Transform>(e) {
+        t.translation = local_pos;
+        t.rotation = local_rot;
+    }
+}
+
+/// Builds an [`OrbitCamera`] positioned at `eye` looking along `rot * -Z`.
+fn orbit_from_world_pose(eye: Vec3, rot: Quat, cam: &Camera) -> OrbitCamera {
+    let forward = (rot * (-Vec3::Z)).try_normalize().unwrap_or(-Vec3::Z);
+    let distance = 4.0;
+    if cam.is_orthographic() {
+        return OrbitCamera {
+            target: Vec3::new(eye.x, eye.y, eye.z - distance),
+            yaw: 0.0,
+            pitch: 0.0,
+            distance,
+            fov_y: cam.fov_y.clamp(0.087_266_5, 2.617_994),
+            near: cam.near,
+            far: cam.far,
+            flat: Some(cam.height.max(0.1)),
+        };
+    }
+    let back = -forward;
+    let pitch = back.y.clamp(-0.9998, 0.9998).asin();
+    let yaw = back.x.atan2(back.z);
+    OrbitCamera {
+        target: eye + forward * distance,
+        yaw,
+        pitch,
+        distance,
+        fov_y: cam.fov_y.clamp(0.087_266_5, 2.617_994),
+        near: cam.near,
+        far: cam.far,
+        flat: None,
+    }
+}
+
+/// Plane distance from a camera at `camera_position` looking along unit `camera_forward` to
+/// `hit_position` (E14.5 Codex 3A: never Euclidean distance, which overestimates off-axis hits).
+fn focus_plane_distance(camera_position: Vec3, camera_forward: Vec3, hit_position: Vec3) -> f32 {
+    (hit_position - camera_position).dot(camera_forward)
 }
 
 /// The first of the add menu's brushes (tests add one).
@@ -1467,6 +1603,12 @@ struct CommandIds {
     post_reset_cdl: CommandId,
     post_reset_channel_mixer: CommandId,
     post_reset_grading: CommandId,
+    /// Camera preview, piloting, alignment, and focus distance picker (E14.5 PR 2).
+    camera_look_through: CommandId,
+    camera_pilot: CommandId,
+    camera_exit_preview: CommandId,
+    camera_align_to_view: CommandId,
+    camera_pick_focus: CommandId,
     /// The blockout's colliders over the viewport (ADR 0110 E2b-4).
     colliders: CommandId,
     /// Every character's skeleton over the viewport, not only the selected ones' (ADR
@@ -1825,6 +1967,19 @@ fn commands() -> (Commands, CommandIds) {
             "Reset Channel Mixer",
         ),
         post_reset_grading: c.register("post.reset_grading", "Post-Process", "Reset Color Grading"),
+        camera_look_through: c.register(
+            "camera.look_through",
+            "Camera",
+            "Look Through Selected Camera",
+        ),
+        camera_pilot: c.register("camera.pilot", "Camera", "Pilot Selected Camera"),
+        camera_exit_preview: c.register("camera.exit_preview", "Camera", "Exit Camera View"),
+        camera_align_to_view: c.register(
+            "camera.align_to_view",
+            "Camera",
+            "Align Selected Camera to View",
+        ),
+        camera_pick_focus: c.register("camera.pick_focus", "Camera", "Pick Focus Distance"),
         colliders: c.register("view.colliders", "View", "Colliders"),
         skeletons: c.register("view.skeletons", "View", "Skeletons"),
         anim_states: c.register("view.anim_states", "View", "Animation States"),
@@ -3173,6 +3328,8 @@ enum Reach {
     Light,
     /// A camera's pyramid.
     Camera,
+    /// A camera's Depth of Field focus plane (E14.5 PR 2).
+    CameraFocus,
     /// A sound's full volume, up to its `min_distance`.
     Sound,
     /// Where a sound fades out, at its `max_distance`.
@@ -3191,6 +3348,7 @@ impl Reach {
         match self {
             Reach::Light => Vec4::new(1.0, 0.85, 0.45, 0.8),
             Reach::Camera => Vec4::new(0.55, 0.75, 1.0, 0.8),
+            Reach::CameraFocus => Vec4::new(0.35, 1.0, 0.85, 0.9),
             Reach::Sound => Vec4::new(0.45, 0.95, 0.75, 0.85),
             Reach::SoundFar => Vec4::new(0.45, 0.95, 0.75, 0.4),
             Reach::Range => Vec4::new(0.45, 0.95, 0.75, 0.22),
@@ -3944,6 +4102,18 @@ struct Editor {
     post_section: Option<usize>,
     post_has_warning: bool,
     post_warning_text: String,
+    /// Active Look Through / Pilot Camera preview state (E14.5 PR 2).
+    camera_preview: Option<CameraPreview>,
+    /// Bumps the editor camera's cut generation on the next frame to reset temporal history.
+    camera_cut_pending: bool,
+    /// Active interactive Pick Focus Distance mode (E14.5 PR 2).
+    focus_pick: Option<FocusPick>,
+    /// Pre-allocated viewport banner text for Look Through / Pilot / Focus Pick (zero alloc).
+    camera_banner: String,
+    /// Fitted game-frame aspect-ratio rectangle `[x0, y0, x1, y1]` in physical pixels while
+    /// previewing a camera, plus whether piloting is active.
+    camera_guide_rect: Option<[f32; 4]>,
+    camera_guide_piloting: bool,
     /// The parameter typed into, and the one dragged with its value at the press.
     live_typing: Option<usize>,
     live_drag: Option<(usize, f32, bool)>,
@@ -4449,6 +4619,8 @@ struct Editor {
     color_vision_severity: f32,
     /// Number of active global `PostProcess` entities (without `Camera`) in the current scene.
     global_post_process_count: u32,
+    /// Focus distance inherited from the winning active global `PostProcess` (when DoF is `Override`).
+    global_post_dof: Option<f32>,
     /// Cached zero-alloc query for active global `PostProcess` entities.
     global_post_query: Option<GlobalPostQuery>,
     view_icons: Vec<ViewIcon>,
@@ -5149,6 +5321,12 @@ impl Editor {
             post_section: None,
             post_has_warning: false,
             post_warning_text: String::with_capacity(96),
+            camera_preview: None,
+            camera_cut_pending: false,
+            focus_pick: None,
+            camera_banner: String::with_capacity(96),
+            camera_guide_rect: None,
+            camera_guide_piloting: false,
             live_typing: None,
             live_drag: None,
             live_holds: Vec::new(),
@@ -5427,6 +5605,7 @@ impl Editor {
             color_vision_sim: None,
             color_vision_severity: 1.0,
             global_post_process_count: 0,
+            global_post_dof: None,
             global_post_query: None,
             view_icons: Vec::new(),
             icon_hover: None,
@@ -5772,6 +5951,15 @@ impl Editor {
         let game_view = self.game_view();
         if game_view && let Some(camera) = self.camera.take() {
             world.despawn(camera);
+            if self.camera_preview.is_some() {
+                self.camera_cut_pending = true;
+            }
+        }
+        // Exit camera preview cleanly if the previewed camera entity was deleted or lost Camera.
+        if let Some(preview) = self.camera_preview
+            && world.get::<Camera>(preview.target).is_none()
+        {
+            self.exit_camera_preview();
         }
         let camera = (!game_view).then(|| self.camera(world));
         self.sync_game_mouse(world);
@@ -5802,6 +5990,10 @@ impl Editor {
         // Interactive Navigation Test Path tool (E14.2): clicks & handle drags before picking.
         if self.nav_test.active && !self.game_view() {
             self.nav_test_frame();
+        }
+        // Interactive Pick Focus Distance tool (E14.5 PR 2): surface pick -> plane distance.
+        if self.focus_pick.is_some() && !self.game_view() {
+            self.focus_pick_frame(world);
         }
         // Painting a tile map (E13-3c): its buttons before the camera's and the picking's.
         if self.tile_paint.is_some() {
@@ -5977,10 +6169,10 @@ impl Editor {
         self.follow_curves();
         if self
             .selection
-            .last()
-            .is_some_and(|&active| world.get::<PostProcess>(active).is_some())
+            .iter()
+            .any(|&e| world.get::<PostProcess>(e).is_some() || world.get::<Camera>(e).is_some())
         {
-            self.global_post_process_count = self.count_global_post_process(world);
+            self.refresh_global_post_process(world);
         }
         let properties = self.inspector.properties();
         let mut values: Vec<&str> = recycle(std::mem::take(&mut self.lists.values));
@@ -6847,6 +7039,19 @@ impl Editor {
                             key: None,
                         });
                     }
+                    let preview_label = match self.camera_preview {
+                        Some(p) if p.target == active && p.mode == CameraPreviewMode::Pilot => {
+                            "Piloting (Esc exits)"
+                        }
+                        Some(p) if p.target == active => "Looking Through (Esc exits)",
+                        _ => "off",
+                    };
+                    camera_fields.push(Field {
+                        name: "preview",
+                        widget: Widget::Text(preview_label),
+                        changed: false,
+                        key: None,
+                    });
                     self.camera_section = Some(sections.len());
                     sections.push(Section {
                         title: "Camera Details",
@@ -7190,6 +7395,21 @@ impl Editor {
         }
         if !self.nav_test.hud.is_empty() && !self.game_view() {
             let _ = write!(self.status, "{}  ·  ", self.nav_test.hud);
+        }
+        if self.focus_pick.is_some() && !self.game_view() {
+            self.status
+                .push_str("Pick Focus Distance  ·  Click a surface  ·  Esc cancels  ·  ");
+        } else if let Some(preview) = self.camera_preview
+            && !self.game_view()
+        {
+            match preview.mode {
+                CameraPreviewMode::LookThrough => self
+                    .status
+                    .push_str("Looking Through Camera (locked)  ·  Esc exits  ·  "),
+                CameraPreviewMode::Pilot => self
+                    .status
+                    .push_str("Piloting Camera  ·  RMB+WASD fly, MMB orbit  ·  Esc exits  ·  "),
+            }
         }
         if let Some(trace) = &self.collider_trace {
             trace.status(&mut self.status);
@@ -9647,17 +9867,37 @@ impl Editor {
             return;
         }
         if let Some([x, y, w, h]) = rect {
+            // Escape exits Look Through / Pilot camera preview when no modal overlay consumed it.
+            if self.camera_preview.is_some()
+                && self.ui.editing().is_none()
+                && self.command_palette.is_none()
+                && self.key_transform.is_none()
+                && self.draw.is_none()
+                && self.focus_pick.is_none()
+                && self.ui.input().keys.contains(&UiKey::Escape)
+            {
+                self.exit_camera_preview();
+            }
+            let look_through_locked = self
+                .camera_preview
+                .is_some_and(|p| p.mode == CameraPreviewMode::LookThrough);
             let over = self.input.cursor().is_some_and(|[cx, cy]| {
                 let (cx, cy) = (cx / scale, cy / scale);
                 cx >= x && cy >= y && cx < x + w && cy < y + h
             });
-            if (self.input.pressed(Button::Right) || self.input.pressed(Button::Middle)) && over {
+            if !look_through_locked
+                && (self.input.pressed(Button::Right) || self.input.pressed(Button::Middle))
+                && over
+            {
                 self.camera_drag = true;
             }
             self.camera_frame(world, w / h.max(1.0));
-            if !self.input.held(Button::Right) && !self.input.held(Button::Middle) {
+            if look_through_locked
+                || (!self.input.held(Button::Right) && !self.input.held(Button::Middle))
+            {
                 self.camera_drag = false;
             }
+            let orbit_before_pilot = self.orbit;
             if self.camera_drag {
                 // The hand takes the camera: no move toward a framing; panning, looking
                 // around and flying move the target, so they end following too.
@@ -9682,7 +9922,9 @@ impl Editor {
             }
             // The wheel zooms, or sets the speed while flying.
             let notches = self.input.wheel_notches();
-            if self.flying() {
+            if look_through_locked {
+                // Look Through is read-only: wheel zoom cannot accidentally move the camera.
+            } else if self.flying() {
                 if notches != 0.0 {
                     let (low, high) = FLY_RANGE;
                     self.fly_speed = (self.fly_speed * FLY_NOTCH.powf(notches)).clamp(low, high);
@@ -9708,6 +9950,49 @@ impl Editor {
                 } else {
                     self.orbit.zoom(notches);
                 }
+            }
+            // In Pilot mode, write interactive movement back into the target camera's local
+            // Transform (respecting parent transforms) inside one merged Undo gesture.
+            if let Some(mut preview) = self.camera_preview
+                && preview.mode == CameraPreviewMode::Pilot
+            {
+                let piloted = self.orbit != orbit_before_pilot;
+                if piloted {
+                    let merge = *preview.pilot_merge.get_or_insert_with(|| {
+                        self.gestures += 1;
+                        self.gestures
+                    });
+                    let eye = self.orbit.eye();
+                    let rot = if self.orbit.flat.is_some() {
+                        Quat::IDENTITY
+                    } else {
+                        look_rotation(eye, self.orbit.target, Vec3::Y)
+                    };
+                    self.history.begin("Pilot Camera", Some(merge));
+                    self.history.touch(world, preview.target);
+                    write_world_pose_to_local(world, preview.target, eye, rot);
+                    if let Some(flat_h) = self.orbit.flat
+                        && let Some(c) = world.get_mut::<Camera>(preview.target)
+                        && c.is_orthographic()
+                    {
+                        c.height = flat_h;
+                    }
+                    self.history.commit(world);
+                    preview.last_pose = Some(world_pose_of(world, preview.target));
+                } else if !self.camera_drag {
+                    preview.pilot_merge = None;
+                    // If the target camera moved externally (Undo/Redo/Inspector), resync orbit.
+                    let current_pose = world_pose_of(world, preview.target);
+                    let changed = preview.last_pose.is_none_or(|(p, r)| {
+                        p.distance_squared(current_pose.0) > 1e-8
+                            || r.dot(current_pose.1).abs() < 0.999_999
+                    });
+                    if changed && let Some(&cam) = world.get::<Camera>(preview.target) {
+                        self.orbit = orbit_from_world_pose(current_pose.0, current_pose.1, &cam);
+                        preview.last_pose = Some(current_pose);
+                    }
+                }
+                self.camera_preview = Some(preview);
             }
             self.view_rect = Some([
                 (x * scale).round() as u32,
@@ -9738,57 +10023,133 @@ impl Editor {
             .or_else(|| self.collider_trace.as_ref().map(|t| (t.entity, &t.draft)));
         self.collider_outlines
             .frame(world, &self.selection, self.show_colliders, flat, preview);
-        let eye = self.orbit.eye();
-        // Match the scene's active orthographic camera's 2D lighting path so the editor's
-        // 2D viewport renders identically to Player (ADR 0125 E13-6).
-        let scene_light_path_2d = if self.orbit.flat.is_some() {
-            let mut best: Option<(Entity, i32, u32)> = None;
-            let q = self.cameras_q.get_or_insert_with(|| QueryState::new(world));
-            for (e, cam, _) in q.iter_readonly(world) {
-                if Some(e) == camera || !cam.is_active() || !cam.is_orthographic() {
-                    continue;
+        self.camera_guide_rect = None;
+        self.camera_guide_piloting = false;
+        self.camera_banner.clear();
+        if let Some(preview) = self.camera_preview
+            && let Some(&target_cam) = world.get::<Camera>(preview.target)
+        {
+            let (world_pos, world_rot) = world_pose_of(world, preview.target);
+            let target_post = world.get::<PostProcess>(preview.target).copied();
+            if let Some(camera) = camera {
+                if let Some(c) = world.get_mut::<Camera>(camera) {
+                    let prev_cut = c.cut_generation;
+                    *c = target_cam;
+                    c.priority = i32::MAX;
+                    c.active = 1;
+                    c.cut_generation = prev_cut;
+                    if self.camera_cut_pending {
+                        c.cut();
+                        self.camera_cut_pending = false;
+                    }
                 }
-                let better = best.is_none_or(|(be, bp, _)| {
-                    cam.priority > bp || (cam.priority == bp && e.index() < be.index())
-                });
-                if better {
-                    best = Some((e, cam.priority, cam.light_path_2d));
+                if let Some(t) = world.get_mut::<Transform>(camera) {
+                    *t = Transform::from_translation(world_pos).with_rotation(world_rot);
+                }
+                match target_post {
+                    Some(post) => {
+                        if let Some(existing) = world.get_mut::<PostProcess>(camera) {
+                            *existing = post;
+                        } else {
+                            world.insert(camera, post);
+                        }
+                    }
+                    None => {
+                        if world.get::<PostProcess>(camera).is_some() {
+                            world.remove::<PostProcess>(camera);
+                        }
+                    }
                 }
             }
-            best.map_or(Camera::LIGHT_PATH_DIRECT, |(_, _, path)| path)
+            if let Some(rect) = self.view_rect {
+                self.camera_guide_rect = Some(fit_aspect_rect(rect, camera_aspect(&target_cam)));
+                self.camera_guide_piloting = preview.mode == CameraPreviewMode::Pilot;
+            }
+            let cam_name = world
+                .get::<Name>(preview.target)
+                .map_or("Camera", Name::as_str);
+            if self.focus_pick.is_some() {
+                let _ = write!(
+                    self.camera_banner,
+                    "PICK FOCUS ({cam_name})  \u{b7}  Click surface  \u{b7}  Esc cancels"
+                );
+            } else {
+                let prefix = match preview.mode {
+                    CameraPreviewMode::LookThrough => "LOOKING THROUGH",
+                    CameraPreviewMode::Pilot => "PILOTING",
+                };
+                let _ = write!(
+                    self.camera_banner,
+                    "{prefix}: {cam_name}  \u{b7}  Esc exits"
+                );
+            }
         } else {
-            Camera::LIGHT_PATH_DIRECT
-        };
-        if let Some(camera) = camera
-            && let Some(c) = world.get_mut::<Camera>(camera)
-        {
-            // Orthographic in 2D (ADR 0125's E13-1b), as the 2D pass draws it.
-            match self.orbit.flat {
-                Some(height) => {
-                    c.projection = Camera::ORTHOGRAPHIC;
-                    c.height = height;
-                    c.near = -crate::camera::FLAT_DEPTH;
-                    c.far = crate::camera::FLAT_DEPTH;
-                    c.light_path_2d = scene_light_path_2d;
+            if self.focus_pick.is_some() {
+                self.camera_banner
+                    .push_str("PICK FOCUS DISTANCE  \u{b7}  Click surface  \u{b7}  Esc cancels");
+            }
+            let eye = self.orbit.eye();
+            // Match the scene's active orthographic camera's 2D lighting path so the editor's
+            // 2D viewport renders identically to Player (ADR 0125 E13-6).
+            let scene_light_path_2d = if self.orbit.flat.is_some() {
+                let mut best: Option<(Entity, i32, u32)> = None;
+                let q = self.cameras_q.get_or_insert_with(|| QueryState::new(world));
+                for (e, cam, _) in q.iter_readonly(world) {
+                    if Some(e) == camera || !cam.is_active() || !cam.is_orthographic() {
+                        continue;
+                    }
+                    let better = best.is_none_or(|(be, bp, _)| {
+                        cam.priority > bp || (cam.priority == bp && e.index() < be.index())
+                    });
+                    if better {
+                        best = Some((e, cam.priority, cam.light_path_2d));
+                    }
                 }
-                None => {
-                    c.projection = Camera::PERSPECTIVE;
-                    c.height = 0.0;
-                    c.fov_y = self.orbit.fov_y;
-                    c.near = self.orbit.near;
-                    c.far = self.orbit.far;
-                    c.light_path_2d = Camera::LIGHT_PATH_DIRECT;
+                best.map_or(Camera::LIGHT_PATH_DIRECT, |(_, _, path)| path)
+            } else {
+                Camera::LIGHT_PATH_DIRECT
+            };
+            if let Some(camera) = camera {
+                if world.get::<PostProcess>(camera).is_some() {
+                    world.remove::<PostProcess>(camera);
+                }
+                if let Some(c) = world.get_mut::<Camera>(camera) {
+                    // Orthographic in 2D (ADR 0125's E13-1b), as the 2D pass draws it.
+                    let prev_cut = c.cut_generation;
+                    *c = Camera::perspective(self.orbit.fov_y, self.orbit.near, self.orbit.far);
+                    c.priority = i32::MAX;
+                    c.active = 1;
+                    c.cut_generation = prev_cut;
+                    match self.orbit.flat {
+                        Some(height) => {
+                            c.projection = Camera::ORTHOGRAPHIC;
+                            c.height = height;
+                            c.near = -crate::camera::FLAT_DEPTH;
+                            c.far = crate::camera::FLAT_DEPTH;
+                            c.light_path_2d = scene_light_path_2d;
+                        }
+                        None => {
+                            c.projection = Camera::PERSPECTIVE;
+                            c.height = 0.0;
+                            c.fov_y = self.orbit.fov_y;
+                            c.near = self.orbit.near;
+                            c.far = self.orbit.far;
+                            c.light_path_2d = Camera::LIGHT_PATH_DIRECT;
+                        }
+                    }
+                    if self.camera_cut_pending {
+                        c.cut();
+                        self.camera_cut_pending = false;
+                    }
+                }
+                if let Some(t) = world.get_mut::<Transform>(camera) {
+                    *t = Transform::from_translation(eye).with_rotation(look_rotation(
+                        eye,
+                        self.orbit.target,
+                        Vec3::Y,
+                    ));
                 }
             }
-        }
-        if let Some(camera) = camera
-            && let Some(t) = world.get_mut::<Transform>(camera)
-        {
-            *t = Transform::from_translation(eye).with_rotation(look_rotation(
-                eye,
-                self.orbit.target,
-                Vec3::Y,
-            ));
         }
     }
 
@@ -10160,18 +10521,316 @@ impl Editor {
         }
     }
 
-    /// Counts active global [`PostProcess`] entities (without [`Camera`]) without allocating.
-    fn count_global_post_process(&mut self, world: &mut World) -> u32 {
+    /// Refreshes active global [`PostProcess`] count and inherited DoF focus distance without
+    /// allocating.
+    fn refresh_global_post_process(&mut self, world: &mut World) {
         let query = self
             .global_post_query
             .get_or_insert_with(|| QueryState::new(world));
         let mut count = 0u32;
-        for (_, inactive) in query.iter_readonly(world) {
-            if inactive.is_none() {
-                count = count.saturating_add(1);
+        let mut winning: Option<(Entity, &PostProcess)> = None;
+        for (e, post, inactive) in query.iter_readonly(world) {
+            if inactive.is_some() {
+                continue;
+            }
+            count = count.saturating_add(1);
+            if winning.is_none_or(|(we, _)| e.index() < we.index()) {
+                winning = Some((e, post));
             }
         }
-        count
+        self.global_post_process_count = count;
+        self.global_post_dof = winning.and_then(|(_, post)| {
+            (post.depth_of_field.mode == engine_app::PostOverride::Override)
+                .then_some(post.depth_of_field.focus_distance)
+        });
+    }
+
+    /// The active viewport projection: the previewed scene camera when Looking Through or
+    /// Piloting, otherwise the free editor [`OrbitCamera`].
+    fn active_view(&self, world: &World, rect: [u32; 4]) -> ViewProj {
+        if let Some(preview) = self.camera_preview
+            && let Some(cam) = world.get::<Camera>(preview.target)
+        {
+            let (pos, rot) = world_pose_of(world, preview.target);
+            return ViewProj::from_camera(pos, rot, cam, rect);
+        }
+        ViewProj::new(&self.orbit, rect)
+    }
+
+    /// Resolves the active DoF focus distance (in metres) for a selected camera entity,
+    /// combining its own [`PostProcess`] with the winning active global [`PostProcess`].
+    fn resolved_camera_dof(
+        world: &World,
+        entity: Entity,
+        cam: &Camera,
+        global_post_dof: Option<f32>,
+    ) -> Option<f32> {
+        if cam.is_orthographic() && cam.post_effects == 0 {
+            return None;
+        }
+        if let Some(post) = world.get::<PostProcess>(entity) {
+            match post.depth_of_field.mode {
+                engine_app::PostOverride::Override => {
+                    return Some(post.depth_of_field.focus_distance);
+                }
+                engine_app::PostOverride::Disabled => return None,
+                engine_app::PostOverride::Inherit => {}
+            }
+        }
+        global_post_dof
+    }
+
+    /// Enters, switches, or toggles Look Through / Pilot Camera mode for the active selected
+    /// [`Camera`] entity (E14.5 PR 2). Never mutates serialized `active` or `priority`.
+    fn enter_camera_preview(&mut self, world: &World, mode: CameraPreviewMode) {
+        let selected = self
+            .active()
+            .filter(|&e| Some(e) != self.camera && world.get::<Camera>(e).is_some());
+        let target = match selected {
+            Some(e) => e,
+            None => {
+                if let Some(existing) = self.camera_preview {
+                    if existing.mode == mode {
+                        self.exit_camera_preview();
+                        return;
+                    }
+                    existing.target
+                } else {
+                    self.say(String::from(
+                        "Select a Camera entity first to look through or pilot it",
+                    ));
+                    return;
+                }
+            }
+        };
+        if let Some(existing) = self.camera_preview
+            && existing.target == target
+            && existing.mode == mode
+        {
+            self.exit_camera_preview();
+            return;
+        }
+        let saved_orbit = self
+            .camera_preview
+            .map_or(self.orbit, |existing| existing.saved_orbit);
+        let Some(&cam) = world.get::<Camera>(target) else {
+            return;
+        };
+        let (pos, rot) = world_pose_of(world, target);
+        if mode == CameraPreviewMode::Pilot {
+            self.orbit = orbit_from_world_pose(pos, rot, &cam);
+        }
+        self.camera_move = None;
+        self.follow = None;
+        self.camera_drag = false;
+        self.camera_cut_pending = true;
+        self.camera_preview = Some(CameraPreview {
+            target,
+            mode,
+            saved_orbit,
+            pilot_merge: None,
+            last_pose: Some((pos, rot)),
+        });
+        let name = world.get::<Name>(target).map_or("Camera", Name::as_str);
+        match mode {
+            CameraPreviewMode::LookThrough => {
+                self.say(format!(
+                    "Looking through {name} (navigation locked; Esc exits)"
+                ));
+            }
+            CameraPreviewMode::Pilot => {
+                self.say(format!(
+                    "Piloting {name} (RMB+WASD to fly, MMB to orbit; Esc exits)"
+                ));
+            }
+        }
+    }
+
+    /// Exits Look Through / Pilot Camera mode, restoring the free editor camera and
+    /// triggering a temporal history cut.
+    fn exit_camera_preview(&mut self) {
+        let Some(preview) = self.camera_preview.take() else {
+            return;
+        };
+        self.orbit = preview.saved_orbit;
+        self.camera_drag = false;
+        self.camera_move = None;
+        self.camera_cut_pending = true;
+        self.say(String::from("Returned to free editor camera"));
+    }
+
+    /// Aligns the selected [`Camera`] entity to match the current editor view, respecting
+    /// parent transforms, as one undoable step (E14.5 PR 2).
+    fn align_camera_to_view(&mut self, world: &mut World) {
+        let Some(target) = self
+            .active()
+            .filter(|&e| Some(e) != self.camera && world.get::<Camera>(e).is_some())
+        else {
+            self.say(String::from("Select a Camera entity to align to the view"));
+            return;
+        };
+        let (eye, rot, flat) = if let Some(preview) = self.camera_preview {
+            let o = preview.saved_orbit;
+            let eye = o.eye();
+            let rot = if o.flat.is_some() {
+                Quat::IDENTITY
+            } else {
+                look_rotation(eye, o.target, Vec3::Y)
+            };
+            (eye, rot, o.flat)
+        } else {
+            let eye = self.orbit.eye();
+            let rot = if self.orbit.flat.is_some() {
+                Quat::IDENTITY
+            } else {
+                look_rotation(eye, self.orbit.target, Vec3::Y)
+            };
+            (eye, rot, self.orbit.flat)
+        };
+        self.history.begin("Align Camera to View", None);
+        self.history.touch(world, target);
+        write_world_pose_to_local(world, target, eye, rot);
+        if let Some(height) = flat
+            && let Some(cam) = world.get_mut::<Camera>(target)
+            && cam.is_orthographic()
+        {
+            cam.height = height;
+        }
+        self.history.commit(world);
+        if let Some(preview) = self.camera_preview.as_mut()
+            && preview.target == target
+        {
+            preview.last_pose = Some(world_pose_of(world, target));
+            self.camera_cut_pending = true;
+        }
+        let name = world.get::<Name>(target).map_or("Camera", Name::as_str);
+        self.say(format!("Aligned {name} to current view"));
+    }
+
+    /// Starts interactive Pick Focus Distance mode for the selected [`Camera`] (or active
+    /// previewed camera, or selected global [`PostProcess`]).
+    fn start_focus_pick(&mut self, world: &World) {
+        if self.focus_pick.is_some() {
+            self.focus_pick = None;
+            self.say(String::from("Focus distance picker cancelled"));
+            return;
+        }
+        let active = self.active().filter(|&e| Some(e) != self.camera);
+        let pick = if let Some(e) = active.filter(|&e| world.get::<Camera>(e).is_some()) {
+            FocusPick {
+                target: e,
+                camera: Some(e),
+            }
+        } else if let Some(preview) = self.camera_preview {
+            FocusPick {
+                target: preview.target,
+                camera: Some(preview.target),
+            }
+        } else if let Some(e) = active.filter(|&e| world.get::<PostProcess>(e).is_some()) {
+            FocusPick {
+                target: e,
+                camera: None,
+            }
+        } else {
+            self.say(String::from(
+                "Select a Camera or PostProcess entity to pick focus distance",
+            ));
+            return;
+        };
+        self.draw = None;
+        self.focus_pick = Some(pick);
+        self.say(String::from(
+            "Pick Focus Distance: click a surface in the viewport (Esc cancels)",
+        ));
+    }
+
+    /// Applies `hit_position` as the plane distance `(hit - cam_pos).dot(cam_forward)` to
+    /// `pick.target`'s `PostProcess.depth_of_field` in one undoable step.
+    fn apply_focus_distance(&mut self, world: &mut World, pick: FocusPick, hit_position: Vec3) {
+        let (cam_pos, cam_forward) = if let Some(cam_entity) = pick.camera {
+            let (pos, rot) = world_pose_of(world, cam_entity);
+            (pos, (rot * (-Vec3::Z)).try_normalize().unwrap_or(-Vec3::Z))
+        } else {
+            let eye = self.orbit.eye();
+            (
+                eye,
+                (self.orbit.target - eye)
+                    .try_normalize()
+                    .unwrap_or(-Vec3::Z),
+            )
+        };
+        let dist = focus_plane_distance(cam_pos, cam_forward, hit_position);
+        if !dist.is_finite() || dist <= 0.01 {
+            self.say(String::from(
+                "Picked surface is behind the camera; click a point in front of it",
+            ));
+            return;
+        }
+        self.history.begin("Pick Focus Distance", None);
+        self.history.touch(world, pick.target);
+        if let Some(post) = world.get_mut::<PostProcess>(pick.target) {
+            post.depth_of_field.mode = engine_app::PostOverride::Override;
+            post.depth_of_field.focus_distance = dist;
+        } else {
+            world.insert(
+                pick.target,
+                PostProcess {
+                    depth_of_field: PostDof {
+                        mode: engine_app::PostOverride::Override,
+                        focus_distance: dist,
+                        ..PostDof::default()
+                    },
+                    ..PostProcess::default()
+                },
+            );
+        }
+        self.history.commit(world);
+        self.focus_pick = None;
+        self.say(format!("Focus distance set to {dist:.2} m"));
+    }
+
+    /// Per-frame interactive handler for Pick Focus Distance (uses `SurfaceRequest`).
+    fn focus_pick_frame(&mut self, world: &mut World) {
+        const ESCAPE: u16 = 0x1B;
+        let Some(pick) = self.focus_pick else {
+            return;
+        };
+        if !world.contains(pick.target) {
+            self.focus_pick = None;
+            return;
+        }
+        if self.input.letters().contains(&ESCAPE) {
+            self.input.consume_keys();
+            self.focus_pick = None;
+            self.say(String::from("Focus distance picker cancelled"));
+            return;
+        }
+        let Some(rect) = self.view_rect else {
+            return;
+        };
+        let view = self.active_view(world, rect);
+        let cursor = self.input.cursor().map(|[x, y]| Vec2::new(x, y));
+        let over = cursor.is_some_and(|at| view.contains(at));
+        if over && let Some(at) = cursor {
+            let local = (at - Vec2::new(rect[0] as f32, rect[1] as f32)).max(Vec2::ZERO);
+            self.surface_request = Some(SurfaceRequest {
+                x: (local.x * self.view_scale[0]) as u32,
+                y: (local.y * self.view_scale[1]) as u32,
+                transparent: self.pick_transparent,
+            });
+            if !self.camera_drag
+                && !self.input.held(Button::Right)
+                && !self.input.held(Button::Middle)
+                && self.input.pressed(Button::Left)
+            {
+                self.input.consume_press(Button::Left);
+                if let Some(hit) = self.surfaced.and_then(|r| r.hit) {
+                    self.apply_focus_distance(world, pick, hit.point);
+                } else {
+                    self.say(String::from("No surface under pointer to focus on"));
+                }
+            }
+        }
     }
 
     /// Handles edits in the custom `Camera Details` inspector section (upscale, MSAA, post AA)
@@ -11370,7 +12029,8 @@ impl Editor {
         }) else {
             return;
         };
-        let view = ViewProj::new(&self.orbit, rect);
+        let view = self.active_view(world, rect);
+        let preview_target = self.camera_preview.map(|p| p.target);
         let playing = self.play.is_some();
         // View: Animation States (E12-5e-2b): each label over its character's head.
         for label in &mut self.anim_labels[..self.anim_label_count] {
@@ -11386,7 +12046,7 @@ impl Editor {
         let mut hearing: Option<(Entity, i32)> = None;
         if let Some(q) = self.scene_ids.as_mut() {
             for (e, _) in q.iter_readonly(world) {
-                if Some(e) == self.camera {
+                if Some(e) == self.camera || Some(e) == preview_target {
                     continue;
                 }
                 listener |= world.get::<AudioListener>(e).is_some();
@@ -11495,7 +12155,11 @@ impl Editor {
                 }
             }
         }
+        let global_post_dof = self.global_post_dof;
         for &e in &self.selection {
+            if Some(e) == preview_target {
+                continue;
+            }
             let Some(g) = world.get::<GlobalTransform>(e) else {
                 continue;
             };
@@ -11617,9 +12281,13 @@ impl Editor {
                     cuboid(at, axes, out, Reach::ZoneFade, true, &mut line);
                 }
             } else if let Some(camera) = world.get::<engine_runtime::Camera>(e) {
-                let aspect = rect[2] as f32 / rect[3].max(1) as f32;
+                let aspect = camera_aspect(camera);
                 let corners = |depth: f32| {
-                    let h = depth * (camera.fov_y * 0.5).tan();
+                    let h = if camera.is_orthographic() {
+                        camera.height.max(0.1) * 0.5
+                    } else {
+                        depth * (camera.fov_y * 0.5).tan()
+                    };
                     let w = h * aspect;
                     let center = at - back * depth;
                     [
@@ -11629,11 +12297,38 @@ impl Editor {
                         center - right * w + up * h,
                     ]
                 };
-                let (near, far) = (corners(camera.near), corners(CAMERA_REACH.min(camera.far)));
+                let near_d = if camera.is_orthographic() {
+                    0.0
+                } else {
+                    camera.near
+                };
+                let far_d = CAMERA_REACH.min(camera.far.max(near_d + 0.1));
+                let (near, far) = (corners(near_d), corners(far_d));
                 for k in 0..4 {
                     line(near[k], near[(k + 1) % 4], Reach::Camera);
                     line(far[k], far[(k + 1) % 4], Reach::Camera);
                     line(near[k], far[k], Reach::Camera);
+                }
+                // DoF focus plane gizmo (E14.5 PR 2): rectangle at focus_distance + center cross.
+                if let Some(focus_dist) =
+                    Self::resolved_camera_dof(world, e, camera, global_post_dof)
+                    && focus_dist.is_finite()
+                    && focus_dist > 0.0
+                {
+                    let d =
+                        focus_dist.clamp(camera.near.max(0.05), camera.far.max(camera.near + 0.1));
+                    let f = corners(d);
+                    for k in 0..4 {
+                        line(f[k], f[(k + 1) % 4], Reach::CameraFocus);
+                    }
+                    let center = at - back * d;
+                    let tick = ((f[1] - f[0]).length() * 0.08).clamp(0.05, 0.4);
+                    line(
+                        center - right * tick,
+                        center + right * tick,
+                        Reach::CameraFocus,
+                    );
+                    line(center - up * tick, center + up * tick, Reach::CameraFocus);
                 }
             } else if world.get::<engine_runtime::Sun>(e).is_some() {
                 line(at, at - back * SUN_REACH, Reach::Light);
@@ -12107,8 +12802,21 @@ impl Editor {
             self.gizmo_drag = None;
             return;
         };
-        let view = ViewProj::new(&self.orbit, rect);
+        let view = self.active_view(world, rect);
         let cursor = self.input.cursor().map(|[x, y]| Vec2::new(x, y));
+        // Hide transform gizmo while picking focus distance or when the previewed camera
+        // itself is selected (avoiding handles at distance 0 right on the lens).
+        if self.focus_pick.is_some()
+            || self
+                .camera_preview
+                .is_some_and(|p| self.selection.contains(&p.target))
+        {
+            self.hovered_handle = None;
+            self.handles.clear();
+            self.sound_handles.clear();
+            self.hovered_side = None;
+            return;
+        }
         // A keyboard transform hides the gizmo and shows its guides.
         if let Some(t) = &self.key_transform {
             t.guides(&view, cursor, &mut self.guides);
@@ -22597,6 +23305,16 @@ impl Editor {
             self.reset_post_section(world, PostResetKind::ChannelMixer);
         } else if id == ids.post_reset_grading {
             self.reset_post_section(world, PostResetKind::AllGrading);
+        } else if id == ids.camera_look_through {
+            self.enter_camera_preview(world, CameraPreviewMode::LookThrough);
+        } else if id == ids.camera_pilot {
+            self.enter_camera_preview(world, CameraPreviewMode::Pilot);
+        } else if id == ids.camera_exit_preview {
+            self.exit_camera_preview();
+        } else if id == ids.camera_align_to_view {
+            self.align_camera_to_view(world);
+        } else if id == ids.camera_pick_focus {
+            self.start_focus_pick(world);
         } else if id == ids.pivot {
             self.pivot = self.pivot.next();
             self.write_session(world);
@@ -33785,6 +34503,24 @@ impl<G> EditorGame<G> {
     pub fn global_post_process_count(&self) -> u32 {
         self.shared.borrow().global_post_process_count
     }
+
+    /// Active Look Through / Pilot Camera target and whether piloting is enabled (E14.5 PR 2).
+    pub fn camera_preview_target(&self) -> Option<(Entity, bool)> {
+        self.shared
+            .borrow()
+            .camera_preview
+            .map(|p| (p.target, p.mode == CameraPreviewMode::Pilot))
+    }
+
+    /// Whether interactive Pick Focus Distance mode is active (E14.5 PR 2).
+    pub fn focus_pick_active(&self) -> bool {
+        self.shared.borrow().focus_pick.is_some()
+    }
+
+    /// The editor's transient viewport camera entity, if currently spawned.
+    pub fn editor_camera_entity(&self) -> Option<Entity> {
+        self.shared.borrow().camera
+    }
 }
 
 impl<G: Game> Game for EditorGame<G> {
@@ -34098,6 +34834,52 @@ fn draw_overlays(editor: &mut Editor, rect: [u32; 4], glyphs: &GlyphTexture, can
             scale,
         );
         editor.zone_label = text;
+    }
+    // Aspect-ratio game-frame guides (letterbox/pillarbox + border) while Looking Through
+    // or Piloting a scene camera, plus top-center status banner (E14.5 PR 2; zero alloc).
+    if let Some([gx0, gy0, gx1, gy1]) = editor.camera_guide_rect {
+        let vx0 = rect[0] as f32;
+        let vy0 = rect[1] as f32;
+        let vx1 = vx0 + rect[2] as f32;
+        let vy1 = vy0 + rect[3] as f32;
+        let mask = Vec4::new(0.0, 0.0, 0.0, 0.55);
+        for [x0, y0, x1, y1] in [
+            [vx0, vy0, vx1, gy0],
+            [vx0, gy1, vx1, vy1],
+            [vx0, gy0, gx0, gy1],
+            [gx1, gy0, vx1, gy1],
+        ] {
+            if x1 > x0 + 0.5 && y1 > y0 + 0.5 {
+                let min = Vec2::new(x0, y0);
+                let size = Vec2::new(x1 - x0, y1 - y0);
+                canvas.draw(&Quad::rect(min, size).color(mask).order(order));
+            }
+        }
+        let border_color = if editor.camera_guide_piloting {
+            Vec4::new(1.0, 0.72, 0.25, 0.9)
+        } else {
+            Vec4::new(0.55, 0.75, 1.0, 0.85)
+        };
+        let tl = Vec2::new(gx0, gy0);
+        let tr = Vec2::new(gx1, gy0);
+        let br = Vec2::new(gx1, gy1);
+        let bl = Vec2::new(gx0, gy1);
+        for (a, b) in [(tl, tr), (tr, br), (br, bl), (bl, tl)] {
+            canvas.draw(
+                &Quad::line(a, b, 1.5 * scale)
+                    .color(border_color)
+                    .order(order),
+            );
+        }
+    }
+    if !editor.camera_banner.is_empty() {
+        let banner = std::mem::take(&mut editor.camera_banner);
+        let top_center = Vec2::new(
+            rect[0] as f32 + rect[2] as f32 * 0.5,
+            rect[1] as f32 + 18.0 * scale,
+        );
+        label(&mut editor.text, glyphs, canvas, top_center, &banner, scale);
+        editor.camera_banner = banner;
     }
     canvas.set_clip(None);
 }
@@ -51460,6 +52242,252 @@ return Coin
             ed.history.head_of(ed.doc_key),
             head_before,
             "viewport preview & color vision simulation must never dirty scene undo history"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e14_5_camera_tools_look_through_pilot_align_focus_plane_and_gizmos() {
+        let dir = project("e14-5-camera-tools");
+        let (mut world, mut ed) = start(&dir);
+
+        // Parent rotated +90 deg around Y at (10, 0, 0) with a child Camera at local (0, 2, 3).
+        let parent = world.spawn((
+            SceneId::new(),
+            Name::new("Rig"),
+            Transform::from_xyz(10.0, 0.0, 0.0)
+                .with_rotation(Quat::from_rotation_y(core::f32::consts::FRAC_PI_2)),
+            GlobalTransform::default(),
+        ));
+        let cam = world.spawn((
+            SceneId::new(),
+            Name::new("HeroCam"),
+            Transform::from_xyz(0.0, 2.0, 3.0),
+            GlobalTransform::default(),
+            Camera {
+                active: 0,
+                priority: -5,
+                fov_y: 45f32.to_radians(),
+                ..Camera::perspective(45f32.to_radians(), 0.2, 150.0)
+            },
+            PostProcess {
+                tone_curve: ToneCurveOverride::Agx,
+                depth_of_field: PostDof {
+                    mode: engine_app::PostOverride::Override,
+                    focus_distance: 6.0,
+                    ..PostDof::default()
+                },
+                ..PostProcess::default()
+            },
+        ));
+        world.set_parent(cam, Some(parent)).unwrap();
+        // Propagate GlobalTransform for overlay frustum + DoF focus plane check.
+        let cam_world_affine = world_affine(&world, cam);
+        *world.get_mut::<GlobalTransform>(cam).unwrap() = GlobalTransform(cam_world_affine);
+        ed.select_only(cam);
+        ed.view_rect = Some([0, 0, 1280, 720]);
+        ed.update(&mut world);
+
+        // 1. Frustum & DoF focus plane gizmo lines are drawn for the selected Camera.
+        assert!(
+            ed.reach_lines.iter().any(|&(_, _, r)| r == Reach::Camera),
+            "selected Camera should draw frustum lines"
+        );
+        assert!(
+            ed.reach_lines
+                .iter()
+                .any(|&(_, _, r)| r == Reach::CameraFocus),
+            "selected Camera with active DoF should draw focus plane gizmo"
+        );
+
+        // 2. Look Through Camera: saves free orbit, never mutates serialized active/priority,
+        // mirrors Camera + PostProcess onto transient editor camera, bumps cut, restores on exit.
+        let saved_orbit = ed.orbit;
+        let head_before = ed.history.head_of(ed.doc_key);
+        let editor_cam = ed.camera.expect("editor camera spawned");
+        let cut_before = world.get::<Camera>(editor_cam).unwrap().cut_generation;
+        ed.run(&mut world, ed.ids.camera_look_through);
+        ed.update(&mut world);
+        assert!(
+            ed.camera_preview
+                .is_some_and(|p| p.target == cam && p.mode == CameraPreviewMode::LookThrough)
+        );
+        assert_eq!(
+            world.get::<Camera>(cam).unwrap().active,
+            0,
+            "Look Through must never mutate serialized Camera.active"
+        );
+        assert_eq!(
+            world.get::<Camera>(cam).unwrap().priority,
+            -5,
+            "Look Through must never mutate serialized Camera.priority"
+        );
+        assert_eq!(
+            ed.history.head_of(ed.doc_key),
+            head_before,
+            "Look Through must not dirty scene Undo history"
+        );
+        let preview_cam = world.get::<Camera>(editor_cam).unwrap();
+        assert!(
+            preview_cam.cut_generation > cut_before,
+            "entering Look Through must trigger a temporal cut"
+        );
+        assert!((preview_cam.fov_y - 45f32.to_radians()).abs() < 1e-5);
+        assert_eq!(
+            world.get::<PostProcess>(editor_cam).map(|p| p.tone_curve),
+            Some(ToneCurveOverride::Agx),
+            "camera PostProcess must mirror onto editor preview camera"
+        );
+        assert!(
+            ed.camera_guide_rect.is_some(),
+            "aspect ratio game-frame guide should be active"
+        );
+        // Exit restores exact free editor camera pose and bumps cut again.
+        let cut_in_preview = world.get::<Camera>(editor_cam).unwrap().cut_generation;
+        ed.run(&mut world, ed.ids.camera_exit_preview);
+        ed.update(&mut world);
+        assert!(ed.camera_preview.is_none());
+        assert_eq!(ed.orbit, saved_orbit, "free editor camera restored on exit");
+        assert!(
+            world.get::<Camera>(editor_cam).unwrap().cut_generation > cut_in_preview,
+            "exiting Look Through must trigger a temporal cut"
+        );
+        assert!(
+            world.get::<PostProcess>(editor_cam).is_none(),
+            "mirrored PostProcess removed on exit"
+        );
+
+        // 3. Align Camera to View respects parent transform and is one Undo step.
+        ed.orbit = OrbitCamera {
+            target: Vec3::new(10.0, 2.0, -4.0),
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 5.0,
+            ..OrbitCamera::default()
+        };
+        let expected_eye = ed.orbit.eye(); // (10, 2, 1)
+        let local_before = *world.get::<Transform>(cam).unwrap();
+        ed.run(&mut world, ed.ids.camera_align_to_view);
+        let (aligned_pos, aligned_rot) = world_pose_of(&world, cam);
+        assert!(
+            (aligned_pos - expected_eye).length() < 1e-3,
+            "aligned world pos {aligned_pos:?} != {expected_eye:?}"
+        );
+        let aligned_fwd = (aligned_rot * (-Vec3::Z)).normalize();
+        assert!(
+            (aligned_fwd - (-Vec3::Z)).length() < 1e-3,
+            "aligned forward {aligned_fwd:?} != -Z"
+        );
+        ed.run(&mut world, ed.ids.undo);
+        let restored = *world.get::<Transform>(cam).unwrap();
+        assert!((restored.translation - local_before.translation).length() < 1e-4);
+
+        // 4. Pilot Camera: one continuous multi-frame flight = ONE Undo step, respects parent.
+        let steps_before = ed.history.steps().count();
+        let before_pilot_local = *world.get::<Transform>(cam).unwrap();
+        ed.run(&mut world, ed.ids.camera_pilot);
+        ed.update(&mut world);
+        assert!(
+            ed.camera_preview
+                .is_some_and(|p| p.target == cam && p.mode == CameraPreviewMode::Pilot)
+        );
+        // Simulate 3 consecutive frames of RMB drag inside the viewport.
+        let rect = ed.view_rect.unwrap();
+        let cx = rect[0] as i32 + rect[2] as i32 / 2;
+        let cy = rect[1] as i32 + rect[3] as i32 / 2;
+        ed.event(&WindowEvent {
+            window: engine_platform::window::WindowId(0),
+            time: Instant::now(),
+            kind: WindowEventKind::CursorMoved { x: cx, y: cy },
+        });
+        ed.event(&WindowEvent {
+            window: engine_platform::window::WindowId(0),
+            time: Instant::now(),
+            kind: WindowEventKind::MouseButton {
+                button: MouseButton::Right,
+                pressed: true,
+            },
+        });
+        ed.update(&mut world);
+        for step in 1..=3 {
+            ed.event(&WindowEvent {
+                window: engine_platform::window::WindowId(0),
+                time: Instant::now(),
+                kind: WindowEventKind::CursorMoved {
+                    x: cx + step * 20,
+                    y: cy - step * 10,
+                },
+            });
+            ed.update(&mut world);
+        }
+        ed.event(&WindowEvent {
+            window: engine_platform::window::WindowId(0),
+            time: Instant::now(),
+            kind: WindowEventKind::MouseButton {
+                button: MouseButton::Right,
+                pressed: false,
+            },
+        });
+        ed.update(&mut world);
+        assert_eq!(
+            ed.history.steps().count(),
+            steps_before + 1,
+            "one continuous pilot drag must merge into exactly ONE Undo step"
+        );
+        let piloted_local = *world.get::<Transform>(cam).unwrap();
+        assert!(
+            piloted_local
+                .rotation
+                .dot(before_pilot_local.rotation)
+                .abs()
+                < 0.999,
+            "piloting should rotate the camera"
+        );
+        // Single Undo reverts the entire continuous pilot flight!
+        ed.run(&mut world, ed.ids.undo);
+        let after_undo = *world.get::<Transform>(cam).unwrap();
+        assert!(
+            after_undo.rotation.dot(before_pilot_local.rotation).abs() > 0.9999,
+            "one Undo must revert the full pilot movement"
+        );
+        ed.run(&mut world, ed.ids.camera_exit_preview);
+
+        // 5. Pick Focus Distance uses PLANE distance (dot product), NOT Euclidean distance!
+        // Camera world pos = (13, 2, 0), world forward = -X (parent rotated +90 deg around Y).
+        // Hit point at (3, 2, 10): forward offset = 10.0 m, lateral offset = 10.0 m.
+        // Euclidean would be sqrt(200) ~= 14.142 m; plane distance MUST be exact 10.0 m!
+        let (cam_pos, cam_rot) = world_pose_of(&world, cam);
+        let cam_fwd = (cam_rot * (-Vec3::Z)).normalize();
+        let off_axis_hit = cam_pos + cam_fwd * 10.0 + (cam_rot * Vec3::X) * 10.0;
+        assert!(
+            ((off_axis_hit - cam_pos).length() - 14.142_136).abs() < 1e-3,
+            "sanity check: Euclidean distance is ~14.14 m"
+        );
+        ed.run(&mut world, ed.ids.camera_pick_focus);
+        let pick = ed.focus_pick.expect("focus pick active");
+        ed.apply_focus_distance(&mut world, pick, off_axis_hit);
+        assert!(ed.focus_pick.is_none());
+        let picked_dist = world
+            .get::<PostProcess>(cam)
+            .unwrap()
+            .depth_of_field
+            .focus_distance;
+        assert!(
+            (picked_dist - 10.0).abs() < 1e-4,
+            "focus distance must be plane distance 10.0 m, not Euclidean ({picked_dist})"
+        );
+        // Undo reverts focus distance cleanly.
+        ed.run(&mut world, ed.ids.undo);
+        assert!(
+            (world
+                .get::<PostProcess>(cam)
+                .unwrap()
+                .depth_of_field
+                .focus_distance
+                - 6.0)
+                .abs()
+                < 1e-4
         );
 
         let _ = std::fs::remove_dir_all(&dir);

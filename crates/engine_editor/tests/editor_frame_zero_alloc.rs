@@ -282,6 +282,14 @@ fn the_editors_frames_do_not_allocate() {
             shutter: 0.5,
             ..engine_runtime::Camera::perspective(60f32.to_radians(), 0.1, 200.0)
         },
+        engine_app::PostProcess {
+            depth_of_field: engine_app::PostDof {
+                mode: engine_app::PostOverride::Override,
+                focus_distance: 4.5,
+                ..engine_app::PostDof::default()
+            },
+            ..engine_app::PostProcess::default()
+        },
     ));
     let post_a = player.world_mut().spawn((
         SceneId::new(),
@@ -298,7 +306,10 @@ fn the_editors_frames_do_not_allocate() {
         Transform::IDENTITY,
         engine_app::PostProcess::default(),
     ));
-    for (label, entity) in [("Camera Details", cam), ("Post-Process Controls", post_a)] {
+    for (label, entity) in [
+        ("Camera Details + DoF Gizmo", cam),
+        ("Post-Process Controls", post_a),
+    ] {
         game.select(Some(entity));
         for n in 0..120 {
             frame(n, &mut player, &mut game, &mut overlay);
@@ -315,6 +326,30 @@ fn the_editors_frames_do_not_allocate() {
             after_phase - before_phase
         );
     }
+    // E14.5 PR 2: Look Through Camera & Pilot Camera (aspect-ratio frame guides + banner +
+    // mirrored Camera/PostProcess) must allocate 0 bytes in steady state.
+    game.select(Some(cam));
+    for (label, cmd) in [
+        ("Look Through Camera", "camera.look_through"),
+        ("Pilot Camera", "camera.pilot"),
+    ] {
+        assert!(game.run_command(player.world_mut(), cmd));
+        for n in 0..120 {
+            frame(n, &mut player, &mut game, &mut overlay);
+        }
+        let before_phase = ALLOCATIONS.load(Ordering::Relaxed);
+        COUNTING.with(|c| c.set(true));
+        for n in 0..120 {
+            frame(n, &mut player, &mut game, &mut overlay);
+        }
+        COUNTING.with(|c| c.set(false));
+        let after_phase = ALLOCATIONS.load(Ordering::Relaxed);
+        println!(
+            "{} allocations in 120 frames during {label}",
+            after_phase - before_phase
+        );
+    }
+    assert!(game.run_command(player.world_mut(), "camera.exit_preview"));
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     if allocations > 0
         && let Ok(traces) = TRACES.lock()
