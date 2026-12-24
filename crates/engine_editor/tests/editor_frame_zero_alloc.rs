@@ -191,6 +191,38 @@ fn the_editors_frames_do_not_allocate() {
     assert_eq!(game.selection(), [crate_3], "still selected");
     let base = ALLOCATIONS.load(Ordering::Relaxed);
     println!("{base} allocations in 240 frames of the editor");
+    // A selected 3D Hinge joint with limits: gizmo, Anchor A/B handles, filtered inspector.
+    let other = engine_scene::find_named(player.world_mut(), "Crate 1").unwrap();
+    let joint_entity = player.world_mut().spawn((
+        SceneId::new(),
+        Name::new("DoorHinge"),
+        Transform::from_xyz(2.0, 0.0, 0.0),
+        engine_app::Joint {
+            kind: engine_app::JointKind::Hinge,
+            body_a: crate_3,
+            target: engine_app::JointTarget::Body,
+            body_b: other,
+            limits_enabled: true,
+            min_limit: -core::f32::consts::FRAC_PI_4,
+            max_limit: core::f32::consts::FRAC_PI_2,
+            ..engine_app::Joint::default()
+        },
+    ));
+    game.select(Some(joint_entity));
+    for n in 0..240 {
+        if n == 120 {
+            COUNTING.with(|c| c.set(true));
+        }
+        frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    let after_joint = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 frames with a selected 3D Joint",
+        after_joint - base
+    );
+    // Deselect back to crate_3 for the 2D collider tool checks.
+    game.select(Some(crate_3));
     // The selected polygon in point editing and a capsule in the full overlay.
     use engine_app::{Collider2d, ColliderShape2d};
     use engine_core::math::Vec2;
@@ -202,7 +234,6 @@ fn the_editors_frames_do_not_allocate() {
             ..Default::default()
         },
     );
-    let other = engine_scene::find_named(player.world_mut(), "Crate 1").unwrap();
     player.world_mut().insert(
         other,
         Collider2d {
@@ -224,7 +255,7 @@ fn the_editors_frames_do_not_allocate() {
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     println!(
         "{} allocations in 120 frames with 2D collider tools",
-        allocations - base
+        allocations - after_joint
     );
     player.world_mut().insert(
         crate_3,

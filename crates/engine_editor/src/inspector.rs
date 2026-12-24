@@ -398,6 +398,14 @@ impl Inspector {
                 Some(Kind::Choice)
             } else if is_numeric_bool(world, component, path) {
                 Some(Kind::Bool)
+            } else if is_joint_angle_limit(world, component, base, path) {
+                Some(Kind::Numbers {
+                    len: 1,
+                    quantity: Quantity::Angle,
+                    element: ty,
+                    stride: ty.size as u16,
+                    degrees: true,
+                })
             } else {
                 kind_of(ty, attrs, path)
             };
@@ -561,6 +569,28 @@ fn is_numeric_bool(world: &World, component: ComponentId, path: &str) -> bool {
     world.component_id::<engine_app::Sprite>() == Some(component) && path == "unlit"
 }
 
+/// `Joint.min_limit` / `max_limit` are stored in radians when `JointKind::Hinge` and shown
+/// in degrees in the inspector (metres for `Distance` / `Slider`).
+///
+/// # Safety
+///
+/// `base` points to a live value of the component identified by `component` in `world`.
+unsafe fn is_joint_angle_limit(
+    world: &World,
+    component: ComponentId,
+    base: *const u8,
+    path: &str,
+) -> bool {
+    if world.component_id::<engine_app::Joint>() != Some(component)
+        || !matches!(path, "min_limit" | "max_limit")
+    {
+        return false;
+    }
+    // SAFETY: `ComponentId` matched via `TypeId` guarantees `engine_app::Joint` at `base`.
+    let joint = unsafe { &*base.cast::<engine_app::Joint>() };
+    joint.kind == engine_app::JointKind::Hinge
+}
+
 /// Conditional field visibility in the inspector so only applicable fields appear.
 ///
 /// # Safety
@@ -574,6 +604,34 @@ unsafe fn field_visible(
 ) -> bool {
     // SAFETY: `ComponentId` matched via `TypeId` guarantees the exact Rust type at `base`.
     unsafe {
+        if world.component_id::<engine_app::Joint>() == Some(component) {
+            let joint = &*base.cast::<engine_app::Joint>();
+            let has_axis = matches!(
+                joint.kind,
+                engine_app::JointKind::Hinge | engine_app::JointKind::Slider
+            );
+            let has_limits = matches!(
+                joint.kind,
+                engine_app::JointKind::Hinge
+                    | engine_app::JointKind::Distance
+                    | engine_app::JointKind::Slider
+            );
+            return match path {
+                "body_b" => joint.target == engine_app::JointTarget::Body,
+                "auto_target_anchor" => joint.kind != engine_app::JointKind::Distance,
+                "anchor_b" => {
+                    joint.kind == engine_app::JointKind::Distance || !joint.auto_target_anchor
+                }
+                "axis" => has_axis,
+                "limits_enabled" => has_limits,
+                "min_limit" | "max_limit" => has_limits && joint.limits_enabled,
+                "spring_frequency" | "spring_damping" => {
+                    has_limits
+                        && (joint.kind == engine_app::JointKind::Distance || joint.limits_enabled)
+                }
+                _ => true,
+            };
+        }
         if world.component_id::<engine_app::Light2d>() == Some(component) {
             let light = &*base.cast::<engine_app::Light2d>();
             return match light.kind() {
@@ -1396,5 +1454,115 @@ mod tests {
             );
         }
         assert_eq!(world.get::<Sprite>(sp).unwrap().unlit, 1);
+    }
+
+    #[test]
+    fn joint_fields_filter_by_kind_and_hinge_limits_edit_in_degrees() {
+        use engine_app::{Joint, JointKind, JointTarget};
+
+        let mut world = World::new();
+        let a = world.spawn((Name::new("BodyA"),));
+        let b = world.spawn((Name::new("BodyB"),));
+        let mut defaults = Defaults::new();
+        let paths = AssetPaths::new();
+        let mut inspector = Inspector::new();
+
+        // Fixed + World hides body_b, anchor_b (auto), axis, limits, springs.
+        let j = world.spawn((Joint::fixed_to_world(a),));
+        inspector.build(&world, j, &paths, &mut defaults, None);
+        fn names(ins: &Inspector) -> Vec<&str> {
+            let s = ins.sections().iter().find(|s| s.title == "Joint").unwrap();
+            ins.properties()[s.properties.clone()]
+                .iter()
+                .map(|p| ins.name(p))
+                .collect()
+        }
+        assert_eq!(
+            names(&inspector),
+            [
+                "enabled",
+                "kind",
+                "body_a",
+                "target",
+                "anchor_a",
+                "auto_target_anchor",
+                "collide_connected",
+            ]
+        );
+
+        // Hinge + Body + limits_enabled shows body_b, axis, limits (in degrees!), springs.
+        world.insert(
+            j,
+            Joint {
+                kind: JointKind::Hinge,
+                body_a: a,
+                target: JointTarget::Body,
+                body_b: b,
+                limits_enabled: true,
+                min_limit: -core::f32::consts::FRAC_PI_4,
+                max_limit: core::f32::consts::FRAC_PI_2,
+                ..Joint::default()
+            },
+        );
+        inspector.build(&world, j, &paths, &mut defaults, None);
+        assert!(names(&inspector).contains(&"body_b"));
+        assert!(names(&inspector).contains(&"axis"));
+        assert!(names(&inspector).contains(&"min_limit"));
+        assert!(names(&inspector).contains(&"max_limit"));
+        assert!(names(&inspector).contains(&"spring_frequency"));
+
+        let max_p = *inspector
+            .properties()
+            .iter()
+            .find(|p| inspector.name(p) == "max_limit")
+            .unwrap();
+        assert!(matches!(max_p.kind, Kind::Numbers { degrees: true, .. }));
+        assert_eq!(inspector.values(&max_p).next(), Some("90"));
+        // Typing 60 degrees stores pi/3 radians in Joint.max_limit.
+        // SAFETY: `ptr` points to live `Joint`.
+        unsafe {
+            write_numbers(
+                &max_p,
+                world.get_raw_mut(j, max_p.component).unwrap().as_ptr(),
+                [60.0, 0.0, 0.0, 0.0],
+            );
+        }
+        assert!(
+            (world.get::<Joint>(j).unwrap().max_limit - core::f32::consts::FRAC_PI_3).abs() < 1e-5
+        );
+
+        // Slider shows min_limit/max_limit in metres (degrees: false).
+        world.insert(
+            j,
+            Joint {
+                kind: JointKind::Slider,
+                body_a: a,
+                target: JointTarget::Body,
+                body_b: b,
+                limits_enabled: true,
+                min_limit: -1.5,
+                max_limit: 2.0,
+                ..Joint::default()
+            },
+        );
+        inspector.build(&world, j, &paths, &mut defaults, None);
+        let slider_max = *inspector
+            .properties()
+            .iter()
+            .find(|p| inspector.name(p) == "max_limit")
+            .unwrap();
+        assert!(matches!(
+            slider_max.kind,
+            Kind::Numbers { degrees: false, .. }
+        ));
+        assert_eq!(inspector.values(&slider_max).next(), Some("2"));
+
+        // Distance hides auto_target_anchor and always shows anchor_b + springs.
+        world.insert(j, Joint::distance(a, b, Vec3::ZERO, Vec3::X));
+        inspector.build(&world, j, &paths, &mut defaults, None);
+        let dist_names = names(&inspector);
+        assert!(!dist_names.contains(&"auto_target_anchor"));
+        assert!(dist_names.contains(&"anchor_b"));
+        assert!(dist_names.contains(&"spring_frequency"));
     }
 }

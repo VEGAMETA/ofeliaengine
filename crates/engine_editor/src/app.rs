@@ -73,6 +73,10 @@ use crate::highlight::Language;
 use crate::icons;
 use crate::input::{Button, InputCollector, Stroke};
 use crate::inspector::{self, Defaults, Inspector, Kind, Property};
+use crate::joint_handles::{
+    JointAnchor, JointDrag, JointHandles, JointLineKind, is_error as joint_is_error, joint_lines,
+    preview as joint_preview, static_diagnostic as joint_static_diagnostic,
+};
 use crate::paint::{UiText, paint};
 use crate::script::{self, Effect, Script};
 use crate::session::{
@@ -95,9 +99,9 @@ use engine_app::project_settings::{InputSettings, SETTINGS_FOLDER};
 use engine_app::scripts::{ErrorStops, Place, Resume};
 use engine_app::{
     AppError, AssetMeta, AudioListener, AudioSource, AudioSource3D, Brush, BrushGroup, BrushOp,
-    BrushShape, ColliderState, Game, Light2d, LightKind2d, MaterialFile, Model, ModelCollider,
-    Occluder2d, Overlay, OverlayOutput, OverlayPass, Player, PlayerSettings, ReverbZone, Setup,
-    Window, builtin,
+    BrushShape, ColliderState, Game, Joint, JointDiagnostic, JointTarget, Light2d, LightKind2d,
+    MaterialFile, Model, ModelCollider, Occluder2d, Overlay, OverlayOutput, OverlayPass, Player,
+    PlayerSettings, ReverbZone, Setup, Window, builtin,
 };
 use engine_core::math::{Affine3A, Quat, Vec2, Vec3, Vec4, look_at, vulkan_orthographic};
 use engine_ecs::{ComponentId, Entity, GlobalTransform, QueryState, Transform, World};
@@ -135,7 +139,7 @@ pub type Start<G> = fn(&mut Player) -> Result<G, Error>;
 /// entity's name), its label in its group, and its icon, the same in the menu, the tree and
 /// the palette. The menu groups them ([`ADD_MESHES`], [`ADD_BLOCKOUT`], [`ADD_LIGHTS`],
 /// [`ADD_SOUND`]).
-const ADD: [(&str, &str, &str); 26] = [
+const ADD: [(&str, &str, &str); 27] = [
     ("Point", "Point", icons::NODE_3D),
     ("Cube", "Cube", icons::CUBE),
     ("Sphere", "Sphere", icons::SPHERE),
@@ -162,6 +166,7 @@ const ADD: [(&str, &str, &str); 26] = [
     ("Directional Light 2D", "Directional Light 2D", icons::SUN),
     ("Ambient Light 2D", "Ambient Light 2D", icons::LIGHT),
     ("Occluder 2D", "Occluder 2D", icons::CUBE),
+    ("Joint", "Joint", icons::CUBE),
 ];
 
 /// The add menu's groups: its meshes, its blockout brushes, its lights (the owner,
@@ -173,6 +178,8 @@ const ADD_2D_LIGHTING: [usize; 5] = [21, 22, 23, 24, 25];
 /// Its sounds (ADR 0107 E11, `docs/research/ux/sound.md`): one heard as it is, one in the
 /// world, the listener, a reverb zone.
 const ADD_SOUND: [usize; 4] = [17, 18, 19, 20];
+/// 3D physics objects (E14.3).
+const ADD_PHYSICS: [usize; 1] = [26];
 
 /// The first of the add menu's brushes (tests add one).
 #[cfg(test)]
@@ -794,6 +801,8 @@ struct FrameLists {
     part_options: Vec<&'static str>,
     /// A bus field's open list (E11-3d).
     bus_options: Vec<&'static str>,
+    /// An entity reference field's open list (E14.3).
+    entity_options: Vec<&'static str>,
     /// An animator's clip field's list: the active character's clips (ADR 0124's E12-2).
     clip_options: Vec<&'static str>,
     /// The active character's clips (ADR 0124's E12-1b).
@@ -3004,6 +3013,12 @@ enum Reach {
     ZoneFade,
     /// View: Sound Ranges (E11-4c): every source's outer ring and every zone's box, dim.
     Range,
+    /// A 3D physics joint's primary geometry (E14.3).
+    Joint,
+    /// A 3D physics joint's allowed motion range (limits/stops).
+    JointLimit,
+    /// An invalid or broken 3D physics joint diagnostic highlight.
+    JointError,
 }
 
 impl Reach {
@@ -3017,6 +3032,9 @@ impl Reach {
             Reach::Range => Vec4::new(0.45, 0.95, 0.75, 0.22),
             Reach::Zone => Vec4::new(0.8, 0.6, 1.0, 0.85),
             Reach::ZoneFade => Vec4::new(0.8, 0.6, 1.0, 0.35),
+            Reach::Joint => Vec4::new(0.25, 0.9, 1.0, 0.9),
+            Reach::JointLimit => Vec4::new(1.0, 0.72, 0.2, 0.85),
+            Reach::JointError => Vec4::new(1.0, 0.28, 0.25, 0.95),
         }
     }
 }
@@ -3749,6 +3767,8 @@ struct Editor {
     /// In Play, what the active character's graph does (`Run · 0.42 s`), for the
     /// inspector's Graph row (E12-5e); empty otherwise.
     anim_status: String,
+    /// Live diagnostic of the active entity's [`Joint`] while playing (E14.3).
+    live_joint_diag: Option<JointDiagnostic>,
     /// The character the shown graph tab watches in Play (E12-5e).
     anim_watched: Option<Entity>,
     /// In Play, the active character's graph's parameters as its last tick left them, for
@@ -3822,6 +3842,8 @@ struct Editor {
     part_drag: Option<PartDrag>,
     /// A bus field's list while it is open (E11-3d): `master` and the mixer's buses.
     bus_choices: Vec<String>,
+    /// Scene entities for an open `Entity` reference picker in the inspector (E14.3).
+    entity_choices: Vec<(Entity, String)>,
     /// The room the player hears (E11-2c), taken with the meters, and its texts for the
     /// inspector: what it follows, decay, size, damping, pre-delay, level.
     room_heard: Option<engine_app::RoomHeard>,
@@ -4033,6 +4055,11 @@ struct Editor {
     hovered_sound: Option<SoundHandle>,
     sound_drag: Option<SoundDrag>,
     sound_label: String,
+    /// The active 3D physics [`Joint`]'s anchor handles (E14.3), hover/drag state and label.
+    phys_joint_handles: JointHandles,
+    hovered_phys_joint: Option<JointAnchor>,
+    phys_joint_drag: Option<JointDrag>,
+    phys_joint_label: String,
     /// The gizmo's handle under the pointer.
     hovered_handle: Option<Handle>,
     /// The gizmo along the active entity's axes (Space), else the world's.
@@ -4471,6 +4498,8 @@ fn kind_of(world: &World, e: Entity) -> (&'static str, &'static str) {
         (icon, "Light")
     } else if world.get::<Occluder2d>(e).is_some() {
         (icons::CUBE, "Occluder 2D")
+    } else if world.get::<Joint>(e).is_some() {
+        (icons::CUBE, "Joint")
     } else if let Some(model) = world.get::<Model>(e) {
         (model_icon(model), "Model")
     } else if let Some(brush) = world.get::<Brush>(e) {
@@ -4681,6 +4710,9 @@ fn spawn(world: &mut World, what: usize, name: &str, at: Vec3) -> Entity {
         }
         25 => {
             world.insert(e, Occluder2d::default());
+        }
+        26 => {
+            world.insert(e, Joint::default());
         }
         9..=16 => {
             let brush = match what {
@@ -4936,6 +4968,7 @@ impl Editor {
             anims_due: Vec::new(),
             anim_closed: Vec::new(),
             anim_status: String::new(),
+            live_joint_diag: None,
             anim_watched: None,
             live_params: Vec::new(),
             live_entity: None,
@@ -4977,6 +5010,7 @@ impl Editor {
             part_options: Vec::new(),
             part_drag: None,
             bus_choices: Vec::new(),
+            entity_choices: Vec::new(),
             room_heard: None,
             room_texts: Default::default(),
             snapshot_menu: false,
@@ -5098,6 +5132,10 @@ impl Editor {
             hovered_sound: None,
             sound_drag: None,
             sound_label: String::new(),
+            phys_joint_handles: JointHandles::default(),
+            hovered_phys_joint: None,
+            phys_joint_drag: None,
+            phys_joint_label: String::new(),
             hovered_handle: None,
             local_axes: false,
             key_preset: KeyPreset::default(),
@@ -5804,6 +5842,10 @@ impl Editor {
         let mut fields: Vec<Field<'_>> = recycle(std::mem::take(&mut self.lists.fields));
         let mut bus_options: Vec<&str> = recycle(std::mem::take(&mut self.lists.bus_options));
         bus_options.extend(self.bus_choices.iter().map(String::as_str));
+        let mut entity_options: Vec<&str> = recycle(std::mem::take(&mut self.lists.entity_options));
+        entity_options.extend(self.entity_choices.iter().map(|(_, s)| s.as_str()));
+        let joint_comp = world.component_id::<Joint>();
+        let active_joint = self.active().and_then(|e| world.get::<Joint>(e).copied());
         // The Animation tab's timeline (ADR 0124's E12-3a) names whose clips they are:
         // found once, before the lists below borrow the Clips.
         if self.bottom == Some(ANIMATION_TAB)
@@ -5981,6 +6023,36 @@ impl Editor {
                         play: None,
                     }
                 }
+                Kind::Text if engine_scene::text::is_entity(p.ty) => {
+                    let missing = p.mixed == 0
+                        && joint_comp == Some(p.component)
+                        && active_joint.is_some_and(|j| {
+                            let field = self.inspector.name(p);
+                            let diag = self
+                                .live_joint_diag
+                                .unwrap_or_else(|| joint_static_diagnostic(world, &j));
+                            (field == "body_a"
+                                && matches!(
+                                    diag,
+                                    JointDiagnostic::MissingBodyA
+                                        | JointDiagnostic::BodyAHasNoPhysics
+                                        | JointDiagnostic::SameBody
+                                ))
+                                || (field == "body_b"
+                                    && matches!(
+                                        diag,
+                                        JointDiagnostic::MissingBodyB
+                                            | JointDiagnostic::BodyBHasNoPhysics
+                                            | JointDiagnostic::SameBody
+                                    ))
+                        });
+                    Widget::Choice {
+                        current: first,
+                        open: (open == Some((p.component, p.offset)))
+                            .then_some(entity_options.as_slice()),
+                        missing,
+                    }
+                }
                 Kind::Text => Widget::Text(first),
             };
             Field {
@@ -6004,6 +6076,7 @@ impl Editor {
         let scale_value: [&str; 1];
         let mut live_values: Vec<&str> = recycle(std::mem::take(&mut self.lists.live_values));
         let mut live_fields: Vec<Field<'_>> = recycle(std::mem::take(&mut self.lists.live_fields));
+        let joint_diag_fields: [Field<'_>; 1];
         self.live_section = None;
         let bus_values: [&str; 3];
         let snapshot_value: [&str; 1];
@@ -6528,6 +6601,25 @@ impl Editor {
                     removable: s.title != "Transform",
                 })
             }));
+            if let Some(j) = active_joint {
+                let diag = self
+                    .live_joint_diag
+                    .unwrap_or_else(|| joint_static_diagnostic(world, &j));
+                if joint_is_error(diag) {
+                    joint_diag_fields = [Field {
+                        name: "issue",
+                        widget: Widget::Text(diag.message()),
+                        changed: false,
+                        key: None,
+                    }];
+                    sections.push(Section {
+                        title: "Joint Warning",
+                        fields: &joint_diag_fields[..],
+                        script: "",
+                        removable: false,
+                    });
+                }
+            }
             // In Play, what the active character's graph does (ADR 0124's E12-5e), after
             // its components, then its parameters (E12-5e-2): numbers dragged or typed,
             // flags and triggers clicked; a value set is held (↺ lets it go).
@@ -6704,6 +6796,7 @@ impl Editor {
         let lights = ADD_LIGHTS.map(leaf);
         let lights_2d = ADD_2D_LIGHTING.map(leaf);
         let sound = ADD_SOUND.map(leaf);
+        let physics = ADD_PHYSICS.map(leaf);
         let group = |icon, label, children| MenuEntry {
             icon,
             label,
@@ -6717,6 +6810,7 @@ impl Editor {
             group(icons::LIGHT, "Light", &lights[..]),
             group(icons::LIGHT, "2D Lighting", &lights_2d[..]),
             group(icons::SPEAKER, "Sound", &sound[..]),
+            group(icons::CUBE, "Physics", &physics[..]),
             leaf(8),
         ];
         // The view modes' menu: the current one checked.
@@ -8020,6 +8114,7 @@ impl Editor {
         self.lists.part_values = recycle(part_values);
         self.lists.part_options = recycle(part_options);
         self.lists.bus_options = recycle(bus_options);
+        self.lists.entity_options = recycle(entity_options);
         self.lists.clip_options = recycle(clip_options);
         self.lists.clip_rows = recycle(clip_rows);
         self.lists.track_rows = recycle(track_rows);
@@ -9536,8 +9631,30 @@ impl Editor {
                 let key = (p.component, p.offset);
                 if p.attrs.hint == engine_reflect::Hint::Bus && self.open_choice != Some(key) {
                     self.fill_bus_choices();
+                } else if engine_scene::text::is_entity(p.ty) && self.open_choice != Some(key) {
+                    self.fill_entity_choices(world);
                 }
                 self.open_choice = (self.open_choice != Some(key)).then_some(key);
+            }
+            FieldAction::Choose(i) if engine_scene::text::is_entity(p.ty) => {
+                self.open_choice = None;
+                let Some(&(chosen, _)) = self.entity_choices.get(i) else {
+                    return;
+                };
+                self.history.begin(&format!("Set {title}"), None);
+                for &t in &targets {
+                    self.history.touch(world, t);
+                    if let Some(ptr) = world.get_raw_mut(t, p.component) {
+                        // SAFETY: `p.offset` holds a live `Entity` field of `p.component`.
+                        unsafe {
+                            ptr.as_ptr()
+                                .add(p.offset)
+                                .cast::<Entity>()
+                                .write_unaligned(chosen);
+                        }
+                    }
+                }
+                self.history.commit(world);
             }
             FieldAction::Choose(i) if p.attrs.hint == engine_reflect::Hint::Clip => {
                 self.open_choice = None;
@@ -10301,6 +10418,7 @@ impl Editor {
             && self.gizmo_drag.is_none()
             && self.side_drag.is_none()
             && self.sound_drag.is_none()
+            && self.phys_joint_drag.is_none()
             && self.collider_edit.is_none()
             && self.collider_trace.is_none()
             && self.face_edit.as_ref().is_none_or(|f| !f.dragging())
@@ -10329,6 +10447,7 @@ impl Editor {
                     && self.hovered_handle.is_none()
                     && self.hovered_side.is_none()
                     && self.hovered_sound.is_none()
+                    && self.hovered_phys_joint.is_none()
                     && !on_face
             });
         }
@@ -10821,6 +10940,20 @@ impl Editor {
             }
         }
         for &e in &self.selection {
+            if let Some(joint) = world.get::<Joint>(e)
+                && let Some(p) = joint_preview(world, e, self.live_joint_diag)
+            {
+                joint_lines(&p, joint, |a, b, kind| {
+                    let reach = match kind {
+                        JointLineKind::Primary => Reach::Joint,
+                        JointLineKind::Limit => Reach::JointLimit,
+                        JointLineKind::Error => Reach::JointError,
+                    };
+                    if let Some((a, b)) = segment_on_screen(&view, a, b) {
+                        self.reach_lines.push((a, b, reach));
+                    }
+                });
+            }
             let Some(g) = world.get::<GlobalTransform>(e) else {
                 continue;
             };
@@ -11440,6 +11573,7 @@ impl Editor {
             self.hovered_handle = None;
             self.handles.clear();
             self.sound_handles.clear();
+            self.phys_joint_handles.clear();
             self.hovered_side = None;
             return;
         }
@@ -11447,6 +11581,7 @@ impl Editor {
             self.hovered_handle = None;
             self.handles.clear();
             self.sound_handles.clear();
+            self.phys_joint_handles.clear();
             self.hovered_side = None;
             return;
         }
@@ -11455,7 +11590,9 @@ impl Editor {
             self.hovered_handle = None;
             self.handles.clear();
             self.sound_handles.clear();
+            self.phys_joint_handles.clear();
             self.hovered_sound = None;
+            self.hovered_phys_joint = None;
             self.hovered_side = None;
             return;
         }
@@ -11465,6 +11602,7 @@ impl Editor {
             self.hovered_handle = None;
             self.handles.clear();
             self.sound_handles.clear();
+            self.phys_joint_handles.clear();
             self.hovered_side = None;
             return;
         }
@@ -11474,6 +11612,7 @@ impl Editor {
             self.joints_frame(world, &view, cursor, scale);
             self.handles.clear();
             self.sound_handles.clear();
+            self.phys_joint_handles.clear();
             self.hovered_side = None;
             return;
         }
@@ -11485,6 +11624,11 @@ impl Editor {
         }
         // The active sound's rings and the active zone's sides likewise (E11-4b).
         if self.sound_handles_frame(world, &view, cursor, scale) {
+            self.hovered_handle = None;
+            return;
+        }
+        // The active 3D physics joint's anchor A and B handles (E14.3).
+        if self.phys_joint_handles_frame(world, &view, cursor, scale) {
             self.hovered_handle = None;
             return;
         }
@@ -12852,6 +12996,115 @@ impl Editor {
         }
     }
 
+    /// Draggable anchor A and B handles for an active [`Joint`] entity (E14.3).
+    fn phys_joint_handles_frame(
+        &mut self,
+        world: &mut World,
+        view: &ViewProj,
+        cursor: Option<Vec2>,
+        scale: f32,
+    ) -> bool {
+        if let Some(mut drag) = self.phys_joint_drag.take() {
+            if !self.input.held(Button::Left) {
+                self.layout_phys_joint_handles(world, view, scale);
+                return false;
+            }
+            if self.ui.input().keys.contains(&UiKey::Escape) && !drag.cancelled {
+                drag.cancelled = true;
+                self.history.revert(world, drag.merge);
+            } else if !drag.cancelled
+                && let Some(at) = cursor
+                && let Some(local) = drag.new_anchor(
+                    view,
+                    at,
+                    &self.snapping,
+                    self.input.shift(),
+                    self.input.ctrl(),
+                )
+            {
+                let step_name = match drag.anchor {
+                    JointAnchor::A => "Move Joint Anchor A",
+                    JointAnchor::B => "Move Joint Anchor B",
+                };
+                let e = drag.entity;
+                self.history.begin(step_name, Some(drag.merge));
+                self.history.touch(world, e);
+                if let Some(j) = world.get_mut::<Joint>(e) {
+                    match drag.anchor {
+                        JointAnchor::A => j.anchor_a = local,
+                        JointAnchor::B => {
+                            j.auto_target_anchor = false;
+                            j.anchor_b = local;
+                        }
+                    }
+                }
+                self.history.commit(world);
+            }
+            self.layout_phys_joint_handles(world, view, scale);
+            self.hovered_phys_joint = Some(drag.anchor);
+            self.phys_joint_drag = Some(drag);
+            self.write_phys_joint_label(world);
+            return true;
+        }
+        self.layout_phys_joint_handles(world, view, scale);
+        let free = !self.camera_drag
+            && self.command_palette.is_none()
+            && !self.add_open
+            && self.open_choice.is_none()
+            && self.renaming.is_none()
+            && self.gizmo_drag.is_none()
+            && self.box_drag.is_none()
+            && self.side_drag.is_none()
+            && self.sound_drag.is_none();
+        self.hovered_phys_joint = match cursor {
+            Some(at) if free && view.contains(at) => self.phys_joint_handles.hit(at, scale),
+            _ => None,
+        };
+        self.write_phys_joint_label(world);
+        if let (Some(anchor), Some(e)) = (self.hovered_phys_joint, self.phys_joint_handles.entity)
+            && self.input.pressed(Button::Left)
+            && let (Some(at), Some(p)) = (cursor, joint_preview(world, e, self.live_joint_diag))
+        {
+            self.gestures += 1;
+            self.phys_joint_drag = Some(JointDrag::start(view, at, e, anchor, &p, self.gestures));
+            return true;
+        }
+        false
+    }
+
+    fn layout_phys_joint_handles(&mut self, world: &World, view: &ViewProj, scale: f32) {
+        match self
+            .active()
+            .and_then(|e| Some((e, joint_preview(world, e, self.live_joint_diag)?)))
+        {
+            Some((e, p)) => self.phys_joint_handles.layout(view, e, &p, scale),
+            None => self.phys_joint_handles.clear(),
+        }
+    }
+
+    fn write_phys_joint_label(&mut self, world: &World) {
+        self.phys_joint_label.clear();
+        let (Some(anchor), Some(e)) = (self.hovered_phys_joint, self.phys_joint_handles.entity)
+        else {
+            return;
+        };
+        let Some(j) = world.get::<Joint>(e) else {
+            return;
+        };
+        let (tag, v) = match anchor {
+            JointAnchor::A => ("Anchor A ", j.anchor_a),
+            JointAnchor::B => ("Anchor B ", j.anchor_b),
+        };
+        self.phys_joint_label.push_str(tag);
+        self.phys_joint_label.push('(');
+        self.phys_joint_label.push_str(&transform::short(v.x));
+        self.phys_joint_label.push_str(", ");
+        self.phys_joint_label.push_str(&transform::short(v.y));
+        self.phys_joint_label.push_str(", ");
+        self.phys_joint_label.push_str(&transform::short(v.z));
+        self.phys_joint_label.push(')');
+    }
+
     /// The active brush's handles, alone in the selection or not; none for anything else.
     fn layout_sides(&mut self, world: &World, view: &ViewProj) {
         // A baked group's brushes are not drawn: no handles on them.
@@ -13252,6 +13505,26 @@ impl Editor {
             let order = self.last_root_order(world);
             let e = spawn(world, what, &name, at);
             world.insert(e, RootOrder(order));
+            if what == 26 {
+                // Pre-fill body_a (and body_b when two entities are selected) without
+                // coupling the joint to the Transform parent hierarchy.
+                let mut bodies = self
+                    .selection
+                    .iter()
+                    .copied()
+                    .filter(|&sel| sel != e && world.contains(sel));
+                let first = bodies.next();
+                let second = bodies.next();
+                if let Some(j) = world.get_mut::<Joint>(e)
+                    && let Some(first) = first
+                {
+                    j.body_a = first;
+                    if let Some(second) = second {
+                        j.body_b = second;
+                        j.target = JointTarget::Body;
+                    }
+                }
+            }
             e
         };
         self.history.touch_new(world, e);
@@ -13576,12 +13849,15 @@ impl Editor {
         }
         self.side_drag = None;
         self.sound_drag = None;
+        self.phys_joint_drag = None;
         self.box_drag = None;
         self.camera_drag = false;
         self.gizmo_shown = false;
         self.outline_items.clear();
         self.handles.clear();
         self.sound_handles.clear();
+        self.phys_joint_handles.clear();
+        self.hovered_phys_joint = None;
         if let Some(camera) = self.camera.take() {
             world.despawn(camera);
         }
@@ -14133,12 +14409,15 @@ impl Editor {
         self.gizmo_drag = None;
         self.side_drag = None;
         self.sound_drag = None;
+        self.phys_joint_drag = None;
         self.box_drag = None;
         self.camera_drag = false;
         self.gizmo_shown = false;
         self.outline_items.clear();
         self.handles.clear();
         self.sound_handles.clear();
+        self.phys_joint_handles.clear();
+        self.hovered_phys_joint = None;
         self.selection.clear();
         self.anchor = None;
         self.reveal = None;
@@ -21314,6 +21593,7 @@ impl Editor {
             self.drag = None;
             self.side_drag = None;
             self.sound_drag = None;
+            self.phys_joint_drag = None;
             if let Some(edit) = &mut self.collider_edit {
                 edit.cancel();
             }
@@ -21958,12 +22238,12 @@ impl Editor {
             let roots = self.selection_roots(world);
             if !roots.is_empty() {
                 // Each copy right after its original, numbered among its siblings.
+                // Duplicating all roots in one pass remaps cross-root entity refs
+                // (e.g. a standalone Joint entity selected together with its bodies).
                 self.history.begin("Duplicate", None);
-                let mut copies = Vec::with_capacity(roots.len());
-                for e in roots {
-                    let Some(copy) = self.history.duplicate_subtree(world, e) else {
-                        continue;
-                    };
+                let pairs = self.history.duplicate_subtrees(world, &roots);
+                let mut copies = Vec::with_capacity(pairs.len());
+                for (e, copy) in pairs {
                     let parent = world.parent(copy);
                     if parent.is_none_or(|p| world.get::<SceneId>(p).is_none()) {
                         let order = self.order_after(world, e, copy);
@@ -26328,6 +26608,14 @@ impl Editor {
         {
             crate::agraph::write_now(&mut self.anim_status, &now);
         }
+        self.live_joint_diag = if playing
+            && let Some(e) = active
+            && let Some(physics) = player.physics()
+        {
+            physics.joint_diagnostic(e)
+        } else {
+            None
+        };
         // Its parameters, for the Graph section (E12-5e-2), their rows' room kept.
         let params = active
             .filter(|_| playing && !self.anim_status.is_empty())
@@ -28902,6 +29190,24 @@ impl Editor {
             .extend(layout.order().iter().map(|b| b.name.to_owned()));
     }
 
+    /// Populates the inspector's `Entity` reference picker (E14.3): `none`, then every
+    /// scene entity in tree order.
+    fn fill_entity_choices(&mut self, world: &World) {
+        self.entity_choices.clear();
+        self.entity_choices
+            .push((Entity::NULL, String::from("none")));
+        for row in &self.rows {
+            if !world.contains(row.entity) {
+                continue;
+            }
+            let label = match world.get::<Name>(row.entity) {
+                Some(name) => name.as_str().to_owned(),
+                None => format!("entity {}", row.entity.index()),
+            };
+            self.entity_choices.push((row.entity, label));
+        }
+    }
+
     /// The object a sound dropped in the view goes onto: the one under the pointer, none
     /// with Alt (a sound of its own there).
     fn sound_target(&self) -> Option<Entity> {
@@ -30993,6 +31299,13 @@ impl Editor {
         for &e in &targets {
             self.history.touch(world, e);
             if registry.insert_default(world, e, name) {
+                // Auto-fill `Joint::body_a` with the selected entity when adding `Joint`
+                // directly onto it (E14.3).
+                if name == "Joint"
+                    && let Some(j) = world.get_mut::<Joint>(e)
+                {
+                    j.body_a = e;
+                }
                 added += 1;
             }
         }
@@ -35344,6 +35657,63 @@ fn draw_sound_handles(
     canvas.set_clip(None);
 }
 
+/// The active 3D physics [`Joint`]'s anchor A and B handles (E14.3): cyan/amber squares on
+/// dark rims, orange when hovered or dragged, with a coordinate label above the active one.
+fn draw_phys_joint_handles(
+    editor: &mut Editor,
+    rect: [u32; 4],
+    glyphs: &GlyphTexture,
+    canvas: &mut Canvas,
+) {
+    if editor.phys_joint_handles.at.is_empty() {
+        return;
+    }
+    let scale = editor.scale.max(0.5);
+    canvas.set_clip(Some(clip_of(rect)));
+    let order = Order::layer(-1);
+    for &(anchor, at) in &editor.phys_joint_handles.at {
+        let lit = editor.hovered_phys_joint == Some(anchor);
+        let color = if lit {
+            Vec4::new(1.0, 0.62, 0.18, 1.0)
+        } else {
+            match anchor {
+                JointAnchor::A => Vec4::new(0.25, 0.9, 1.0, 1.0),
+                JointAnchor::B => Vec4::new(1.0, 0.78, 0.28, 1.0),
+            }
+        };
+        canvas.draw(
+            &Quad::solid(at, Vec2::splat(11.0 * scale))
+                .color(Vec4::new(0.08, 0.08, 0.1, 0.85))
+                .order(order),
+        );
+        canvas.draw(
+            &Quad::solid(at, Vec2::splat(7.0 * scale))
+                .color(color)
+                .order(order),
+        );
+    }
+    if let Some(anchor) = editor.hovered_phys_joint
+        && !editor.phys_joint_label.is_empty()
+        && let Some(&(_, at)) = editor
+            .phys_joint_handles
+            .at
+            .iter()
+            .find(|(a, _)| *a == anchor)
+    {
+        let text = std::mem::take(&mut editor.phys_joint_label);
+        label(
+            &mut editor.text,
+            glyphs,
+            canvas,
+            at - Vec2::new(0.0, 20.0 * scale),
+            &text,
+            scale,
+        );
+        editor.phys_joint_label = text;
+    }
+    canvas.set_clip(None);
+}
+
 /// The active brush's side handles (ADR 0110 E2b-3c), under the panels: light squares on
 /// dark rims, the one under the pointer or dragged orange; while a side is dragged, its
 /// size on a label above it.
@@ -35946,6 +36316,7 @@ impl Overlay for EditorOverlay {
                 draw_overlays(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_sides(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_sound_handles(editor, rect, &self.glyphs, &mut self.canvas);
+                draw_phys_joint_handles(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_faces(editor, rect, &self.glyphs, &mut self.canvas);
                 draw_collider_handles(editor, rect, &mut self.canvas);
                 draw_joints(editor, rect, &self.glyphs, &mut self.canvas);
@@ -50398,6 +50769,200 @@ return Coin
         ed.edit_live_param(&mut world, event(1, FieldAction::Reset));
         assert_eq!(*ed.holds_due.last().unwrap(), (fox, 0, None));
         assert!(!ed.live_holds.contains(&(fox, 0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E14.3 PR 3: Adding `Joint` as a component auto-fills `body_a`, Add -> Physics -> Joint
+    /// creates a standalone unparented entity pre-filling `body_a`/`body_b`, inspector entity
+    /// picker & warning banner reflect validity, and Undo/Redo round-trips cleanly.
+    #[test]
+    fn joints_add_auto_fill_inspector_picker_and_handles_undo_redo() {
+        let dir = project("joints-editor");
+        let (mut world, mut ed) = start(&dir);
+        let a = world.spawn((
+            SceneId::new(),
+            Name::new("DoorFrame"),
+            Transform::from_xyz(0.0, 1.0, 0.0),
+            GlobalTransform(Affine3A::from_translation(Vec3::new(0.0, 1.0, 0.0))),
+        ));
+        let b = world.spawn((
+            SceneId::new(),
+            Name::new("DoorLeaf"),
+            Transform::from_xyz(1.0, 1.0, 0.0),
+            GlobalTransform(Affine3A::from_translation(Vec3::new(1.0, 1.0, 0.0))),
+        ));
+
+        // 1. Add Component -> Joint on selected entity auto-fills body_a = selected.
+        ed.select_only(a);
+        ed.add_component(&mut world, "Joint");
+        assert_eq!(world.get::<Joint>(a).unwrap().body_a, a);
+        ed.history.undo(&mut world);
+        assert!(world.get::<Joint>(a).is_none(), "Undo removes added Joint");
+        ed.history.redo(&mut world);
+        assert_eq!(
+            world.get::<Joint>(a).unwrap().body_a,
+            a,
+            "Redo restores Joint"
+        );
+        ed.history.undo(&mut world);
+
+        // 2. Add -> Physics -> Joint with two selected entities creates a standalone unparented
+        // Joint entity pre-filling body_a = a, body_b = b.
+        ed.selection = vec![a, b];
+        ed.add(&mut world, 26);
+        let joint_entity = ed.active().unwrap();
+        assert_ne!(joint_entity, a);
+        assert_ne!(joint_entity, b);
+        assert_eq!(
+            world.parent(joint_entity),
+            None,
+            "Joint must stay unparented"
+        );
+        let j = *world.get::<Joint>(joint_entity).unwrap();
+        assert_eq!((j.body_a, j.body_b, j.target), (a, b, JointTarget::Body));
+
+        // 3. Entity picker populates all scene entities and edits body_b with Undo/Redo.
+        ed.update(&mut world);
+        ed.fill_entity_choices(&world);
+        assert_eq!(ed.entity_choices[0].0, Entity::NULL);
+        assert!(ed.entity_choices.iter().any(|&(e, _)| e == a));
+        assert!(ed.entity_choices.iter().any(|&(e, _)| e == b));
+
+        // Broken joint (body_b = NULL in Body mode) shows Joint Warning in inspector.
+        world.get_mut::<Joint>(joint_entity).unwrap().body_b = Entity::NULL;
+        ed.update(&mut world);
+        assert!(
+            !texts(&ed, "Joint Warning").is_empty(),
+            "missing body_b must surface Joint Warning in inspector"
+        );
+        // Assigning body_b clears the warning and lays out both A and B viewport handles.
+        world.get_mut::<Joint>(joint_entity).unwrap().body_b = b;
+        ed.update(&mut world);
+        assert!(
+            texts(&ed, "Joint Warning").is_empty(),
+            "valid joint must not show Joint Warning"
+        );
+        assert_eq!(
+            ed.phys_joint_handles.at.len(),
+            2,
+            "both anchor A and B handles must be available"
+        );
+        assert!(
+            ed.reach_lines.iter().any(|&(_, _, r)| r == Reach::Joint),
+            "selected Joint must draw viewport gizmo lines"
+        );
+
+        // 4. Dragging Anchor B moves anchor_b, clears auto_target_anchor, and Undo/Redo restores.
+        let handle_b = ed
+            .phys_joint_handles
+            .at
+            .iter()
+            .find(|&&(anchor, _)| anchor == JointAnchor::B)
+            .unwrap()
+            .1;
+        let orig_joint = *world.get::<Joint>(joint_entity).unwrap();
+        assert!(orig_joint.auto_target_anchor);
+        mouse(&mut ed, handle_b.to_array(), None);
+        ed.update(&mut world);
+        assert_eq!(ed.hovered_phys_joint, Some(JointAnchor::B));
+        mouse(&mut ed, handle_b.to_array(), Some(true));
+        ed.update(&mut world);
+        assert!(
+            ed.phys_joint_drag.is_some(),
+            "pressing on Anchor B handle starts a joint drag"
+        );
+        let moved_to = [handle_b.x + 60.0, handle_b.y - 20.0];
+        mouse(&mut ed, moved_to, None);
+        ed.update(&mut world);
+        mouse(&mut ed, moved_to, Some(false));
+        ed.update(&mut world);
+        let dragged = *world.get::<Joint>(joint_entity).unwrap();
+        assert!(
+            !dragged.auto_target_anchor,
+            "dragging Anchor B switches off auto_target_anchor"
+        );
+        assert!(
+            dragged.anchor_b.distance(orig_joint.anchor_b) > 0.01,
+            "Anchor B moved during drag: {:?}",
+            dragged.anchor_b
+        );
+        ed.history.undo(&mut world);
+        let undone = *world.get::<Joint>(joint_entity).unwrap();
+        assert_eq!(undone.anchor_b, orig_joint.anchor_b);
+        assert!(undone.auto_target_anchor);
+        ed.history.redo(&mut world);
+        assert_eq!(
+            world.get::<Joint>(joint_entity).unwrap().anchor_b,
+            dragged.anchor_b
+        );
+
+        // 4b. Dragging Anchor A and pressing Escape reverts cleanly without modifying the joint.
+        ed.update(&mut world);
+        let handle_a = ed
+            .phys_joint_handles
+            .at
+            .iter()
+            .find(|&&(anchor, _)| anchor == JointAnchor::A)
+            .unwrap()
+            .1;
+        let before_esc = *world.get::<Joint>(joint_entity).unwrap();
+        mouse(&mut ed, handle_a.to_array(), None);
+        ed.update(&mut world);
+        assert_eq!(ed.hovered_phys_joint, Some(JointAnchor::A));
+        assert!(ed.box_drag.is_none(), "a joint handle's drag draws no box");
+        mouse(&mut ed, handle_a.to_array(), Some(true));
+        ed.update(&mut world);
+        assert!(
+            ed.phys_joint_drag.is_some(),
+            "pressing on Anchor A handle starts a joint drag"
+        );
+        let esc_to = [handle_a.x - 50.0, handle_a.y + 30.0];
+        mouse(&mut ed, esc_to, None);
+        ed.update(&mut world);
+        assert!(
+            world
+                .get::<Joint>(joint_entity)
+                .unwrap()
+                .anchor_a
+                .distance(before_esc.anchor_a)
+                > 0.01
+        );
+        key(&mut ed, 0x1B, 0x01, true);
+        ed.update(&mut world);
+        key(&mut ed, 0x1B, 0x01, false);
+        mouse(&mut ed, esc_to, Some(false));
+        ed.update(&mut world);
+        assert_eq!(
+            world.get::<Joint>(joint_entity).unwrap().anchor_a,
+            before_esc.anchor_a,
+            "Escape reverts Anchor A drag"
+        );
+
+        // 5. Duplicating bodies + standalone joint remaps body_a/body_b to the duplicated bodies
+        // and supports Undo.
+        ed.selection = vec![a, b, joint_entity];
+        ed.run(&mut world, ed.ids.duplicate);
+        assert_eq!(ed.selection.len(), 3);
+        let dup_joint_entity = *ed
+            .selection
+            .iter()
+            .find(|&&e| world.get::<Joint>(e).is_some())
+            .expect("duplicated selection contains Joint entity");
+        let dup_bodies: Vec<Entity> = ed
+            .selection
+            .iter()
+            .copied()
+            .filter(|&e| e != dup_joint_entity)
+            .collect();
+        assert_eq!(dup_bodies.len(), 2);
+        let dup_j = *world.get::<Joint>(dup_joint_entity).unwrap();
+        assert_ne!(dup_j.body_a, a, "duplicated joint remaps body_a to copy");
+        assert_ne!(dup_j.body_b, b, "duplicated joint remaps body_b to copy");
+        assert!(dup_bodies.contains(&dup_j.body_a));
+        assert!(dup_bodies.contains(&dup_j.body_b));
+        ed.history.undo(&mut world);
+        assert!(!world.contains(dup_joint_entity));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
