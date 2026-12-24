@@ -1931,6 +1931,7 @@ Left in the core: recording on the job system.
   - **E14.7** Localization
   - **E14.8** Save games
   - **E14.9** Multiplayer and network simulation
+  - **MT-12** Non-temporal stores and CPU cache pressure, immediately after E14. Compare ordinary copies with SSE2 and runtime-dispatched AVX2 streaming stores (16 KiB–64 MiB) for texture, mesh and software video uploads on the RTX 4060 Ti and Radeon 2-CU. Separate cached and write-combined mappings, include the issuing thread's fence cost and keep zstd output cached ([ADR 0057](adr/0057-texture-streaming.md)). Measure throughput, L2/L3 misses, frame and audio p99 and audio underruns under load. Adopt only where repeatable gains justify the change without regressions.
   - **Editor follow-ups** Project-wide Luau symbol rename and find-all-references, then show Play-mode changes in the scene tree.
   - **First test games** Build a small playable 2D game and a small playable 3D game. For each, check the workflow from editing through Play to a standalone build on the reference PC and fix any blockers.
   - **COMP-1…COMP-7** Hardware compatibility comes last, once both standalone games run. Keep the [Vulkan baseline](adr/0006-vulkan-baseline-and-device.md) and routine checks on the two reference GPUs unchanged in the meantime.
