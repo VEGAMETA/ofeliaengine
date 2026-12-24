@@ -254,6 +254,23 @@ fn the_editors_frames_do_not_allocate() {
         "{} allocations in 120 frames with the trace preview",
         allocations - previous
     );
+    // Drive real network ticks even on a fast GPU. Warm the history rings
+    // and both movement directions before measuring the live counters.
+    assert!(game.run_command(player.world_mut(), "multiplayer.toggle"));
+    for n in 0..504 {
+        if n == 384 {
+            COUNTING.with(|c| c.set(true));
+        }
+        assert!(game.run_command(player.world_mut(), "multiplayer.step"));
+        frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    let previous = allocations;
+    let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 multiplayer frames",
+        allocations - previous
+    );
     if allocations > 0
         && let Ok(traces) = TRACES.lock()
     {

@@ -128,8 +128,8 @@ pub use nav_debug::{
     MAX_NAV_DEBUG_CORNERS, MAX_NAV_DEBUG_ENTRIES, NavDebugEntry, NavDebugKind, NavDebugLog,
 };
 pub use net::{
-    HitCapsule, HostOptions, NetConfig, NetEvent, NetInput, NetState, Network, PlayerId, Predicted,
-    SubTick, To,
+    HitCapsule, HostOptions, NetConfig, NetEvent, NetInput, NetState, Network, NetworkPreview,
+    PlayerId, Predicted, PreviewGame, PreviewStats, SubTick, To,
 };
 pub use overlay::{Overlay, OverlayOutput, OverlayPass, OverlayView};
 pub use physics::{SceneBodies, ScenePhysics, Trigger, TriggerShape};

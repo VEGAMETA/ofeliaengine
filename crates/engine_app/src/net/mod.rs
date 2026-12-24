@@ -18,6 +18,8 @@
 //!   the pawns it gives; events; the schema's one-shot events.
 
 mod invite;
+mod preview;
+pub use preview::{NetworkPreview, PreviewGame, PreviewStats};
 
 use engine_ecs::{Entity, QueryState, World, bytemuck};
 use engine_net::{
@@ -42,7 +44,7 @@ const EVENTS_KEPT: usize = 256;
 /// The game's network types (`PlayerSettings::network`).
 #[derive(Clone)]
 pub struct NetConfig {
-    make: Arc<dyn Fn() -> Box<dyn NetDrive> + Send + Sync>,
+    make: Arc<dyn Fn(Option<preview::Link>) -> Box<dyn NetDrive> + Send + Sync>,
     protocol_id: u64,
     input: TypeId,
     /// The server's settings when hosting (its tick rate is the player's `tick_hz`).
@@ -66,7 +68,10 @@ impl NetConfig {
     /// function on every machine.
     pub fn new<I: InputData>(schema: fn() -> NetSchema) -> Self {
         Self {
-            make: Arc::new(move || Box::new(Driver::<I>::new(schema)) as Box<dyn NetDrive>),
+            make: Arc::new(move |link| match link {
+                Some(link) => Box::new(Driver::<I, _>::new(schema, link)),
+                None => Box::new(Driver::<I, _>::new(schema, Udp)),
+            }),
             protocol_id: schema().protocol_id(),
             input: TypeId::of::<I>(),
             server: ServerSettings::default(),
@@ -75,7 +80,11 @@ impl NetConfig {
     }
 
     pub(crate) fn driver(&self, tick_hz: f64) -> Box<dyn NetDrive> {
-        let mut driver = (self.make)();
+        self.make_driver(tick_hz, None)
+    }
+
+    fn make_driver(&self, tick_hz: f64, link: Option<preview::Link>) -> Box<dyn NetDrive> {
+        let mut driver = (self.make)(link);
         driver.configure(
             ServerSettings {
                 tick_rate: tick_hz,
@@ -351,6 +360,7 @@ impl Network {
 /// The session, erased to the game's input type: what the player drives.
 pub(crate) trait NetDrive: Send {
     fn configure(&mut self, server: ServerSettings, client: ClientSettings);
+    fn client_stats(&self) -> Option<PreviewStats>;
     /// The frame's start: the game's requests, the port mapping's news.
     fn begin_frame(&mut self, world: &mut World, now: Instant);
     /// Ends the session now, whatever it is (the editor's Stop).
@@ -370,32 +380,57 @@ pub(crate) trait NetDrive: Send {
     ) -> Driven;
 }
 
-enum Session<I: InputData> {
+// Select the socket once at session creation. The shipping packet path
+// stays monomorphized, and simulated peers never open ports or start NAT.
+trait Backend: Send {
+    type Socket: engine_net_transport::DatagramSocket + Send;
+    fn bind(&self, port: u16) -> Result<Self::Socket, String>;
+    fn addresses(&self, port: u16) -> Vec<SocketAddr>;
+    fn mapper(&self, port: u16) -> Option<PortMapper>;
+}
+struct Udp;
+impl Backend for Udp {
+    type Socket = UdpSocket;
+    fn bind(&self, port: u16) -> Result<UdpSocket, String> {
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+            .map_err(|e| format!("a UDP port: {e}"))
+    }
+    fn addresses(&self, port: u16) -> Vec<SocketAddr> {
+        local_addresses(port)
+    }
+    fn mapper(&self, port: u16) -> Option<PortMapper> {
+        Some(PortMapper::start(NatConfig::default(), port))
+    }
+}
+
+enum Session<I: InputData, S: engine_net_transport::DatagramSocket> {
     Offline,
     Hosting {
-        server: Box<Server<I, Endpoint<UdpSocket>>>,
+        server: Box<Server<I, Endpoint<S>>>,
         mapper: Option<PortMapper>,
         mapped: bool,
     },
     Joined {
-        client: Box<Client<I, Endpoint<UdpSocket>>>,
+        client: Box<Client<I, Endpoint<S>>>,
         connected: bool,
     },
 }
 
 /// The session for a game whose input is `I`.
-struct Driver<I: InputData> {
+struct Driver<I: InputData, B: Backend> {
+    backend: B,
     schema: fn() -> NetSchema,
     server_settings: ServerSettings,
     client_settings: ClientSettings,
-    session: Session<I>,
+    session: Session<I, B::Socket>,
     replicated: Option<QueryState<(Entity, &'static Replicated)>>,
     gone: Vec<Entity>,
 }
 
-impl<I: InputData> Driver<I> {
-    fn new(schema: fn() -> NetSchema) -> Self {
+impl<I: InputData, B: Backend> Driver<I, B> {
+    fn new(schema: fn() -> NetSchema, backend: B) -> Self {
         Self {
+            backend,
             schema,
             server_settings: ServerSettings::default(),
             client_settings: ClientSettings::default(),
@@ -418,17 +453,11 @@ impl<I: InputData> Driver<I> {
         options: HostOptions,
         now: Instant,
     ) -> Result<(), String> {
-        let socket = UdpSocket::bind(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            options.port,
-        ))
-        .map_err(|e| format!("a UDP port: {e}"))?;
-        let port = socket
-            .as_std()
-            .local_addr()
+        let socket = self.backend.bind(options.port)?;
+        let port = engine_net_transport::DatagramSocket::local_addr(&socket)
             .map_err(|e| e.to_string())?
             .port();
-        let addresses = local_addresses(port);
+        let addresses = self.backend.addresses(port);
         let key = Key::random();
         let schema = (self.schema)();
         let endpoint = Endpoint::server(
@@ -443,9 +472,11 @@ impl<I: InputData> Driver<I> {
         )
         .map_err(|e| format!("the server: {e:?}"))?;
         let server = Server::new(endpoint, schema, self.server_settings, world);
-        let mapper = options
-            .map_port
-            .then(|| PortMapper::start(NatConfig::default(), port));
+        let mapper = if options.map_port {
+            self.backend.mapper(port)
+        } else {
+            None
+        };
         self.session = Session::Hosting {
             server: Box::new(server),
             mapper,
@@ -463,8 +494,7 @@ impl<I: InputData> Driver<I> {
 
     fn join(&mut self, world: &mut World, invite: &str, now: Instant) -> Result<(), String> {
         let token = invite::decode(invite)?;
-        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-            .map_err(|e| format!("a UDP port: {e}"))?;
+        let socket = self.backend.bind(0)?;
         let schema = (self.schema)();
         let endpoint = Endpoint::client(socket, schema.endpoint_config(), token, now)
             .map_err(|e| format!("the connection: {e:?}"))?;
@@ -504,7 +534,23 @@ impl<I: InputData> Driver<I> {
     }
 }
 
-impl<I: InputData> NetDrive for Driver<I> {
+impl<I: InputData, B: Backend> NetDrive for Driver<I, B> {
+    fn client_stats(&self) -> Option<PreviewStats> {
+        let Session::Joined { client, .. } = &self.session else {
+            return None;
+        };
+        let endpoint = client.transport();
+        let connection = endpoint
+            .connections()
+            .next()
+            .and_then(|id| endpoint.stats(id));
+        Some(PreviewStats {
+            tick: client.tick(),
+            synced: client.is_synced(),
+            client: client.stats(),
+            connection,
+        })
+    }
     fn configure(&mut self, server: ServerSettings, client: ClientSettings) {
         self.server_settings = server;
         self.client_settings = client;

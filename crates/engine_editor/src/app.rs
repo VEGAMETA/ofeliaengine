@@ -210,6 +210,7 @@ const MESSAGE_SECONDS: f32 = 4.0;
 const PROFILER_TAB: usize = 5;
 const SAVES_TAB: usize = 6;
 const LOC_TAB: usize = 7;
+const NET_TAB: usize = 8;
 /// The bottom tab of the script debugger's panel (ADR 0119 E9-1b-3).
 const DEBUGGER_TAB: usize = 2;
 /// The bottom bar's Audio tab: the mixer (E11-1).
@@ -1193,6 +1194,9 @@ struct CommandIds {
     profiler: CommandId,
     save_inspector: CommandId,
     translations: CommandId,
+    multiplayer: CommandId,
+    multiplayer_toggle: CommandId,
+    multiplayer_step: CommandId,
     open_tracy: CommandId,
     /// The mixer (E11-1): the Audio tab, a bus added to it, Play's changes taken back.
     mixer: CommandId,
@@ -1452,6 +1456,17 @@ fn commands() -> (Commands, CommandIds) {
         profiler: c.register("view.profiler", "View", "Profiler"),
         save_inspector: c.register("view.saves", "View", "Save Games and Cloud"),
         translations: c.register("view.translations", "View", "Localization Table"),
+        multiplayer: c.register("view.multiplayer", "View", "Multiplayer"),
+        multiplayer_toggle: c.register(
+            "multiplayer.toggle",
+            "Multiplayer",
+            "Start or Stop Multiplayer Preview",
+        ),
+        multiplayer_step: c.register(
+            "multiplayer.step",
+            "Multiplayer",
+            "Step Multiplayer Preview",
+        ),
         open_tracy: c.register("profiler.open_tracy", "Profiler", "Open in Tracy"),
         mixer: c.register("view.mixer", "View", "Audio Mixer"),
         add_bus: c.register("audio.add_bus", "Audio", "Add Bus"),
@@ -3936,6 +3951,7 @@ struct Editor {
     profile: crate::profile::Profile,
     save_inspector: crate::data::Saves,
     translations: crate::data::Localization,
+    multiplayer: crate::data::Multiplayer,
     profiler_text: crate::profile::ProfilerText,
     /// The scene dock shows the History (E6-4) instead of the tree; its rows (name, the
     /// scene when another tab's, done, current), made with the frame.
@@ -5049,6 +5065,7 @@ impl Editor {
             profile: crate::profile::Profile::default(),
             save_inspector: crate::data::Saves::default(),
             translations: crate::data::Localization::default(),
+            multiplayer: crate::data::Multiplayer::default(),
             profiler_text: crate::profile::ProfilerText::default(),
             pending_assets: AssetPaths::new(),
             history: {
@@ -5529,6 +5546,8 @@ impl Editor {
     fn update_frame(&mut self, world: &mut World) {
         self.save_inspector.poll();
         self.translations.poll();
+        self.multiplayer
+            .update(self.bottom == Some(NET_TAB), std::time::Instant::now());
         if let Some(page) = self.project_settings.as_mut().filter(|p| p.active) {
             page.poll();
             page.navigation.set_stats(&self.nav_stats);
@@ -7952,6 +7971,7 @@ impl Editor {
                 } else {
                     "Localization"
                 },
+                "Multiplayer",
             ],
             active_bottom: self.bottom,
             output: output_view,
@@ -7961,6 +7981,7 @@ impl Editor {
             data: match self.bottom {
                 Some(SAVES_TAB) => Some(&self.save_inspector.panel),
                 Some(LOC_TAB) => Some(&self.translations.panel),
+                Some(NET_TAB) => Some(&self.multiplayer.panel),
                 _ => None,
             },
             mixer: mixer_view,
@@ -8667,13 +8688,18 @@ impl Editor {
                 PROFILER_TAB => self.run(world, self.ids.profiler),
                 SAVES_TAB => self.run(world, self.ids.save_inspector),
                 LOC_TAB => self.run(world, self.ids.translations),
+                NET_TAB => self.run(world, self.ids.multiplayer),
                 _ => self.say(String::from(
                     "Only the Output, the Tasks, the Debugger, the Audio mixer and the Profiler \
                      are there yet (ADR 0107's phases)",
                 )),
             }
         }
-        if self.bottom == Some(LOC_TAB) {
+        if self.bottom == Some(NET_TAB) {
+            if let Some(action) = response.data_action {
+                self.multiplayer.act(action);
+            }
+        } else if self.bottom == Some(LOC_TAB) {
             if let Some(r) = response.data_search {
                 if r.cancelled {
                     self.translations.panel.search("");
@@ -21418,6 +21444,23 @@ impl Editor {
             };
         } else if id == ids.history {
             self.history_shown = !self.history_shown;
+        } else if id == ids.multiplayer_toggle || id == ids.multiplayer_step {
+            if self.bottom != Some(NET_TAB) {
+                self.bottom = Some(NET_TAB);
+                self.multiplayer.open();
+            }
+            if id == ids.multiplayer_toggle {
+                self.multiplayer.act(crate::data::Action::Button(0));
+            } else {
+                self.multiplayer.step();
+            }
+        } else if id == ids.multiplayer {
+            self.bottom = if self.bottom == Some(NET_TAB) {
+                None
+            } else {
+                self.multiplayer.open();
+                Some(NET_TAB)
+            };
         } else if id == ids.translations {
             self.bottom = if self.bottom == Some(LOC_TAB) {
                 None
@@ -31301,6 +31344,15 @@ pub struct EditorGame<G> {
 }
 
 impl<G> EditorGame<G> {
+    /// Replace the Multiplayer dock's movement test with the project's simulation.
+    /// The factory receives the total player count including the host.
+    pub fn set_multiplayer_preview(
+        &mut self,
+        make: fn(usize) -> Result<engine_app::NetworkPreview, String>,
+    ) {
+        self.shared.borrow_mut().multiplayer.configure(make);
+    }
+
     /// The viewport panel in pixels, for the player's next frame
     /// (`Player::set_view_rect`).
     pub fn view_rect(&self) -> Option<[u32; 4]> {
@@ -49348,6 +49400,26 @@ return Coin
         assert_eq!(ed.scripts[0].found, []);
         assert!(texts(&ed, "1 error").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiplayer_dock_starts_and_stops_a_private_session() {
+        let dir = project("multiplayer-dock");
+        let (mut world, mut ed) = start(&dir);
+        ed.run(&mut world, ed.ids.multiplayer);
+        ed.update(&mut world);
+        assert_eq!(ed.bottom, Some(NET_TAB));
+        assert!(!texts(&ed, "Link preset").is_empty());
+        ed.run(&mut world, ed.ids.multiplayer_toggle);
+        ed.update(&mut world);
+        assert!(!texts(&ed, "Pause").is_empty());
+        assert_eq!(ed.multiplayer.panel.rows.len(), 2);
+        ed.run(&mut world, ed.ids.multiplayer_step);
+        assert!(ed.multiplayer.panel.rows[0].cells[0].ends_with('1'));
+        ed.run(&mut world, ed.ids.multiplayer_toggle);
+        assert!(ed.multiplayer.panel.rows.is_empty());
+        ed.end_session(&mut world);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

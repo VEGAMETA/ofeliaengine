@@ -419,13 +419,22 @@ impl<I: InputData, T: Transport> Server<I, T> {
             out: Vec::with_capacity(self.settings.max_snapshot_bytes + 16),
             stats: ServerStats::default(),
         }));
-        let mut welcome = [0u8; 19];
+        // The original 19-byte welcome implies one snapshot per tick. Readers
+        // accept a suffix, so only sparse streams need the four extra bytes.
+        let mut welcome = [0u8; 23];
         welcome[0] = wire::TAG_WELCOME;
         welcome[1..9].copy_from_slice(&self.schema_hash.to_le_bytes());
         welcome[9..11].copy_from_slice(&conn.index.to_le_bytes());
         welcome[11..15].copy_from_slice(&self.tick.to_le_bytes());
         welcome[15..19].copy_from_slice(&(self.settings.tick_rate as f32).to_le_bytes());
-        let _ = self.transport.send(conn, CH_RELIABLE, &welcome);
+        let interval = self.settings.snapshot_interval.max(1);
+        let len = if interval == 1 {
+            19
+        } else {
+            welcome[19..].copy_from_slice(&interval.to_le_bytes());
+            23
+        };
+        let _ = self.transport.send(conn, CH_RELIABLE, &welcome[..len]);
         self.events.push_back(ServerEvent::ClientConnected(id));
     }
 

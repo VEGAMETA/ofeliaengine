@@ -385,3 +385,43 @@ impl Game for MyGame {
 - **Not there yet:**
   - hole punching and relays, which need a rendezvous of yours (§4);
   - dedicated servers.
+
+## 9. Multiplayer preview
+
+Choose **View → Multiplayer**. Select two to four players (including the host)
+and press **Start**. The command palette also offers `multiplayer.toggle`
+and `multiplayer.step` (start paused and advance one tick if stopped). The built-in movement test assigns a pawn to each player.
+It runs at 64 Hz without opening UDP ports or changing the edited scene.
+
+- Start on LAN. Click a guest to inspect snapshot totals, decode errors, target
+  interpolation delay, extrapolated frames and replayed ticks.
+- Switch to Wi-Fi, WAN or Reordering while running. Delays shown are one way.
+  Jitter adds a uniformly sampled delay. A preset applies to new packets in
+  both directions. Host traffic totals cover all links.
+- Select Outage for half a second and return to LAN. Held frames should rise
+  while snapshots are missing. Packet loss and visible disruption count
+  different things. A sustained outage can disconnect guests. Restart to rejoin.
+- **Pause** freezes virtual time. **Step** advances one host tick and one
+  frame per guest and leaves the session paused. Hiding the dock pauses it.
+  **Stop** releases all peer worlds. Player count can then change.
+
+### Using a game's own systems
+
+Call `EditorGame::set_multiplayer_preview(make)` with a function taking the
+total player count and returning `Result<engine_app::NetworkPreview, String>`.
+In it, call `NetworkPreview::new(&config, tick_hz, players, seed, factory)`
+with the game's `NetConfig`. The factory receives a zero-based index and
+a fresh world containing `Network`. Return a boxed `PreviewGame` per peer.
+
+Initialize the local pawn on peer zero. Handle `PlayerJoined` and grant
+ownership there just as in §8. Write independent controls in `input` and
+call the shared simulation in `tick`. A guest can replay the latter several
+times, so keep external effects out of it. The [movement test](../../crates/engine_editor/src/data/multiplayer.rs)
+is a complete example. A preview exercises headless game logic. It does
+not clone the loaded scene, run a separate renderer per guest or test NAT.
+
+For a server sending every N ticks, the client budgets N ticks plus jitter
+and a small margin. Loss adds another N. Only the default cadence is
+advertised implicitly by old servers. Both `ClientStats::extrapolated` and
+`interp_starved` count presentation frames across the whole stream. The
+second counts frames at the two-tick extrapolation limit.
