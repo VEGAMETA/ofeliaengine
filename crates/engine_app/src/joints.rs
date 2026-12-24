@@ -364,7 +364,6 @@ pub(crate) struct JointSync {
     epochs: (u64, u64, u64),
     seen: Vec<(Entity, Joint)>,
     gone: Vec<Entity>,
-    removed_bodies: Vec<Entity>,
     stale: Vec<Entity>,
     pending_retry: Vec<Entity>,
     active_set: HashSet<Entity>,
@@ -611,14 +610,12 @@ impl ScenePhysics {
             Some(sync) => sync,
             None => {
                 world.track_removals::<Joint>();
-                world.track_removals::<RigidBody>();
                 JointSync {
                     changed: QueryState::new(world),
                     all: QueryState::new(world),
                     epochs: (u64::MAX, u64::MAX, u64::MAX),
                     seen: Vec::new(),
                     gone: Vec::new(),
-                    removed_bodies: Vec::new(),
                     stale: Vec::new(),
                     pending_retry: Vec::new(),
                     active_set: HashSet::new(),
@@ -649,13 +646,8 @@ impl ScenePhysics {
             }
         }
 
-        // 2. Removed RigidBody components (outside ScenePhysics): detach dependent joints
-        // immediately so constraints never outlive their bodies.
-        sync.removed_bodies.clear();
-        world.drain_removed::<RigidBody>(|e| sync.removed_bodies.push(e));
-        let mut bodies_changed_externally = !sync.removed_bodies.is_empty();
-
-        // 3. Check active joints for despawned / replaced bodies (O(active_joints), zero alloc).
+        // Resolving both endpoints also catches in-place body replacements.
+        // Leave the RigidBody removal log to its consumer in the game.
         sync.stale.clear();
         if !self.joints.is_empty() {
             for (&joint_entity, active) in &self.joints {
@@ -670,9 +662,9 @@ impl ScenePhysics {
                 };
                 if cur_a != Some(active.body_a_id) || b_mismatch {
                     sync.stale.push(joint_entity);
-                    bodies_changed_externally = true;
                 }
             }
+            sync.stale.sort_unstable();
             for i in 0..sync.stale.len() {
                 let e = sync.stale[i];
                 if let Some(old) = self.joints.remove(&e) {
@@ -701,6 +693,11 @@ impl ScenePhysics {
                     sync.off_buf.push(e);
                 }
             }
+            // A snapshot restore or World::clear bypasses removal logs,
+            // including for invalid joints that never owned a constraint.
+            self.joint_diagnostics
+                .retain(|&entity, _| world.has::<Joint>(entity));
+            sync.off_buf.sort_unstable();
             for i in 0..sync.off_buf.len() {
                 let e = sync.off_buf[i];
                 if let Some(old) = self.joints.remove(&e) {
@@ -717,36 +714,24 @@ impl ScenePhysics {
             for (e, j) in sync.changed.iter_readonly(world) {
                 sync.seen.push((e, *j));
             }
-            // Re-evaluate joints whose body just went stale or was previously missing a body.
-            if bodies_changed_externally {
-                for i in 0..sync.stale.len() {
-                    let e = sync.stale[i];
-                    if let Some(&j) = world.get::<Joint>(e)
-                        && world.get::<Inactive>(e).is_none()
-                        && !sync.seen.iter().any(|&(se, _)| se == e)
-                    {
-                        sync.seen.push((e, j));
-                    }
+            // Changed and pending can overlap. Avoid a linear search for
+            // every unresolved joint when a scene streams in its bodies.
+            for &e in sync.stale.iter().chain(&sync.pending_retry) {
+                if let Some(&j) = world.get::<Joint>(e)
+                    && !world.has::<Inactive>(e)
+                {
+                    sync.seen.push((e, j));
                 }
             }
-            if !sync.pending_retry.is_empty() {
-                for i in 0..sync.pending_retry.len() {
-                    let e = sync.pending_retry[i];
-                    if let Some(&j) = world.get::<Joint>(e)
-                        && world.get::<Inactive>(e).is_none()
-                        && !sync.seen.iter().any(|&(se, _)| se == e)
-                    {
-                        sync.seen.push((e, j));
-                    }
-                }
-                sync.pending_retry.clear();
-            }
+            sync.pending_retry.clear();
         }
 
         if sync.seen.is_empty() {
             return Ok(0);
         }
 
+        sync.seen.sort_unstable_by_key(|&(entity, _)| entity);
+        sync.seen.dedup_by_key(|(entity, _)| *entity);
         let mut made = 0;
         for i in 0..sync.seen.len() {
             let (e, joint) = sync.seen[i];
@@ -931,13 +916,17 @@ impl ScenePhysics {
         if self.joints.is_empty() {
             return;
         }
-        let mut to_detach = Vec::new();
+        let Some(sync) = self.joint_sync.as_mut() else {
+            return;
+        };
+        sync.stale.clear();
         for (&e, active) in &self.joints {
             if active.body_a_id == body || active.body_b_id == Some(body) {
-                to_detach.push(e);
+                sync.stale.push(e);
             }
         }
-        for e in to_detach {
+        sync.stale.sort_unstable();
+        for &e in &sync.stale {
             if let Some(old) = self.joints.remove(&e) {
                 self.physics.destroy_constraint(old.constraint);
                 let diag = if old.body_a_id == body {
@@ -986,6 +975,7 @@ impl ScenePhysics {
                 initial_distance: active.frame.initial_distance,
             });
         }
+        out.sort_unstable_by_key(|state| (state.id_high, state.id_low));
     }
 
     /// Installs saved bound frames from a loaded save and clears live constraints so the

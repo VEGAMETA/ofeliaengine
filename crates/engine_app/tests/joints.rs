@@ -210,6 +210,37 @@ fn missing_body_b_disables_joint_and_never_anchors_to_world() {
 }
 
 #[test]
+fn joint_sync_preserves_game_removals_and_prunes_diagnostics_after_clear() {
+    let mut world = World::new();
+    let mut physics = deterministic_physics();
+    world.track_removals::<RigidBody>();
+    let a = spawn_box_body(
+        &mut world,
+        &mut physics,
+        Vec3::splat(0.3),
+        Transform::IDENTITY,
+        true,
+        None,
+    );
+    let joint = world.spawn((Joint::fixed_to_world(a),));
+    physics.sync_joints(&mut world).unwrap();
+    assert_eq!(physics.active_joints(), 1);
+    world.remove::<RigidBody>(a);
+    physics.sync_joints(&mut world).unwrap();
+    assert_eq!(physics.active_joints(), 0);
+    assert_eq!(
+        physics.joint_diagnostic(joint),
+        Some(JointDiagnostic::BodyAHasNoPhysics)
+    );
+    let mut removed = Vec::new();
+    world.drain_removed::<RigidBody>(|e| removed.push(e));
+    assert_eq!(removed, [a]);
+    world.clear();
+    physics.sync_joints(&mut world).unwrap();
+    assert_eq!(physics.joint_diagnostic(joint), None);
+}
+
+#[test]
 fn body_removal_recreation_and_diagnostics() {
     let mut world = World::new();
     let mut physics = deterministic_physics();

@@ -205,5 +205,7 @@ fn editor_lighting_tools_refresh_probes_gi_and_survive_play_stop() {
     );
 
     overlay.destroy(&mut player).unwrap();
+    let report = player.validation_report();
+    assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
     let _ = std::fs::remove_dir_all(&dir);
 }

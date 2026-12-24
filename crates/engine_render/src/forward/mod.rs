@@ -2551,7 +2551,11 @@ impl ForwardRenderer {
             return Some(empty_frame(fg, view, false));
         }
         let setup = self.setup(fg, view);
-        let imported = self.import(fg, ring, bindless, view, &setup)?;
+        // Sky-only frames never sample or capture reflection probes. Importing
+        // their images here would advance their tracked layout without a GPU barrier.
+        let mut sky_view = *view;
+        sky_view.reflections.probes = None;
+        let imported = self.import(fg, ring, bindless, &sky_view, &setup)?;
         // This frame's jitter, before the empty frame moves the view's frame on.
         let (_, _, clip_from_world) = jittered(view, &setup.depth_desc);
         let passes = empty_frame(fg, view, true);

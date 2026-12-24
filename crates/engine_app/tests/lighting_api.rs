@@ -150,6 +150,8 @@ fn reflection_probe_refresh_and_slot_limits_handle_deletion_and_reuse() {
     let after = player.lighting_status();
     assert_eq!(after.reflection_probes, 2);
     assert_eq!(after.reflection_waiting, 0);
+    let report = player.validation_report();
+    assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
 }
 
 #[test]
@@ -196,6 +198,8 @@ fn gi_refresh_resets_convergence_without_recreating_resources_and_handles_disabl
         assert_eq!(status.gi_probe_count, 0);
         assert_eq!(status.gi_vram_bytes, 0);
         assert!(!player.refresh_gi());
+        let report = player.validation_report();
+        assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
         return;
     }
 
@@ -243,4 +247,6 @@ fn gi_refresh_resets_convergence_without_recreating_resources_and_handles_disabl
     assert_eq!(disabled.gi_probe_count, 0);
     assert_eq!(disabled.gi_vram_bytes, 0);
     assert!(!player.refresh_gi());
+    let report = player.validation_report();
+    assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
 }

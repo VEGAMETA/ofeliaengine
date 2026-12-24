@@ -246,3 +246,6 @@ frames, Radeon 900):
   always force `LightingDebugMode::Lit`. When `Lit` is active, zero extra pipelines,
   passes, resources, or shader registers are used (verified via `perf_gate --registers` and
   75/75 golden tests on RTX 4060 Ti and Radeon 2-CU).
+- Sky-only frames skip importing the reflection images. Until the first scene draw
+  or capture, these images keep their initial layout. Lighting API, viewport and
+  Play/Stop tests check the Vulkan validation error count as well as their output.

@@ -103,7 +103,9 @@ Box2D C shim through `ScenePhysics2d` and the editor:
   - `ScenePhysics2d::save` / `restore` (wired into `Player` saves) persists dynamic body
     poses/velocities and each live joint's `BoundJoint2dFrame`, preserving exact rest
     frames and limits when loading saves taken at non-zero revolute angles or prismatic
-    offsets.
+    offsets. Live edits to limits, springs and collision policy also reuse the bound
+    frame while the bodies, joint kind, anchors and axis stay the same. A moving
+    slider therefore keeps the original zero when the user adjusts a stop.
 - **Editor authoring (`engine_editor`):**
   - **Add → Physics → Joint 2D** and **Add Component → Joint2d** auto-fill `body_a` /
     `body_b` unparented; filtered inspector edits `Revolute` limits in degrees and

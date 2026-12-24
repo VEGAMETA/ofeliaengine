@@ -269,6 +269,61 @@ fn missing_body_b_never_falls_back_to_world_and_multiple_joints_work() {
 }
 
 #[test]
+fn live_limit_edit_keeps_the_original_slider_origin() {
+    let mut world = World::new();
+    let mut phys = ScenePhysics2d::new(&mut world, Vec2::ZERO);
+    let body = spawn_box(
+        &mut world,
+        "Slider",
+        Vec2::ZERO,
+        Vec2::splat(0.3),
+        Motion2d::Dynamic,
+    );
+    let joint = world.spawn((Joint2d {
+        limits_enabled: true,
+        min_limit: 0.0,
+        max_limit: 2.0,
+        ..Joint2d::prismatic_to_world(body, Vec2::X)
+    },));
+    let dt = 1.0 / 60.0;
+    phys.step(&mut world, dt);
+    let id = phys.body_of(body).unwrap();
+    // Translation is measured along axis A from body A to fixed world B.
+    let drive = |phys: &mut ScenePhysics2d, world: &mut World, frames: usize| {
+        phys.backend_mut()
+            .set_velocity(
+                id,
+                Velocity2d {
+                    linear: Vec2::new(-2.0, 0.0),
+                    angular: 0.0,
+                },
+            )
+            .unwrap();
+        for _ in 0..frames {
+            phys.step(world, dt);
+        }
+        phys.backend().transform(id).unwrap().position.x
+    };
+    let mid = drive(&mut phys, &mut world, 24);
+    assert!((-0.9..-0.7).contains(&mid));
+    world.get_mut::<Joint2d>(joint).unwrap().max_limit = 1.25;
+    let x = drive(&mut phys, &mut world, 75);
+    assert!(
+        (x + 1.25).abs() < 0.03,
+        "limit should stay at -1.25, got {x} after editing at {mid}"
+    );
+    // An explicit anchor edit, in contrast, must change the reference.
+    let j = world.get_mut::<Joint2d>(joint).unwrap();
+    j.auto_target_anchor = false;
+    j.anchor_b = Vec2::new(-1.0, 0.0);
+    let changed = drive(&mut phys, &mut world, 75);
+    assert!(
+        (changed + 2.25).abs() < 0.03,
+        "new anchor ignored: {changed}"
+    );
+}
+
+#[test]
 fn save_and_load_at_non_zero_angle_and_offset_preserves_rest_frames() {
     let mut world = World::new();
     let mut phys = ScenePhysics2d::new(&mut world, Vec2::ZERO);

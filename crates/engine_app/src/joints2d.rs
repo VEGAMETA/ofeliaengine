@@ -496,14 +496,26 @@ impl JointSync2d {
             return;
         }
 
-        // Tear down stale constraint before rebuilding.
-        if let Some(old) = self.live.remove(&e) {
+        // Changing limits, spring tuning or contact policy while in motion
+        // must not move the hinge's zero angle or the slider's origin.
+        let preserved = self.live.remove(&e).and_then(|old| {
             let _ = backend.destroy_joint(old.id);
-        }
-
-        let restored = world
-            .get::<SceneId>(e)
-            .and_then(|id| self.restored_frames.remove(&id.as_u128()));
+            let prev = old.snapshot;
+            (old.body_a == body_a
+                && old.body_b == body_b
+                && prev.kind == joint.kind
+                && prev.target == joint.target
+                && prev.anchor_a == joint.anchor_a
+                && prev.anchor_b == joint.anchor_b
+                && prev.auto_target_anchor == joint.auto_target_anchor
+                && prev.axis == joint.axis)
+                .then_some(old.frame)
+        });
+        let restored = preserved.or_else(|| {
+            world
+                .get::<SceneId>(e)
+                .and_then(|id| self.restored_frames.remove(&id.as_u128()))
+        });
 
         let (desc, frame) = match build_desc(backend, joint, body_a, basis_a, body_b_info, restored)
         {

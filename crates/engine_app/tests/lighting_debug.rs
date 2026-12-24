@@ -373,6 +373,8 @@ fn all_six_lighting_debug_modes_render_distinct_expected_outputs() {
     ] {
         let _ = capture_mode(&mut player, &mut game, mode);
     }
+    let report = player.validation_report();
+    assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
 }
 
 #[test]
@@ -420,4 +422,6 @@ fn lighting_debug_modes_degrade_cleanly_without_gi_or_ray_queries() {
         mean_abs_diff(&probe_status, &lit) < 2.0,
         "ProbeStatus without GI should degrade cleanly to Lit"
     );
+    let report = player.validation_report();
+    assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
 }
