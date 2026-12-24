@@ -217,6 +217,110 @@ fn mispredictions_are_corrected_by_rollback() {
 }
 
 #[test]
+fn presentation_disconnect_stops_prediction() {
+    let mut sim = Sim::new(44, conditions(0, 0, 0.0), ServerSettings::default());
+    sim.add_client();
+    sim.run(1.0);
+    assert!(sim.clients[0].client.is_synced());
+    let now = sim.now();
+    let endpoint = sim.server.server.transport_mut();
+    let id = endpoint.connections().next().unwrap();
+    endpoint.disconnect(now, id);
+    sim.run(0.1);
+    let c = &sim.clients[0].client;
+    assert!(!c.is_connected() && !c.is_synced());
+    let tick = c.tick();
+    sim.run(0.25);
+    assert_eq!(sim.clients[0].client.tick(), tick);
+}
+
+#[test]
+fn presentation_sparse_snapshots_and_outage() {
+    let mut sim = Sim::new(
+        98,
+        conditions(0, 0, 0.0),
+        ServerSettings {
+            snapshot_interval: 8,
+            ..Default::default()
+        },
+    );
+    sim.server.world.spawn((
+        engine_net::Replicated::new(),
+        Mover {
+            pos: Vec3::new(-45.0, 1.0, 0.0),
+            vel: Vec3::new(3.0, 0.0, 0.0),
+        },
+    ));
+    sim.add_client();
+    sim.run(2.0);
+    let c = &sim.clients[0];
+    let (e, _) = iter_replicated(&c.world)
+        .into_iter()
+        .find(|(e, _)| c.world.has::<Mover>(*e))
+        .unwrap();
+    let mut x = c.world.get::<Mover>(e).unwrap().pos.x;
+    let mut worst = 0.0f32;
+    let mut backwards = 0;
+    let mut frames = 0;
+    let before = c.client.stats();
+    sim.run_with(5.0, |sim| {
+        let next = sim.clients[0].world.get::<Mover>(e).unwrap().pos.x;
+        worst = worst.max((next - x - 0.025).abs());
+        backwards += usize::from(next < x);
+        frames += 1;
+        x = next;
+    });
+    let stats = sim.clients[0].client.stats();
+    sim.net.set_default_conditions(conditions(0, 0, 1.0));
+    sim.run(0.35);
+    let held = sim.clients[0].client.interp_time();
+    sim.run(0.25);
+    let drift = sim.clients[0].client.interp_time() - held;
+    println!(
+        "{frames} frames, {backwards} reversals, worst error {worst} m, delay {} ticks, drift {drift} ticks",
+        stats.interp_delay
+    );
+    assert_eq!(backwards, 0);
+    assert!(worst < 0.005);
+    assert!(stats.interp_delay >= 8.0);
+    assert_eq!(stats.interp_starved, before.interp_starved);
+    assert_eq!(drift, 0.0);
+    sim.net.set_default_conditions(conditions(0, 0, 0.0));
+    sim.run(1.0);
+    assert!(sim.clients[0].client.interp_time() > held + 32.0);
+}
+
+#[test]
+fn presentation_loss_counts_frames_once_and_recovers() {
+    let mut sim = Sim::new(42, conditions(5, 0, 0.0), ServerSettings::default());
+    sim.spawn_movers(32, 12);
+    sim.add_client();
+    sim.run(2.0);
+    let c = &sim.clients[0].client;
+    let mut last = c.interp_time();
+    let before = c.stats();
+    let mut frames = 0;
+    for link in [
+        conditions(0, 0, 1.0),
+        conditions(65, 40, 0.05),
+        conditions(0, 0, 0.0),
+    ] {
+        sim.net.set_default_conditions(link);
+        sim.run_with(0.5, |sim| {
+            let now = sim.clients[0].client.interp_time();
+            assert!(now >= last, "{last} -> {now}");
+            last = now;
+            frames += 1;
+        });
+    }
+    let after = sim.clients[0].client.stats();
+    let gap = after.interp_starved - before.interp_starved;
+    assert!(gap >= 40);
+    assert!(gap + after.extrapolated - before.extrapolated <= frames);
+    assert!(after.snapshots > before.snapshots);
+}
+
+#[test]
 fn interpolation_is_smooth_under_jitter_and_loss() {
     let mut sim = Sim::new(9, conditions(40, 15, 0.05), ServerSettings::default());
     // One mover at 3 m/s along x, far from the walls.

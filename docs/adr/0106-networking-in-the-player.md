@@ -86,3 +86,18 @@
   the client, its own pawn at its newest predicted tick. The game presents the pawn
   between ticks with `alpha()`, as it presents the camera every frame.
 - The host's input is sampled before its tick, as in singleplayer.
+
+## Private simulation peers (E14.9, 2026-12-24)
+
+The driver is generic over a socket backend. Production still binds UDP and
+can start a port mapper. The preview binds a private memory socket per peer,
+without port discovery or router access. Both paths use the same schema,
+invite, channel, ownership, reconciliation and event code. Backend choice
+happens at driver creation. There is no per-packet virtual dispatch.
+
+`NetworkPreview` owns one listen host and one to three guests. Each gets
+its own ECS world and `PreviewGame` instance. A step advances one host
+tick followed by one frame per guest at the configured frequency. The
+network uses a seeded link model. Authentication and application behavior
+are independent of this seed. The host scene and renderer remain outside
+the preview. See [the rationale](../research/netcode-preview.md).

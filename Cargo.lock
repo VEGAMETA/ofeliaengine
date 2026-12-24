@@ -486,6 +486,7 @@ dependencies = [
  "engine_luau_analysis",
  "engine_material_graph",
  "engine_nav",
+ "engine_net",
  "engine_net_transport",
  "engine_physics",
  "engine_platform",

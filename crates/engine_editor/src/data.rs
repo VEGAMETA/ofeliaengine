@@ -1,4 +1,6 @@
 //! File tools (E14.8 and E14.7). All file reads, decoding and file writes run off the UI thread.
+mod multiplayer;
+pub(crate) use multiplayer::Multiplayer;
 mod localization;
 pub(crate) use localization::Localization;
 mod saves;
@@ -38,6 +40,7 @@ impl Row {
 /// A materialized page. No formatting, file access or result cloning during drawing.
 #[derive(Debug, Default)]
 pub struct Panel {
+    pub(crate) live: bool,
     pub(crate) sources: Vec<String>,
     pub(crate) source: Option<usize>,
     pub(crate) first_source: usize,

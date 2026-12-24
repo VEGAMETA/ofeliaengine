@@ -72,5 +72,7 @@ engine_loc.workspace = true
 serde_json = "1"
 # The DAP session's token, from the system's random generator (ADR 0119 E9-2).
 engine_net_transport.workspace = true
+# Multiplayer preview uses the same replication schema as a game.
+engine_net.workspace = true
 
 [dev-dependencies]

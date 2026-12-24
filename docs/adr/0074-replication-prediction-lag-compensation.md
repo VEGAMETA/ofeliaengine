@@ -165,7 +165,7 @@ the guest trails the server's by ~2 ticks).
   the stored inputs; predict the due ticks with time dilation (±5 %) toward an input
   lead of 1 + 2·jitter (+1 under loss) ticks reported by the server; send every
   unacknowledged input (≤ 32) every tick; interpolate remote entities at server time −
-  (1 + 2·jitter (+1 under loss) + 0.25) ticks, extrapolating at most 2 ticks across
+  (N + 2·jitter (+N under loss) + 0.25) ticks for snapshot interval N, extrapolating at most 2 ticks across
   holes. `Client::correction::<C>(entity)` gives the before/after of a correction for
   visual smoothing.
 - **Inputs and sub-ticks:** every input header carries the view delay (how far behind
@@ -201,10 +201,28 @@ the guest trails the server's by ~2 ticks).
   - per-component priorities and update rates, PVS/portal relevance;
   - delta-compressed inputs beyond "same as previous", input batching for slow clients;
   - visual error smoothing built in (today the game gets the correction and smooths);
-  - snapshot intervals other than every tick (`snapshot_interval` exists; the client's
-    interpolation assumes one tick and adapts through jitter);
   - a windowed demo through `engine_runtime` (the example is console-only: the runtime's
     frame loop has no hook for a dilated client clock yet).
+
+## Presentation clock (2026-12-24)
+
+Advertise the effective snapshot interval N in the reliable welcome. Keep the 19-byte
+message for N = 1. Otherwise append a little-endian u32 at offset 19. Existing
+readers accept additional bytes, and new readers default to N = 1 for an old
+server. A mixed-version pair needs the default cadence for the original timing
+guarantee. The input and snapshot formats stay unchanged.
+
+Keep snapshots queued until the welcome supplies ownership and tick duration.
+Late records still participate in baseline reconstruction. Only increasing ticks
+sample the clock. Compare the projected presentation time with the target at
+the same instant. Correct small errors at up to 10% and allow large forward
+corrections after outages. Increasing the buffer can hold presentation but
+cannot rewind its clock. Stop that clock at the newest snapshot plus two ticks,
+including the time reported for hit validation. Count stream extrapolation and
+holds once per synchronized frame. Sparse individual entity updates can still
+hold independently. Stop predicting when disconnected.
+
+See [comparison and regression measurements](../research/netcode-preview.md).
 
 ## Questions for the team
 

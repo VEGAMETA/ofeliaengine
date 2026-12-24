@@ -113,9 +113,9 @@ pub struct ClientStats {
     pub input_lead: f32,
     /// Current interpolation delay, ticks.
     pub interp_delay: f64,
-    /// Frames that showed an entity extrapolated past its newest state.
+    /// Frames with the presentation clock beyond the newest snapshot, short of the hold limit.
     pub extrapolated: u64,
-    /// Frames that held an entity at its newest state (extrapolated as far as allowed).
+    /// Frames at the stream extrapolation limit, counted once regardless of entity count.
     pub interp_starved: u64,
 }
 
@@ -220,6 +220,7 @@ pub struct Client<I: InputData, T: Transport> {
     jitter: f64,
     interp_time: f64,
     newest_snapshot: u32,
+    snapshot_interval: f64,
     // State.
     frames: Vec<Frame>,
     /// The largest decoded snapshot: (entries, words).
@@ -291,6 +292,7 @@ impl<I: InputData, T: Transport> Client<I, T> {
             jitter: 0.0,
             interp_time: 0.0,
             newest_snapshot: 0,
+            snapshot_interval: 1.0,
             frames: (0..CLIENT_FRAMES).map(|_| Frame::default()).collect(),
             frame_capacity: (0, 0),
             slots: Vec::new(),
@@ -475,9 +477,11 @@ impl<I: InputData, T: Transport> Client<I, T> {
             .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
         self.last_now = Some(now);
         let t0 = *self.t0.get_or_insert(now);
-        let local_ticks = now.saturating_duration_since(t0).as_secs_f64() / self.dt;
-
-        self.receive(world, now, local_ticks);
+        let local_seconds = now.saturating_duration_since(t0).as_secs_f64();
+        let was_synced = self.synced;
+        self.receive(world, now, local_seconds);
+        // Welcome can change the tick duration in this frame.
+        let local_ticks = local_seconds / self.dt;
         self.reconcile(world, &mut simulate);
 
         if self.synced {
@@ -492,7 +496,7 @@ impl<I: InputData, T: Transport> Client<I, T> {
                 self.accum = self.accum.min(self.dt);
             }
             // Interpolation clock: follows "server time − delay" smoothly.
-            self.advance_interp(elapsed, local_ticks);
+            self.advance_interp(if was_synced { elapsed } else { 0.0 }, local_ticks);
             for _ in 0..due {
                 self.predict_tick(world, input, &mut simulate);
             }
@@ -507,7 +511,7 @@ impl<I: InputData, T: Transport> Client<I, T> {
         self.info
     }
 
-    fn receive(&mut self, world: &mut World, now: Instant, local_ticks: f64) {
+    fn receive(&mut self, world: &mut World, now: Instant, local_seconds: f64) {
         self.transport.update(now);
         while let Some(event) = self.transport.poll_event() {
             match event {
@@ -515,6 +519,7 @@ impl<I: InputData, T: Transport> Client<I, T> {
                 Event::Disconnected(_, reason) => {
                     self.conn = None;
                     self.welcomed = false;
+                    self.synced = false;
                     self.events.push_back(ClientEvent::Disconnected(reason));
                 }
                 _ => {}
@@ -530,13 +535,19 @@ impl<I: InputData, T: Transport> Client<I, T> {
                         self.events.push_back(ClientEvent::SchemaMismatch);
                         self.transport.disconnect(now, conn);
                         self.conn = None;
+                        self.welcomed = false;
+                        self.synced = false;
                         return;
                     }
                     self.index = u16::from_le_bytes([msg[9], msg[10]]);
                     let hz = f32::from_le_bytes([msg[15], msg[16], msg[17], msg[18]]);
-                    if hz > 0.0 {
+                    if hz.is_finite() && hz > 0.0 {
                         self.dt = 1.0 / f64::from(hz);
                     }
+                    self.snapshot_interval = msg
+                        .get(19..23)
+                        .and_then(|b| b.try_into().ok())
+                        .map_or(1.0, |b| f64::from(u32::from_le_bytes(b).max(1)));
                     self.welcomed = true;
                     self.events.push_back(ClientEvent::Connected);
                 }
@@ -548,6 +559,12 @@ impl<I: InputData, T: Transport> Client<I, T> {
                 _ => {}
             }
         }
+        // Channels are independent. Leave early snapshots in the bounded
+        // transport queue until we know the owner index and tick duration.
+        if !self.welcomed {
+            return;
+        }
+        let local_ticks = local_seconds / self.dt;
         while let Some(msg) = self.transport.receive(conn, CH_UNRELIABLE) {
             if let Some((kind, tick, payload)) = wire::parse_event(msg) {
                 self.inbox.push(kind, 0, tick, payload);
@@ -779,6 +796,10 @@ impl<I: InputData, T: Transport> Client<I, T> {
     }
 
     fn observe_clock(&mut self, tick: u32, lead: Option<i32>, local_ticks: f64) {
+        // Late records can supply baselines, but cannot sample the clocks.
+        if self.synced && tick <= self.newest_snapshot {
+            return;
+        }
         let rtt_ticks = self
             .conn
             .and_then(|c| self.transport.stats(c))
@@ -788,7 +809,7 @@ impl<I: InputData, T: Transport> Client<I, T> {
             self.synced = true;
             self.offset = o;
             self.newest_snapshot = tick;
-            let delay = self.settings.min_interp_delay;
+            let delay = self.interpolation_delay();
             self.interp_time = f64::from(tick) - delay;
             self.tick = tick + rtt_ticks.ceil() as u32 + 2;
             self.accum = 0.0;
@@ -841,8 +862,8 @@ impl<I: InputData, T: Transport> Client<I, T> {
         }
     }
 
-    fn advance_interp(&mut self, elapsed: f64, local_ticks: f64) {
-        let interval = 1.0; // snapshots every tick by default
+    fn interpolation_delay(&self) -> f64 {
+        let interval = self.snapshot_interval;
         // One snapshot interval, twice the measured jitter, and under loss one more
         // interval so a single lost snapshot does not starve the buffer (Source's
         // `cl_interp_ratio 2`).
@@ -851,15 +872,30 @@ impl<I: InputData, T: Transport> Client<I, T> {
             .and_then(|c| self.transport.stats(c))
             .map_or(0.0, |s| s.packet_loss);
         let lossy = if loss > 0.01 { interval } else { 0.0 };
-        let delay =
-            (interval + 2.0 * self.jitter + lossy + 0.25).max(self.settings.min_interp_delay);
+        (interval + 2.0 * self.jitter + lossy + 0.25).max(self.settings.min_interp_delay)
+    }
+
+    fn advance_interp(&mut self, elapsed: f64, local_ticks: f64) {
+        let delay = self.interpolation_delay();
         self.stats.interp_delay = delay;
         let target = local_ticks + self.offset - delay;
-        let error = target - self.interp_time;
-        if error.abs() > 4.0 {
-            self.interp_time = target;
+        // Compare clocks at the same instant. Catch up after a long gap,
+        // but never rewind to build a deeper buffer. The tick transmitted
+        // for hit validation must stop where presentation stops.
+        let step = elapsed / self.dt;
+        let error = target - (self.interp_time + step);
+        let next = if error.abs() > 4.0 {
+            target.max(self.interp_time)
         } else {
-            self.interp_time += elapsed / self.dt * (1.0 + (error * 0.1).clamp(-0.1, 0.1));
+            self.interp_time + step * (1.0 + (error * 0.1).clamp(-0.1, 0.1))
+        };
+        let newest = f64::from(self.newest_snapshot);
+        let limit = newest + MAX_EXTRAPOLATION;
+        self.interp_time = next.min(limit);
+        if next >= limit {
+            self.stats.interp_starved += 1;
+        } else if next > newest {
+            self.stats.extrapolated += 1;
         }
     }
 
@@ -1065,7 +1101,6 @@ impl<I: InputData, T: Transport> Client<I, T> {
                         .map(|(i, _)| i);
                     match previous {
                         Some(p) if r - ta <= MAX_EXTRAPOLATION => {
-                            self.stats.extrapolated += 1;
                             let tp = f64::from(ticks[p]);
                             (p, a, ((r - tp) / (ta - tp)) as f32)
                         }
@@ -1073,7 +1108,6 @@ impl<I: InputData, T: Transport> Client<I, T> {
                             if s.applied_tick == ticks[a] {
                                 continue; // already showing the newest state
                             }
-                            self.stats.interp_starved += 1;
                             (a, a, 1.0)
                         }
                     }

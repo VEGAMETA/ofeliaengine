@@ -81,6 +81,9 @@ pub(super) fn draw(ui: &mut Ui, v: &Panel, p: &Palette, out: &mut ShellResponse)
                         out.data_action = Some(Action::Button(i));
                     }
                 }
+                if v.live {
+                    return;
+                }
                 if v.busy {
                     super::text(ui, "busy", "Working…", SMALL, p.warning);
                 }
@@ -118,6 +121,10 @@ pub(super) fn draw(ui: &mut Ui, v: &Panel, p: &Palette, out: &mut ShellResponse)
                         },
                         |ui| {
                             ui.row("page", line(24.), |ui| {
+                                if v.live {
+                                    cell(ui, "name", "Link preset", 1., p.text_dim);
+                                    return;
+                                }
                                 if button(ui, "prev", "<", p) {
                                     out.data_action = Some(Action::Sources(false));
                                 }
@@ -162,6 +169,9 @@ pub(super) fn draw(ui: &mut Ui, v: &Panel, p: &Palette, out: &mut ShellResponse)
                     ui.container("rows", column, |ui| {
                         ui.row("page", line(24.), |ui| {
                             columns(ui, v.heading, p.text_dim);
+                            if v.live {
+                                return;
+                            }
                             if button(ui, "prev", "<", p) {
                                 out.data_action = Some(Action::Page(false));
                             }

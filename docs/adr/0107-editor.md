@@ -2575,3 +2575,14 @@ including backups. Pinning a decoded snapshot lets developers compare slots
 even if a game overwrites one. The cloud test uses an in-memory replica and
 requires no account. Translation edits use source files, with separate undo
 history and a check for external edits. See the [editor comparisons](../research/ux/save-inspector-and-translation-table.md).
+
+## Multiplayer dock (E14.9, 2026-12-24)
+
+Use a bottom dock with link presets on the left and a row per peer.
+Reuse the data panel's layout without filtering live counters. A project
+can provide a scenario factory to EditorGame. Otherwise run the bundled
+movement scenario. The main viewport continues to show the scene being
+edited. Hidden runs pause, Stop drops the entire simulation, and a slow
+editor frame runs at most eight virtual steps. The UI distinguishes
+transport loss from guest presentation holds and prediction corrections.
+See [editor comparisons](../research/netcode-preview.md) and [ADR 0106](0106-networking-in-the-player.md).
