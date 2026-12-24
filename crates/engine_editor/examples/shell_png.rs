@@ -527,6 +527,7 @@ fn main() {
         output: None,
         tasks: None,
         profiler: None,
+        data: None,
         mixer: show_mixer.then_some(engine_editor::shell::MixerView {
             header: "main.mixer \u{b7} unsaved (Ctrl+S writes it)",
             strips: &strips,

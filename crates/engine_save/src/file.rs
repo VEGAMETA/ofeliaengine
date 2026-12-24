@@ -257,6 +257,31 @@ pub fn decode(file: &[u8]) -> Result<LoadedSave, SaveError> {
     }
 }
 
+/// The checked header and developer text for one exact file. Unlike [`read_save`],
+/// inspection never substitutes a backup or applies anything to the world.
+/// Text bodies retain comments. Binary bodies use the schema from the file.
+///
+/// # Errors
+/// Returns a format error for damaged or unsupported data.
+///
+/// ```no_run
+/// let bytes = std::fs::read("quick.save")?;
+/// let (header, text) = engine_save::inspect(&bytes)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn inspect(file: &[u8]) -> Result<(SaveHeader, String), SaveError> {
+    let (header, encoding, body) = open(file)?;
+    let text = match encoding {
+        Encoding::Binary => crate::text::write_text(&read_binary(body)?)?,
+        Encoding::Text => {
+            let text = String::from_utf8(body).map_err(|_| SaveError::damaged("invalid UTF-8"))?;
+            crate::text::read_text(&text)?;
+            text
+        }
+    };
+    Ok((header, text))
+}
+
 /// A save file's header, checked.
 ///
 /// # Errors

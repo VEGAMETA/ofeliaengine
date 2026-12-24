@@ -5,6 +5,31 @@ compiles them, picks the player's language, formats text with plurals and number
 each language writes them, and falls back to your source language for anything not
 translated yet (ADR 0102).
 
+## Editing in the editor
+
+Open **Localization** or search for **View → Localization Table**. A configured
+`TextSource::Folder` supplies the source language and folder. Otherwise the editor
+uses the project's `loc/` and `en`. A compiled pack must be rebuilt to see changes.
+
+1. Select the language on the left. The source stays visible beside the translation.
+   Filter by key or either text. Missing translations and compiler diagnostics
+   are marked in the table. Use the arrows to move between pages.
+2. Select a message, edit its value below and click **Save**.
+   **New key** accepts `key = value`. **Add locale** accepts a new folder name
+   such as `fr-CA`. Create the first source key before adding translations.
+3. Use `\n` for a new line and `\\` for a literal backslash. Keep the Fluent
+   indentation for attributes and selectors. For example, enter
+   `Play\n    .hint = Start the game` as one value. Existing files retain their
+   comments, other messages, BOM and newline style.
+4. **Discard** forgets the draft. The panel's **Undo** and **Redo** operate on
+   the last 32 translation edits of this session. A change to the target file
+   since it was opened blocks the write. Copy your draft before discarding it
+   and refreshing. Fix malformed source syntax in the file, then **Refresh**.
+
+The editor recompiles the proposed table before writing. Errors such as an
+undeclared translation variable keep the file unchanged. Projects with live
+folder loading pick up the edit through the existing watcher.
+
 ## The files
 
 ```
@@ -233,3 +258,28 @@ Hebrew label with a number 3.4 µs, a paragraph 16 ns a byte in Latin and 117 in
 - Dates (`DATETIME`).
 - Luau's `loc(...)`, with the scripting API (item 9).
 - The editor's tools for text.
+
+## Characters with custom grammatical forms
+
+Let the translation choose a whole phrase. Pass a grammatical form as a string
+when known. A character's identity alone need not determine that form. For
+example, a Brazilian Portuguese status can use an impersonal default.
+
+```ftl
+ready = { $form ->
+    [masculine] Pronto
+    [feminine] Pronta
+   *[other] Tudo pronto
+}
+```
+
+The star sets the default. Unknown, empty and missing forms take this branch.
+A missing default is a compilation error. Check the file diagnostic in the
+Localization panel. Keep a valid message in the source language. When a
+translation is absent from the compiled table, the localizer tries the next
+language and ultimately displays the key if no message exists.
+
+For modded data, use a checked lookup in game code before calling the localizer.
+Pass an unknown form through or omit it instead of indexing a two-entry array.
+Exercise a custom value in tests for each grammar-sensitive message. Selecting
+the default is valid and does not emit a runtime warning.

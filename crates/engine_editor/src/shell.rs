@@ -18,6 +18,8 @@
 //! game plays, a thin colored edge around it shows the state instead of big buttons.
 
 use crate::icons;
+mod data_panel;
+pub use crate::data::Panel as DataPanel;
 pub use crate::profile::{ProfilerBar, ProfilerRow};
 use engine_ui::{
     Align, Color, Direction, Size, Style, TextField, TextFieldResponse, Ui, UiImage, UiKey,
@@ -1329,6 +1331,8 @@ pub struct ShellModel<'a> {
     pub tasks: Option<&'a [TaskRow<'a>]>,
     /// The profiler's panel there instead, while its tab is open.
     pub profiler: Option<ProfilerView<'a>>,
+    /// The active project file tool, if any.
+    pub data: Option<&'a DataPanel>,
     /// The mixer there instead, while the Audio tab is open (E11-1).
     pub mixer: Option<MixerView<'a>>,
     /// The Animation tab's timeline there instead, while it is open (ADR 0124's E12-3a).
@@ -1387,6 +1391,9 @@ pub struct ShellModel<'a> {
 /// What happened in the shell this frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ShellResponse {
+    pub(crate) data_action: Option<crate::data::Action>,
+    pub(crate) data_search: Option<TextFieldResponse>,
+    pub(crate) data_edit: Option<TextFieldResponse>,
     /// Id of the viewport area; its rectangle after layout comes from [`Ui::rect_of`].
     pub viewport: u64,
     /// A scene tab was clicked.
@@ -1838,6 +1845,9 @@ pub(crate) fn build_with_project(
         }
         if let Some(rows) = model.tasks {
             tasks_panel(ui, rows, p);
+        }
+        if let Some(view) = model.data {
+            data_panel::draw(ui, view, p, &mut out);
         }
         if let Some(view) = &model.profiler {
             profiler_panel(ui, view, p, &mut out);

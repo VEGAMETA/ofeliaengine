@@ -331,3 +331,12 @@ player.autosave_now();               // a checkpoint
   thousands of strings), measured in step 2 with a budget.
 - **Later:** saves across the network (a host's), cloud conflicts (Steam's), per-user
   profiles.
+
+## Inspection and cloud boundary (2026-12-22)
+
+Expose a diagnostic text view of the selected file without restoring a world or
+falling back to its backup. Resolve portable `user://` names relative to the
+game's configured save folder. Resolution is lexical and assumes a trusted root.
+A replica adapter lists, reads and conditionally creates files. Preserve both
+sides of a conflict for a game-specific choice. Steam Auto-Cloud uses the local
+folder directly. See the [setup guide](../dev-guide/saves.md).

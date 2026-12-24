@@ -289,6 +289,7 @@ fn a_steady_shell_frame_does_not_allocate() {
         output: None,
         tasks: None,
         profiler: None,
+        data: None,
         mixer: None,
         animation: None,
         debugger: None,
@@ -344,24 +345,29 @@ fn a_steady_shell_frame_does_not_allocate() {
     let mut ui = Ui::new(Theme::default());
     let mut text = UiText::new().unwrap();
     let input = UiInput::default();
-    let frame = |ui: &mut Ui, text: &mut UiText| {
-        ui.begin_frame(&input, [1600.0, 900.0]);
-        build(ui, &model, &palette);
-        std::hint::black_box(ui.end_frame(text).commands.len());
-    };
-    for _ in 0..5 {
-        frame(&mut ui, &mut text);
-    }
-    let made = text.layouts_made();
-    let (n, first) = counted(|| {
-        for _ in 0..100 {
+    let panel = engine_editor::shell::DataPanel::default();
+    let mut model = model;
+    for data in [None, Some(&panel)] {
+        model.data = data;
+        let frame = |ui: &mut Ui, text: &mut UiText| {
+            ui.begin_frame(&input, [1600.0, 900.0]);
+            build(ui, &model, &palette);
+            std::hint::black_box(ui.end_frame(text).commands.len());
+        };
+        for _ in 0..5 {
             frame(&mut ui, &mut text);
         }
-    });
-    assert_eq!(n, 0, "{n} allocations in 100 frames, the first:\n{first}");
-    assert_eq!(
-        text.layouts_made(),
-        made,
-        "steady frames lay nothing out again"
-    );
+        let made = text.layouts_made();
+        let (n, first) = counted(|| {
+            for _ in 0..100 {
+                frame(&mut ui, &mut text);
+            }
+        });
+        assert_eq!(n, 0, "{n} allocations in 100 frames, the first:\n{first}");
+        assert_eq!(
+            text.layouts_made(),
+            made,
+            "steady frames lay nothing out again"
+        );
+    }
 }

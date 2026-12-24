@@ -481,6 +481,7 @@ dependencies = [
  "engine_frame",
  "engine_input",
  "engine_latency",
+ "engine_loc",
  "engine_log",
  "engine_luau_analysis",
  "engine_material_graph",
