@@ -1881,9 +1881,10 @@ impl FrameRenderer {
         };
 
         // 5. Bloom and tone mapping, at the output size.
-        let bloom = settings
-            .bloom
-            .then(|| self.bloom.add_passes(fg, ctx.bindless, resolved));
+        let bloom = settings.bloom.map(|bloom_settings| {
+            self.bloom
+                .add_passes_with(fg, ctx.bindless, resolved, bloom_settings)
+        });
         // With a filter after tone mapping, the tone mapper writes its perceptual image
         // at the output size, and the filter writes the view's target.
         let filter = post_filter(prepared.antialiasing.post);
@@ -2318,7 +2319,7 @@ mod tests {
             kind: ViewKind::Cinematic {
                 motion_blur: Some(engine_render::motion_blur::MotionBlurSettings::default()),
             },
-            bloom: true,
+            bloom: Some(BloomSettings::default()),
             ..ViewSettings::default()
         };
         let kept = settings_2d(&wanted);
@@ -2328,7 +2329,7 @@ mod tests {
         assert!(!kept.wants_motion());
         assert_eq!(kept.kind, ViewKind::Cinematic { motion_blur: None });
         // What the post chain does stays the view's: bloom here, if asked.
-        assert!(kept.bloom);
+        assert!(kept.bloom.is_some());
         // Integer scaling and the filters after tone mapping are kept.
         let pixel_art = ViewSettings {
             antialiasing: Antialiasing::spatial(Upscale::Integer).with_post(PostAntialiasing::Fxaa),

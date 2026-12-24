@@ -8,7 +8,7 @@ use engine_render::forward::ViewFeatures;
 use engine_render::grading::ColorGrading;
 use engine_render::motion_blur::MotionBlurSettings;
 use engine_render::post::{OutputEncoding, ToneCurve};
-use engine_render::postfx::ExposureSettings;
+use engine_render::postfx::{BloomSettings, ExposureSettings};
 use engine_render::reflections::SsrSettings;
 use engine_rhi::ash::vk;
 use engine_rhi::{AdapterKind, Device};
@@ -85,8 +85,8 @@ pub struct ViewSettings {
     pub peak: f32,
     /// How the output stores values (`OutputLevels::swapchain_encoding`).
     pub encoding: OutputEncoding,
-    /// Bloom (ADR 0047; its settings are the frame renderer's, `FrameRenderer::bloom`).
-    pub bloom: bool,
+    /// Bloom (ADR 0047, E14.5): per-view bloom settings (`None` disables bloom).
+    pub bloom: Option<BloomSettings>,
     /// Depth of field (ADR 0095; off by default, which costs nothing): a thin lens
     /// focused at a distance blurs what lies before and behind it, on the antialiased
     /// image before bloom and tone mapping. Its pipelines are made with the first view that
@@ -165,7 +165,7 @@ impl Default for ViewSettings {
             color_vision: ColorVision::default(),
             peak: 1.0,
             encoding: OutputEncoding::LINEAR,
-            bloom: true,
+            bloom: Some(BloomSettings::default()),
             depth_of_field: None,
             clear: Some([0.02, 0.02, 0.05, 1.0]),
             occlusion_culling: false,

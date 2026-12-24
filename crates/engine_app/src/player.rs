@@ -590,6 +590,10 @@ pub struct Player {
     gi_remake: bool,
     /// The volume has converged since it was made: the probes were captured again.
     gi_converged: bool,
+    /// Editor-only viewport post-processing overrides (preview toggle, ColorVision::Simulate).
+    post_overrides: engine_runtime::PostViewportOverrides,
+    /// Number of active global `PostProcess` entities resolved on the last frame.
+    global_post_process_count: u32,
     /// The pack's textures hold their tails: from now on probes capture and the volume's
     /// rays trace the scene's materials (before, unloaded textures would read as white).
     scene_ready: bool,
@@ -1302,6 +1306,8 @@ impl Player {
             gi_settings,
             gi_remake: false,
             gi_converged: false,
+            post_overrides: engine_runtime::PostViewportOverrides::default(),
+            global_post_process_count: 0,
             scene_ready: false,
             scene_settled: false,
             present_format: present,
@@ -2771,6 +2777,34 @@ impl Player {
         self.cameras.base_mut()
     }
 
+    /// Sets the game's player-facing accessibility color vision transform (e.g.
+    /// [`engine_render::color_vision::ColorVisionMode::Correct`], ADR 0097).
+    pub fn set_color_vision(&mut self, color_vision: engine_render::color_vision::ColorVision) {
+        self.cameras.base_mut().color_vision = color_vision;
+    }
+
+    /// Current game-level color vision transform.
+    pub fn color_vision(&self) -> engine_render::color_vision::ColorVision {
+        self.cameras.base().color_vision
+    }
+
+    /// Sets editor-only viewport post-processing overrides (preview toggle and
+    /// `ColorVision::Simulate`), never mutating scene components.
+    pub fn set_post_overrides(&mut self, overrides: engine_runtime::PostViewportOverrides) {
+        self.post_overrides = overrides;
+    }
+
+    /// Current editor-only viewport post-processing overrides.
+    pub fn post_overrides(&self) -> engine_runtime::PostViewportOverrides {
+        self.post_overrides
+    }
+
+    /// Active global [`engine_runtime::PostProcess`] entity count seen on the last frame
+    /// (values > 1 indicate duplicate global post-process entities).
+    pub fn global_post_process_count(&self) -> u32 {
+        self.global_post_process_count
+    }
+
     /// The renderer's features in effect (the device class's defaults, or the settings').
     pub fn defaults(&self) -> &RenderDefaults {
         &self.defaults
@@ -4068,7 +4102,10 @@ impl Player {
         self.sync_probes()?;
         report.probes = us(t);
         // The main camera: the view, and the ears where no entity hears.
-        let main = self.cameras.resolve(&self.runtime.world);
+        let main = self
+            .cameras
+            .resolve_with_overrides(&self.runtime.world, self.post_overrides);
+        self.global_post_process_count = main.as_ref().map_or(0, |m| m.global_post_process_count);
         // Sound: the sources' voices, the listener, the world's acoustics (ADR 0105).
         let t = Instant::now();
         self.sound.update(
@@ -4104,11 +4141,17 @@ impl Player {
         // The main camera, or one at the origin.
         let (camera, mut view_settings, light_path_2d) = match main {
             Some(main) => (main.camera, main.settings, main.light_path_2d),
-            None => (
-                ViewCamera::from_rigid(Quat::IDENTITY, Vec3::ZERO, 1.2, 0.1, 1000.0),
-                *self.cameras.base_mut(),
-                Camera::LIGHT_PATH_DIRECT,
-            ),
+            None => {
+                let mut settings = *self.cameras.base_mut();
+                if let Some(cv) = self.post_overrides.color_vision {
+                    settings.color_vision = cv;
+                }
+                (
+                    ViewCamera::from_rigid(Quat::IDENTITY, Vec3::ZERO, 1.2, 0.1, 1000.0),
+                    settings,
+                    Camera::LIGHT_PATH_DIRECT,
+                )
+            }
         };
         let extent = self.extent();
         // The scene's part of the output (`set_view_rect`): the whole of it by default; all

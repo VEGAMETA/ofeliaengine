@@ -95,12 +95,14 @@ use engine_app::project_settings::{InputSettings, SETTINGS_FOLDER};
 use engine_app::scripts::{ErrorStops, Place, Resume};
 use engine_app::{
     AppError, AssetMeta, AudioListener, AudioSource, AudioSource3D, Brush, BrushGroup, BrushOp,
-    BrushShape, ColliderState, Game, Light2d, LightKind2d, MaterialFile, Model, ModelCollider,
-    Occluder2d, Overlay, OverlayOutput, OverlayPass, Player, PlayerSettings, ReverbZone, Setup,
-    Window, builtin,
+    BrushShape, ColliderState, ColorVision, ColorVisionMode, Deficiency, Game, Light2d,
+    LightKind2d, MaterialFile, Model, ModelCollider, Occluder2d, Overlay, OverlayOutput,
+    OverlayPass, Player, PlayerSettings, PostAutoExposure, PostBloom, PostDof, PostGrading,
+    PostProcess, PostViewportOverrides, ReverbZone, Setup, ToneCurveOverride, Window, builtin,
 };
 use engine_core::math::{Affine3A, Quat, Vec2, Vec3, Vec4, look_at, vulkan_orthographic};
 use engine_ecs::{ComponentId, Entity, GlobalTransform, QueryState, Transform, World};
+use engine_frame::{Antialiasing, Msaa, PostAntialiasing, SmaaQuality, Upscale, UpscalerKind};
 use engine_input::Key;
 use engine_platform::window::{MouseButton, WindowEvent, WindowEventKind};
 use engine_reflect::TypeKind;
@@ -127,6 +129,11 @@ use std::time::{Duration, Instant};
 
 type Error = Box<dyn std::error::Error>;
 
+type GlobalPostQuery = QueryState<
+    (Entity, Option<&'static engine_runtime::Inactive>),
+    (engine_ecs::With<PostProcess>, engine_ecs::Without<Camera>),
+>;
+
 /// How the game is made when Play starts (ADR 0107, phase E3): given the player with the
 /// scene loaded.
 pub type Start<G> = fn(&mut Player) -> Result<G, Error>;
@@ -135,7 +142,7 @@ pub type Start<G> = fn(&mut Player) -> Result<G, Error>;
 /// entity's name), its label in its group, and its icon, the same in the menu, the tree and
 /// the palette. The menu groups them ([`ADD_MESHES`], [`ADD_BLOCKOUT`], [`ADD_LIGHTS`],
 /// [`ADD_SOUND`]).
-const ADD: [(&str, &str, &str); 26] = [
+const ADD: [(&str, &str, &str); 27] = [
     ("Point", "Point", icons::NODE_3D),
     ("Cube", "Cube", icons::CUBE),
     ("Sphere", "Sphere", icons::SPHERE),
@@ -162,6 +169,7 @@ const ADD: [(&str, &str, &str); 26] = [
     ("Directional Light 2D", "Directional Light 2D", icons::SUN),
     ("Ambient Light 2D", "Ambient Light 2D", icons::LIGHT),
     ("Occluder 2D", "Occluder 2D", icons::CUBE),
+    ("Post-Process", "Post-Process", icons::ENVIRONMENT),
 ];
 
 /// The add menu's groups: its meshes, its blockout brushes, its lights (the owner,
@@ -173,6 +181,66 @@ const ADD_2D_LIGHTING: [usize; 5] = [21, 22, 23, 24, 25];
 /// Its sounds (ADR 0107 E11, `docs/research/ux/sound.md`): one heard as it is, one in the
 /// world, the listener, a reverb zone.
 const ADD_SOUND: [usize; 4] = [17, 18, 19, 20];
+
+const CAMERA_UPSCALE_OPTIONS: [&str; 10] = [
+    "Bilinear",
+    "TAAU",
+    "FSR 3.1",
+    "DLSS",
+    "Nearest",
+    "Integer",
+    "FSR 1",
+    "SMAA T2x",
+    "Catmull-Rom",
+    "Lanczos-3",
+];
+const CAMERA_UPSCALE_VALUES: [Upscale; 10] = [
+    Upscale::Bilinear,
+    Upscale::Temporal(UpscalerKind::Taau),
+    Upscale::Temporal(UpscalerKind::Fsr),
+    Upscale::Temporal(UpscalerKind::Dlss),
+    Upscale::Nearest,
+    Upscale::Integer,
+    Upscale::Fsr1,
+    Upscale::SmaaT2x,
+    Upscale::CatmullRom,
+    Upscale::Lanczos3,
+];
+const CAMERA_MSAA_OPTIONS: [&str; 4] = ["Off", "2\u{d7}", "4\u{d7}", "8\u{d7}"];
+const CAMERA_POST_AA_OPTIONS: [&str; 7] = [
+    "Off",
+    "FXAA",
+    "MLAA",
+    "SMAA Low",
+    "SMAA Medium",
+    "SMAA High",
+    "SMAA Ultra",
+];
+const CAMERA_POST_AA_VALUES: [PostAntialiasing; 7] = [
+    PostAntialiasing::Off,
+    PostAntialiasing::Fxaa,
+    PostAntialiasing::Mlaa,
+    PostAntialiasing::Smaa(SmaaQuality::Low),
+    PostAntialiasing::Smaa(SmaaQuality::Medium),
+    PostAntialiasing::Smaa(SmaaQuality::High),
+    PostAntialiasing::Smaa(SmaaQuality::Ultra),
+];
+
+/// Which section of [`PostProcess`] to reset in one undoable step (E14.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostResetKind {
+    All,
+    ToneCurve,
+    Bloom,
+    AutoExposure,
+    DepthOfField,
+    WhiteBalance,
+    BasicGrading,
+    Tonal,
+    AscCdl,
+    ChannelMixer,
+    AllGrading,
+}
 
 /// The first of the add menu's brushes (tests add one).
 #[cfg(test)]
@@ -790,6 +858,9 @@ struct FrameLists {
     /// In Play, the Graph section's rows and its numbers' texts (ADR 0124's E12-5e).
     live_fields: Vec<Field<'static>>,
     live_values: Vec<&'static str>,
+    /// Camera Details & Post-Process Controls custom inspector sections (E14.5).
+    camera_fields: Vec<Field<'static>>,
+    post_fields: Vec<Field<'static>>,
     sections: Vec<Section<'static>>,
     /// The mixer's strips, and the picked bus's outputs (E11-1).
     strips: Vec<crate::shell::StripView<'static>>,
@@ -1375,6 +1446,27 @@ struct CommandIds {
     pivot: CommandId,
     /// The viewport's overlays: icons of lights and cameras, and the selected ones' reach.
     overlays: CommandId,
+    /// Edit-mode post-processing preview toggle (E14.5).
+    preview_post_process: CommandId,
+    /// Editor color-vision deficiency simulation modes & severities (E14.5).
+    color_vision_off: CommandId,
+    color_vision_protan: CommandId,
+    color_vision_deutan: CommandId,
+    color_vision_tritan: CommandId,
+    color_vision_half: CommandId,
+    color_vision_full: CommandId,
+    /// Per-section PostProcess reset commands (E14.5).
+    post_reset_all: CommandId,
+    post_reset_tone_curve: CommandId,
+    post_reset_bloom: CommandId,
+    post_reset_auto_exposure: CommandId,
+    post_reset_dof: CommandId,
+    post_reset_white_balance: CommandId,
+    post_reset_basic_grading: CommandId,
+    post_reset_tonal: CommandId,
+    post_reset_cdl: CommandId,
+    post_reset_channel_mixer: CommandId,
+    post_reset_grading: CommandId,
     /// The blockout's colliders over the viewport (ADR 0110 E2b-4).
     colliders: CommandId,
     /// Every character's skeleton over the viewport, not only the selected ones' (ADR
@@ -1671,6 +1763,68 @@ fn commands() -> (Commands, CommandIds) {
         ],
         pivot: c.register("transform.pivot", "Transform", "Next Pivot"),
         overlays: c.register("view.overlays", "View", "Overlays"),
+        preview_post_process: c.register("view.post_processing", "View", "Post-Processing"),
+        color_vision_off: c.register("view.color_vision.off", "View", "Color Vision: Normal"),
+        color_vision_protan: c.register(
+            "view.color_vision.protan",
+            "View",
+            "Color Vision: Simulate Protanopia",
+        ),
+        color_vision_deutan: c.register(
+            "view.color_vision.deutan",
+            "View",
+            "Color Vision: Simulate Deuteranopia",
+        ),
+        color_vision_tritan: c.register(
+            "view.color_vision.tritan",
+            "View",
+            "Color Vision: Simulate Tritanopia",
+        ),
+        color_vision_half: c.register(
+            "view.color_vision.half",
+            "View",
+            "Color Vision: 50% Severity",
+        ),
+        color_vision_full: c.register(
+            "view.color_vision.full",
+            "View",
+            "Color Vision: 100% Severity",
+        ),
+        post_reset_all: c.register("post.reset_all", "Post-Process", "Reset All"),
+        post_reset_tone_curve: c.register(
+            "post.reset_tone_curve",
+            "Post-Process",
+            "Reset Tone Curve",
+        ),
+        post_reset_bloom: c.register("post.reset_bloom", "Post-Process", "Reset Bloom"),
+        post_reset_auto_exposure: c.register(
+            "post.reset_auto_exposure",
+            "Post-Process",
+            "Reset Auto Exposure",
+        ),
+        post_reset_dof: c.register("post.reset_dof", "Post-Process", "Reset Depth of Field"),
+        post_reset_white_balance: c.register(
+            "post.reset_white_balance",
+            "Post-Process",
+            "Reset White Balance",
+        ),
+        post_reset_basic_grading: c.register(
+            "post.reset_basic_grading",
+            "Post-Process",
+            "Reset Basic Grading",
+        ),
+        post_reset_tonal: c.register(
+            "post.reset_tonal",
+            "Post-Process",
+            "Reset Shadows / Midtones / Highlights",
+        ),
+        post_reset_cdl: c.register("post.reset_cdl", "Post-Process", "Reset ASC CDL"),
+        post_reset_channel_mixer: c.register(
+            "post.reset_channel_mixer",
+            "Post-Process",
+            "Reset Channel Mixer",
+        ),
+        post_reset_grading: c.register("post.reset_grading", "Post-Process", "Reset Color Grading"),
         colliders: c.register("view.colliders", "View", "Colliders"),
         skeletons: c.register("view.skeletons", "View", "Skeletons"),
         anim_states: c.register("view.anim_states", "View", "Animation States"),
@@ -3007,7 +3161,7 @@ fn icon_of(world: &World, e: Entity) -> Option<&'static str> {
     let (glyph, kind) = kind_of(world, e);
     matches!(
         kind,
-        "Camera" | "Sun" | "Light" | "Sound" | "Reverb zone" | "Listener"
+        "Camera" | "Sun" | "Light" | "Sound" | "Reverb zone" | "Listener" | "Post-Process"
     )
     .then_some(glyph)
 }
@@ -3783,6 +3937,13 @@ struct Editor {
     live_entity: Option<Entity>,
     /// The Graph section's place among the inspector's sections this frame.
     live_section: Option<usize>,
+    /// Camera Details & Post-Process Controls custom inspector sections (E14.5).
+    camera_section: Option<usize>,
+    camera_choice: Option<usize>,
+    camera_shutter_text: String,
+    post_section: Option<usize>,
+    post_has_warning: bool,
+    post_warning_text: String,
     /// The parameter typed into, and the one dragged with its value at the press.
     live_typing: Option<usize>,
     live_drag: Option<(usize, f32, bool)>,
@@ -4281,6 +4442,15 @@ struct Editor {
     /// this frame and the one under the pointer; the selected lights' and cameras' reach as
     /// lines on the screen (physical pixels: from, to, and whether a camera's).
     overlays: bool,
+    /// Edit-mode post-processing preview (default `true`, persisted in session only; E14.5).
+    preview_post_process: bool,
+    /// Editor color-vision deficiency simulation (editor session only, never in `.scene`; E14.5).
+    color_vision_sim: Option<Deficiency>,
+    color_vision_severity: f32,
+    /// Number of active global `PostProcess` entities (without `Camera`) in the current scene.
+    global_post_process_count: u32,
+    /// Cached zero-alloc query for active global `PostProcess` entities.
+    global_post_query: Option<GlobalPostQuery>,
     view_icons: Vec<ViewIcon>,
     icon_hover: Option<Entity>,
     reach_lines: Vec<(Vec2, Vec2, Reach)>,
@@ -4484,6 +4654,8 @@ fn kind_of(world: &World, e: Entity) -> (&'static str, &'static str) {
         (icons::SCENE, "Prefab")
     } else if world.get::<Camera>(e).is_some() {
         (icons::CAMERA, "Camera")
+    } else if world.get::<PostProcess>(e).is_some() {
+        (icons::ENVIRONMENT, "Post-Process")
     } else if world.get::<Sun>(e).is_some() {
         (icons::SUN, "Sun")
     } else if world.get::<SpotLight>(e).is_some() {
@@ -4709,6 +4881,9 @@ fn spawn(world: &mut World, what: usize, name: &str, at: Vec3) -> Entity {
         }
         25 => {
             world.insert(e, Occluder2d::default());
+        }
+        26 => {
+            world.insert(e, PostProcess::default());
         }
         9..=16 => {
             let brush = match what {
@@ -4968,6 +5143,12 @@ impl Editor {
             live_params: Vec::new(),
             live_entity: None,
             live_section: None,
+            camera_section: None,
+            camera_choice: None,
+            camera_shutter_text: String::with_capacity(64),
+            post_section: None,
+            post_has_warning: false,
+            post_warning_text: String::with_capacity(96),
             live_typing: None,
             live_drag: None,
             live_holds: Vec::new(),
@@ -5242,6 +5423,11 @@ impl Editor {
             dropping: None,
             pivot: Pivot::default(),
             overlays: true,
+            preview_post_process: true,
+            color_vision_sim: None,
+            color_vision_severity: 1.0,
+            global_post_process_count: 0,
+            global_post_query: None,
             view_icons: Vec::new(),
             icon_hover: None,
             reach_lines: Vec::new(),
@@ -5789,6 +5975,13 @@ impl Editor {
         // its curves where they show (E12-4d).
         self.follow_own_clip_facts();
         self.follow_curves();
+        if self
+            .selection
+            .last()
+            .is_some_and(|&active| world.get::<PostProcess>(active).is_some())
+        {
+            self.global_post_process_count = self.count_global_post_process(world);
+        }
         let properties = self.inspector.properties();
         let mut values: Vec<&str> = recycle(std::mem::take(&mut self.lists.values));
         let mut spans = std::mem::take(&mut self.lists.spans);
@@ -6039,7 +6232,13 @@ impl Editor {
         let scale_value: [&str; 1];
         let mut live_values: Vec<&str> = recycle(std::mem::take(&mut self.lists.live_values));
         let mut live_fields: Vec<Field<'_>> = recycle(std::mem::take(&mut self.lists.live_fields));
+        let mut camera_fields: Vec<Field<'_>> =
+            recycle(std::mem::take(&mut self.lists.camera_fields));
+        let mut post_fields: Vec<Field<'_>> = recycle(std::mem::take(&mut self.lists.post_fields));
         self.live_section = None;
+        self.camera_section = None;
+        self.post_section = None;
+        self.post_has_warning = false;
         let bus_values: [&str; 3];
         let snapshot_value: [&str; 1];
         self.mixer_section = None;
@@ -6563,6 +6762,185 @@ impl Editor {
                     removable: s.title != "Transform",
                 })
             }));
+            // Camera Details & Post-Process Controls custom inspector sections (E14.5).
+            if let Some(&active) = self.selection.last() {
+                if let Some(&cam) = world.get::<Camera>(active) {
+                    let aa = cam.antialiasing();
+                    let upscale_idx = CAMERA_UPSCALE_VALUES
+                        .iter()
+                        .position(|&u| u == aa.upscale)
+                        .unwrap_or(1);
+                    let msaa_idx = Msaa::ALL.iter().position(|&m| m == aa.samples).unwrap_or(0);
+                    let post_aa_idx = CAMERA_POST_AA_VALUES
+                        .iter()
+                        .position(|&p| p == aa.post)
+                        .unwrap_or(0);
+                    let default_aa = Antialiasing::TAAU;
+                    camera_fields.push(Field {
+                        name: "upscale",
+                        widget: Widget::Choice {
+                            current: CAMERA_UPSCALE_OPTIONS[upscale_idx],
+                            open: (self.camera_choice == Some(0))
+                                .then_some(&CAMERA_UPSCALE_OPTIONS[..]),
+                            missing: false,
+                        },
+                        changed: aa.upscale != default_aa.upscale,
+                        key: None,
+                    });
+                    camera_fields.push(Field {
+                        name: "msaa",
+                        widget: Widget::Choice {
+                            current: CAMERA_MSAA_OPTIONS[msaa_idx],
+                            open: (self.camera_choice == Some(1))
+                                .then_some(&CAMERA_MSAA_OPTIONS[..]),
+                            missing: false,
+                        },
+                        changed: aa.samples != default_aa.samples,
+                        key: None,
+                    });
+                    camera_fields.push(Field {
+                        name: "post aa",
+                        widget: Widget::Choice {
+                            current: CAMERA_POST_AA_OPTIONS[post_aa_idx],
+                            open: (self.camera_choice == Some(2))
+                                .then_some(&CAMERA_POST_AA_OPTIONS[..]),
+                            missing: false,
+                        },
+                        changed: aa.post != default_aa.post,
+                        key: None,
+                    });
+                    camera_fields.push(Field {
+                        name: "exposure unit",
+                        widget: Widget::Text(if cam.auto_exposure != 0 {
+                            "EV compensation (Auto)"
+                        } else {
+                            "\u{d7} multiplier (Fixed)"
+                        }),
+                        changed: false,
+                        key: None,
+                    });
+                    self.camera_shutter_text.clear();
+                    if cam.is_orthographic() {
+                        self.camera_shutter_text.push_str("disabled (Orthographic)");
+                    } else if cam.is_cinematic() {
+                        let degrees = cam.shutter.clamp(0.0, 1.0) * 360.0;
+                        let _ = write!(
+                            self.camera_shutter_text,
+                            "{degrees:.1}\u{b0} ({:.2})",
+                            cam.shutter.clamp(0.0, 1.0)
+                        );
+                    } else {
+                        self.camera_shutter_text
+                            .push_str("disabled (Cinematic off \u{2014} ADR 0067)");
+                    }
+                    camera_fields.push(Field {
+                        name: "shutter angle",
+                        widget: Widget::Text(&self.camera_shutter_text),
+                        changed: false,
+                        key: None,
+                    });
+                    if cam.is_orthographic() && cam.post_effects == 0 {
+                        camera_fields.push(Field {
+                            name: "post chain",
+                            widget: Widget::Text("neutral (Post Effects off)"),
+                            changed: false,
+                            key: None,
+                        });
+                    }
+                    self.camera_section = Some(sections.len());
+                    sections.push(Section {
+                        title: "Camera Details",
+                        fields: &camera_fields,
+                        script: "",
+                        removable: false,
+                    });
+                }
+                if let Some(&post) = world.get::<PostProcess>(active) {
+                    let is_camera = world.get::<Camera>(active).is_some();
+                    let global_count = self.global_post_process_count;
+                    post_fields.push(Field {
+                        name: "scope",
+                        widget: Widget::Text(if is_camera {
+                            "Camera Override"
+                        } else {
+                            "Global (scene)"
+                        }),
+                        changed: false,
+                        key: None,
+                    });
+                    if !is_camera && global_count > 1 {
+                        self.post_has_warning = true;
+                        self.post_warning_text.clear();
+                        let _ = write!(
+                            self.post_warning_text,
+                            "{global_count} active global PostProcess entities; lowest entity index wins"
+                        );
+                        post_fields.push(Field {
+                            name: "warning",
+                            widget: Widget::Problem(&self.post_warning_text),
+                            changed: false,
+                            key: None,
+                        });
+                    }
+                    let row = |name: &'static str, changed: bool| Field {
+                        name,
+                        widget: Widget::Text(if changed { "modified" } else { "default" }),
+                        changed,
+                        key: None,
+                    };
+                    let wb_changed = {
+                        let mut p = post.grading;
+                        p.reset_white_balance();
+                        p != post.grading
+                    };
+                    let basic_changed = {
+                        let mut p = post.grading;
+                        p.reset_basic();
+                        p != post.grading
+                    };
+                    let tonal_changed = {
+                        let mut p = post.grading;
+                        p.reset_tonal();
+                        p != post.grading
+                    };
+                    let cdl_changed = {
+                        let mut p = post.grading;
+                        p.reset_cdl();
+                        p != post.grading
+                    };
+                    let mixer_changed = {
+                        let mut p = post.grading;
+                        p.reset_channel_mixer();
+                        p != post.grading
+                    };
+                    post_fields.push(row(
+                        "tone curve",
+                        post.tone_curve != ToneCurveOverride::Inherit,
+                    ));
+                    post_fields.push(row("bloom", post.bloom != PostBloom::default()));
+                    post_fields.push(row(
+                        "auto exposure",
+                        post.auto_exposure != PostAutoExposure::default(),
+                    ));
+                    post_fields.push(row(
+                        "depth of field",
+                        post.depth_of_field != PostDof::default(),
+                    ));
+                    post_fields.push(row("white balance", wb_changed));
+                    post_fields.push(row("basic grading", basic_changed));
+                    post_fields.push(row("tonal", tonal_changed));
+                    post_fields.push(row("asc cdl", cdl_changed));
+                    post_fields.push(row("channel mixer", mixer_changed));
+                    post_fields.push(row("all grading", post.grading != PostGrading::default()));
+                    self.post_section = Some(sections.len());
+                    sections.push(Section {
+                        title: "Post-Process Controls",
+                        fields: &post_fields,
+                        script: "",
+                        removable: false,
+                    });
+                }
+            }
             // In Play, what the active character's graph does (ADR 0124's E12-5e), after
             // its components, then its parameters (E12-5e-2): numbers dragged or typed,
             // flags and triggers clicked; a value set is held (↺ lets it go).
@@ -6753,6 +7131,7 @@ impl Editor {
             group(icons::LIGHT, "2D Lighting", &lights_2d[..]),
             group(icons::SPEAKER, "Sound", &sound[..]),
             leaf(8),
+            leaf(26),
         ];
         // The view modes' menu: the current one checked.
         let mut view_mode_items: Vec<MenuItem<'_>> =
@@ -8056,6 +8435,8 @@ impl Editor {
         self.lists.material_values = recycle(material_values);
         self.lists.live_fields = recycle(live_fields);
         self.lists.live_values = recycle(live_values);
+        self.lists.camera_fields = recycle(camera_fields);
+        self.lists.post_fields = recycle(post_fields);
         self.lists.values = recycle(values);
         self.lists.spans = spans;
         self.lists.tree = recycle(items);
@@ -8952,6 +9333,10 @@ impl Editor {
                 self.edit_graph_node(world, event);
             } else if Some(event.section) == self.live_section {
                 self.edit_live_param(world, event);
+            } else if Some(event.section) == self.camera_section {
+                self.edit_camera_details(world, event);
+            } else if Some(event.section) == self.post_section {
+                self.edit_post_controls(world, event);
             } else if let Some(k) = self.anim_row_at(event.section, event.field) {
                 self.edit_anim(world, k, event);
             } else if Some(event.section) == self.snapshot_section {
@@ -8992,6 +9377,10 @@ impl Editor {
                     self.edit_graph_node(world, event);
                 } else if Some(section) == self.live_section {
                     self.edit_live_param(world, event);
+                } else if Some(section) == self.camera_section {
+                    self.edit_camera_details(world, event);
+                } else if Some(section) == self.post_section {
+                    self.edit_post_controls(world, event);
                 } else if let Some(k) = self.anim_row_at(section, field) {
                     self.edit_anim(world, k, event);
                 } else if Some(section) == self.snapshot_section {
@@ -9601,17 +9990,38 @@ impl Editor {
                 let on = |world: &World, t: Entity| {
                     world.get_raw(t, p.component).is_some_and(|ptr| {
                         // SAFETY: the entity's live value of the property's component.
-                        unsafe { *ptr.as_ptr().add(p.offset) != 0 }
+                        unsafe {
+                            let at = ptr.as_ptr().add(p.offset);
+                            match engine_reflect::read(at, p.ty) {
+                                Some(engine_reflect::Value::Bool(v)) => v,
+                                Some(engine_reflect::Value::UInt(v)) => v != 0,
+                                _ => *at != 0,
+                            }
+                        }
                     })
                 };
+                let is_camera_auto_exposure = world.component_id::<Camera>() == Some(p.component)
+                    && self.inspector.name(&p) == "auto_exposure";
                 let to = !targets.iter().all(|&t| on(world, t));
                 self.history.begin(&format!("Toggle {title}"), None);
                 for &t in &targets {
-                    if on(world, t) == to {
+                    let was = on(world, t);
+                    if was == to {
                         continue;
                     }
                     self.history.touch(world, t);
-                    if let Some(ptr) = world.get_raw_mut(t, p.component) {
+                    if is_camera_auto_exposure {
+                        if let Some(cam) = world.get_mut::<Camera>(t) {
+                            cam.auto_exposure = u32::from(to);
+                            // Convert exposure units between Fixed multiplier (1.0 neutral)
+                            // and Auto EV compensation (0.0 EV neutral) in one Undo step.
+                            cam.exposure = if to {
+                                cam.exposure.max(1e-4).log2().clamp(-16.0, 16.0)
+                            } else {
+                                2.0_f32.powf(cam.exposure.clamp(-16.0, 16.0))
+                            };
+                        }
+                    } else if let Some(ptr) = world.get_raw_mut(t, p.component) {
                         // SAFETY: the entity's live value of the property's component.
                         unsafe { inspector::toggle(&p, ptr.as_ptr()) };
                     }
@@ -9715,9 +10125,19 @@ impl Editor {
                     .map(|&t| (t, self.prefab_value(world, t, name.as_deref())))
                     .collect();
                 let default = self.defaults.of(world, p.component);
+                let is_camera_exposure = world.component_id::<Camera>() == Some(p.component)
+                    && self.inspector.name(&p) == "exposure";
                 self.history.begin(&format!("Reset {title}"), None);
                 for (t, from) in froms {
                     self.history.touch(world, t);
+                    if from.is_none()
+                        && is_camera_exposure
+                        && let Some(cam) = world.get_mut::<Camera>(t)
+                        && cam.auto_exposure != 0
+                    {
+                        cam.exposure = 0.0;
+                        continue;
+                    }
                     let Some(ptr) = world.get_raw_mut(t, p.component) else {
                         continue;
                     };
@@ -9738,6 +10158,175 @@ impl Editor {
                 self.history.commit(world);
             }
         }
+    }
+
+    /// Counts active global [`PostProcess`] entities (without [`Camera`]) without allocating.
+    fn count_global_post_process(&mut self, world: &mut World) -> u32 {
+        let query = self
+            .global_post_query
+            .get_or_insert_with(|| QueryState::new(world));
+        let mut count = 0u32;
+        for (_, inactive) in query.iter_readonly(world) {
+            if inactive.is_none() {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    /// Handles edits in the custom `Camera Details` inspector section (upscale, MSAA, post AA)
+    /// across all selected [`Camera`] entities as one undoable step (E14.5).
+    fn edit_camera_details(&mut self, world: &mut World, event: FieldEvent) {
+        if event.field > 2 {
+            return;
+        }
+        match event.action {
+            FieldAction::Open => {
+                self.camera_choice =
+                    (self.camera_choice != Some(event.field)).then_some(event.field);
+            }
+            FieldAction::Choose(i) => {
+                self.camera_choice = None;
+                let Some(cam_id) = world.component_id::<Camera>() else {
+                    return;
+                };
+                let targets = self.targets(world, cam_id);
+                if targets.is_empty() {
+                    return;
+                }
+                let title = match event.field {
+                    0 => "Set Camera.upscale",
+                    1 => "Set Camera.msaa",
+                    _ => "Set Camera.post_aa",
+                };
+                self.history.begin(title, None);
+                for &t in &targets {
+                    self.history.touch(world, t);
+                    if let Some(cam) = world.get_mut::<Camera>(t) {
+                        let mut aa = cam.antialiasing();
+                        match event.field {
+                            0 => {
+                                if let Some(&upscale) = CAMERA_UPSCALE_VALUES.get(i) {
+                                    aa.upscale = upscale;
+                                }
+                            }
+                            1 => {
+                                if let Some(&samples) = Msaa::ALL.get(i) {
+                                    aa.samples = samples;
+                                }
+                            }
+                            _ => {
+                                if let Some(&post) = CAMERA_POST_AA_VALUES.get(i) {
+                                    aa.post = post;
+                                }
+                            }
+                        }
+                        cam.set_antialiasing(aa);
+                    }
+                }
+                self.history.commit(world);
+            }
+            FieldAction::Reset => {
+                self.camera_choice = None;
+                let Some(cam_id) = world.component_id::<Camera>() else {
+                    return;
+                };
+                let targets = self.targets(world, cam_id);
+                if targets.is_empty() {
+                    return;
+                }
+                let title = match event.field {
+                    0 => "Reset Camera.upscale",
+                    1 => "Reset Camera.msaa",
+                    _ => "Reset Camera.post_aa",
+                };
+                self.history.begin(title, None);
+                for &t in &targets {
+                    self.history.touch(world, t);
+                    if let Some(cam) = world.get_mut::<Camera>(t) {
+                        let mut aa = cam.antialiasing();
+                        match event.field {
+                            0 => aa.upscale = Antialiasing::TAAU.upscale,
+                            1 => aa.samples = Antialiasing::TAAU.samples,
+                            _ => aa.post = Antialiasing::TAAU.post,
+                        }
+                        cam.set_antialiasing(aa);
+                    }
+                }
+                self.history.commit(world);
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles per-section resets in the custom `Post-Process Controls` inspector section (E14.5).
+    fn edit_post_controls(&mut self, world: &mut World, event: FieldEvent) {
+        if event.action != FieldAction::Reset {
+            return;
+        }
+        let base = if self.post_has_warning { 2 } else { 1 };
+        let Some(idx) = event.field.checked_sub(base) else {
+            return;
+        };
+        let kind = match idx {
+            0 => PostResetKind::ToneCurve,
+            1 => PostResetKind::Bloom,
+            2 => PostResetKind::AutoExposure,
+            3 => PostResetKind::DepthOfField,
+            4 => PostResetKind::WhiteBalance,
+            5 => PostResetKind::BasicGrading,
+            6 => PostResetKind::Tonal,
+            7 => PostResetKind::AscCdl,
+            8 => PostResetKind::ChannelMixer,
+            9 => PostResetKind::AllGrading,
+            _ => return,
+        };
+        self.reset_post_section(world, kind);
+    }
+
+    /// Resets one section (or all sections) of [`PostProcess`] on every selected entity that
+    /// carries it, as one undoable step (E14.5).
+    fn reset_post_section(&mut self, world: &mut World, kind: PostResetKind) {
+        let Some(post_id) = world.component_id::<PostProcess>() else {
+            return;
+        };
+        let targets = self.targets(world, post_id);
+        if targets.is_empty() {
+            return;
+        }
+        let label = match kind {
+            PostResetKind::All => "Reset PostProcess",
+            PostResetKind::ToneCurve => "Reset PostProcess.tone_curve",
+            PostResetKind::Bloom => "Reset PostProcess.bloom",
+            PostResetKind::AutoExposure => "Reset PostProcess.auto_exposure",
+            PostResetKind::DepthOfField => "Reset PostProcess.depth_of_field",
+            PostResetKind::WhiteBalance => "Reset PostProcess.grading.white_balance",
+            PostResetKind::BasicGrading => "Reset PostProcess.grading.basic",
+            PostResetKind::Tonal => "Reset PostProcess.grading.tonal",
+            PostResetKind::AscCdl => "Reset PostProcess.grading.cdl",
+            PostResetKind::ChannelMixer => "Reset PostProcess.grading.channel_mixer",
+            PostResetKind::AllGrading => "Reset PostProcess.grading",
+        };
+        self.history.begin(label, None);
+        for &t in &targets {
+            self.history.touch(world, t);
+            if let Some(post) = world.get_mut::<PostProcess>(t) {
+                match kind {
+                    PostResetKind::All => *post = PostProcess::default(),
+                    PostResetKind::ToneCurve => post.tone_curve = ToneCurveOverride::Inherit,
+                    PostResetKind::Bloom => post.bloom = PostBloom::default(),
+                    PostResetKind::AutoExposure => post.auto_exposure = PostAutoExposure::default(),
+                    PostResetKind::DepthOfField => post.depth_of_field = PostDof::default(),
+                    PostResetKind::WhiteBalance => post.grading.reset_white_balance(),
+                    PostResetKind::BasicGrading => post.grading.reset_basic(),
+                    PostResetKind::Tonal => post.grading.reset_tonal(),
+                    PostResetKind::AscCdl => post.grading.reset_cdl(),
+                    PostResetKind::ChannelMixer => post.grading.reset_channel_mixer(),
+                    PostResetKind::AllGrading => post.grading = PostGrading::default(),
+                }
+            }
+        }
+        self.history.commit(world);
     }
 
     /// Applies an inspector field's action to the file the inspector shows (E4-9): its
@@ -21945,6 +22534,69 @@ impl Editor {
             } else {
                 "Overlays hidden"
             }));
+        } else if id == ids.preview_post_process {
+            self.preview_post_process = !self.preview_post_process;
+            self.write_session(world);
+            self.say(String::from(if self.preview_post_process {
+                "Edit-mode post-processing preview enabled"
+            } else {
+                "Edit-mode post-processing preview disabled (scene unchanged)"
+            }));
+        } else if id == ids.color_vision_off {
+            self.color_vision_sim = None;
+            self.write_session(world);
+            self.say(String::from("Color Vision: Normal"));
+        } else if id == ids.color_vision_protan {
+            self.color_vision_sim = Some(Deficiency::Protan);
+            self.write_session(world);
+            self.say(format!(
+                "Color Vision: Simulate Protanopia ({:.0}%)",
+                self.color_vision_severity * 100.0
+            ));
+        } else if id == ids.color_vision_deutan {
+            self.color_vision_sim = Some(Deficiency::Deutan);
+            self.write_session(world);
+            self.say(format!(
+                "Color Vision: Simulate Deuteranopia ({:.0}%)",
+                self.color_vision_severity * 100.0
+            ));
+        } else if id == ids.color_vision_tritan {
+            self.color_vision_sim = Some(Deficiency::Tritan);
+            self.write_session(world);
+            self.say(format!(
+                "Color Vision: Simulate Tritanopia ({:.0}%)",
+                self.color_vision_severity * 100.0
+            ));
+        } else if id == ids.color_vision_half {
+            self.color_vision_severity = 0.5;
+            self.write_session(world);
+            self.say(String::from("Color Vision simulation severity: 50%"));
+        } else if id == ids.color_vision_full {
+            self.color_vision_severity = 1.0;
+            self.write_session(world);
+            self.say(String::from("Color Vision simulation severity: 100%"));
+        } else if id == ids.post_reset_all {
+            self.reset_post_section(world, PostResetKind::All);
+        } else if id == ids.post_reset_tone_curve {
+            self.reset_post_section(world, PostResetKind::ToneCurve);
+        } else if id == ids.post_reset_bloom {
+            self.reset_post_section(world, PostResetKind::Bloom);
+        } else if id == ids.post_reset_auto_exposure {
+            self.reset_post_section(world, PostResetKind::AutoExposure);
+        } else if id == ids.post_reset_dof {
+            self.reset_post_section(world, PostResetKind::DepthOfField);
+        } else if id == ids.post_reset_white_balance {
+            self.reset_post_section(world, PostResetKind::WhiteBalance);
+        } else if id == ids.post_reset_basic_grading {
+            self.reset_post_section(world, PostResetKind::BasicGrading);
+        } else if id == ids.post_reset_tonal {
+            self.reset_post_section(world, PostResetKind::Tonal);
+        } else if id == ids.post_reset_cdl {
+            self.reset_post_section(world, PostResetKind::AscCdl);
+        } else if id == ids.post_reset_channel_mixer {
+            self.reset_post_section(world, PostResetKind::ChannelMixer);
+        } else if id == ids.post_reset_grading {
+            self.reset_post_section(world, PostResetKind::AllGrading);
         } else if id == ids.pivot {
             self.pivot = self.pivot.next();
             self.write_session(world);
@@ -30102,6 +30754,18 @@ impl Editor {
         if let Some(on) = state.overlays {
             self.overlays = on;
         }
+        if let Some(on) = state.preview_post_process {
+            self.preview_post_process = on;
+        }
+        self.color_vision_sim = match state.color_vision_sim.as_deref() {
+            Some("protan") => Some(Deficiency::Protan),
+            Some("deutan") => Some(Deficiency::Deutan),
+            Some("tritan") => Some(Deficiency::Tritan),
+            _ => None,
+        };
+        if let Some(sev) = state.color_vision_severity {
+            self.color_vision_severity = sev.clamp(0.0, 1.0);
+        }
         if state.game_window.is_some() {
             self.game_window = state.game_window;
         }
@@ -30256,6 +30920,15 @@ impl Editor {
             view_mode: Some(String::from(self.view_mode.name())),
             pivot: Some(String::from(self.pivot.name())),
             overlays: Some(self.overlays),
+            preview_post_process: Some(self.preview_post_process),
+            color_vision_sim: self.color_vision_sim.map(|d| {
+                String::from(match d {
+                    Deficiency::Protan => "protan",
+                    Deficiency::Deutan => "deutan",
+                    Deficiency::Tritan => "tritan",
+                })
+            }),
+            color_vision_severity: self.color_vision_sim.map(|_| self.color_vision_severity),
             error_stops: Some((self.error_stops.uncaught, self.error_stops.caught)),
             full_debugging: Some(self.full_debugging),
             auto_play: Some(self.auto_play),
@@ -31759,8 +32432,9 @@ impl<G> EditorGame<G> {
         use engine_physics::PhysicsBackend as _;
         let physics3d = player.physics().map(|p| p.backend().stats());
         let physics2d = player.physics2d().map(engine_app::ScenePhysics2d::stats);
-        self.shared
-            .borrow_mut()
+        let mut shared = self.shared.borrow_mut();
+        shared.global_post_process_count = player.global_post_process_count();
+        shared
             .profile
             .note_graph(report, player.graph(), physics3d, physics2d);
     }
@@ -31772,6 +32446,20 @@ impl<G> EditorGame<G> {
         self.play_frame(player);
         let mut shared = self.shared.borrow_mut();
         shared.fixed_frame = player.frame_time();
+        shared.global_post_process_count = player.global_post_process_count();
+        let post_overrides = PostViewportOverrides {
+            post_processing_enabled: if shared.game_view() {
+                true
+            } else {
+                shared.preview_post_process
+            },
+            color_vision: shared.color_vision_sim.map(|deficiency| ColorVision {
+                deficiency: Some(deficiency),
+                mode: ColorVisionMode::Simulate,
+                severity: shared.color_vision_severity,
+            }),
+        };
+        player.set_post_overrides(post_overrides);
         if !shared.pending_assets.is_empty() {
             player.assets_mut().add_paths(&shared.pending_assets);
             shared.pending_assets = AssetPaths::new();
@@ -33076,6 +33764,26 @@ impl<G> EditorGame<G> {
     pub fn unsaved(&self) -> bool {
         let shared = self.shared.borrow();
         shared.history.head_of(shared.doc_key) != shared.saved_head
+    }
+
+    /// Whether edit-mode post-processing preview is enabled (E14.5).
+    pub fn preview_post_process(&self) -> bool {
+        self.shared.borrow().preview_post_process
+    }
+
+    /// Active editor-only color-vision simulation, if any (E14.5).
+    pub fn color_vision_sim(&self) -> Option<ColorVision> {
+        let shared = self.shared.borrow();
+        shared.color_vision_sim.map(|deficiency| ColorVision {
+            deficiency: Some(deficiency),
+            mode: ColorVisionMode::Simulate,
+            severity: shared.color_vision_severity,
+        })
+    }
+
+    /// Number of active global [`PostProcess`] entities in the current scene.
+    pub fn global_post_process_count(&self) -> u32 {
+        self.shared.borrow().global_post_process_count
     }
 }
 
@@ -50576,6 +51284,184 @@ return Coin
         ed.edit_live_param(&mut world, event(1, FieldAction::Reset));
         assert_eq!(*ed.holds_due.last().unwrap(), (fox, 0, None));
         assert!(!ed.live_holds.contains(&(fox, 0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e14_5_camera_exposure_conversion_aa_post_resets_and_session_overrides() {
+        let dir = project("e14-5-post-process");
+        let (mut world, mut ed) = start(&dir);
+
+        // 1. Add Camera & test Fixed <-> Auto exposure unit conversion + Undo/Redo.
+        let cam_kind = ADD.iter().position(|a| a.0 == "Camera").unwrap();
+        ed.add(&mut world, cam_kind);
+        let cam = ed.active().unwrap();
+        ed.update(&mut world);
+        // Find Camera.auto_exposure field in shown inspector sections.
+        let (cam_sec, auto_field) = ed
+            .shown_sections
+            .iter()
+            .enumerate()
+            .find_map(|(s, &(a, b, k))| {
+                if ed.inspector.sections()[k].title != "Camera" {
+                    return None;
+                }
+                (a..b).find_map(|idx| {
+                    let p = ed.inspector.properties()[ed.shown[idx]];
+                    (ed.inspector.name(&p) == "auto_exposure").then_some((s, idx - a))
+                })
+            })
+            .expect("Camera.auto_exposure field");
+        // Default Fixed exposure = 1.0 -> toggling Auto converts to 0.0 EV in ONE Undo step.
+        assert_eq!(world.get::<Camera>(cam).unwrap().auto_exposure, 0);
+        assert!((world.get::<Camera>(cam).unwrap().exposure - 1.0).abs() < 1e-6);
+        ed.edit(
+            &mut world,
+            FieldEvent {
+                section: cam_sec,
+                field: auto_field,
+                action: FieldAction::Toggle,
+            },
+        );
+        let c = world.get::<Camera>(cam).unwrap();
+        assert_eq!(c.auto_exposure, 1);
+        assert!(
+            c.exposure.abs() < 1e-6,
+            "1.0x fixed must map to 0.0 EV, got {}",
+            c.exposure
+        );
+        // Set +1.0 EV and toggle back to Fixed -> 2.0x multiplier.
+        world.get_mut::<Camera>(cam).unwrap().exposure = 1.0;
+        ed.edit(
+            &mut world,
+            FieldEvent {
+                section: cam_sec,
+                field: auto_field,
+                action: FieldAction::Toggle,
+            },
+        );
+        let c = world.get::<Camera>(cam).unwrap();
+        assert_eq!(c.auto_exposure, 0);
+        assert!(
+            (c.exposure - 2.0).abs() < 1e-5,
+            "+1 EV must map to 2.0x fixed, got {}",
+            c.exposure
+        );
+        // Undo restores Auto +1.0 EV in one step; second Undo restores Fixed 1.0x.
+        ed.run(&mut world, ed.ids.undo);
+        let c = world.get::<Camera>(cam).unwrap();
+        assert_eq!(c.auto_exposure, 1);
+        assert!((c.exposure - 1.0).abs() < 1e-5);
+        ed.run(&mut world, ed.ids.undo);
+        let c = world.get::<Camera>(cam).unwrap();
+        assert_eq!(c.auto_exposure, 0);
+        assert!((c.exposure - 1.0).abs() < 1e-5);
+
+        // 2. Camera Details custom section: Upscale, MSAA, Post AA with Undo/Redo.
+        ed.update(&mut world);
+        let det_sec = ed.camera_section.expect("Camera Details section");
+        ed.edit_camera_details(
+            &mut world,
+            FieldEvent {
+                section: det_sec,
+                field: 0,
+                action: FieldAction::Choose(2), // FSR 3.1
+            },
+        );
+        ed.edit_camera_details(
+            &mut world,
+            FieldEvent {
+                section: det_sec,
+                field: 1,
+                action: FieldAction::Choose(2), // 4x MSAA
+            },
+        );
+        ed.edit_camera_details(
+            &mut world,
+            FieldEvent {
+                section: det_sec,
+                field: 2,
+                action: FieldAction::Choose(1), // FXAA
+            },
+        );
+        let aa = world.get::<Camera>(cam).unwrap().antialiasing();
+        assert_eq!(aa.upscale, Upscale::Temporal(UpscalerKind::Fsr));
+        assert_eq!(aa.samples, Msaa::X4);
+        assert_eq!(aa.post, PostAntialiasing::Fxaa);
+        ed.run(&mut world, ed.ids.undo);
+        assert_eq!(
+            world.get::<Camera>(cam).unwrap().antialiasing().post,
+            PostAntialiasing::Off
+        );
+
+        // 3. Add two global Post-Process entities -> duplicate warning + per-section reset + Undo.
+        let post_kind = ADD.iter().position(|a| a.0 == "Post-Process").unwrap();
+        ed.add(&mut world, post_kind);
+        let post_a = ed.active().unwrap();
+        assert_eq!(kind_of(&world, post_a).1, "Post-Process");
+        ed.add(&mut world, post_kind);
+        let _post_b = ed.active().unwrap();
+        ed.select_only(post_a);
+        {
+            let p = world.get_mut::<PostProcess>(post_a).unwrap();
+            p.tone_curve = ToneCurveOverride::Agx;
+            p.bloom.mode = engine_app::PostOverride::Override;
+            p.bloom.intensity = 0.3;
+            p.grading.mode = engine_app::PostOverride::Override;
+            p.grading.temperature = 0.5;
+            p.grading.contrast = 1.4;
+        }
+        ed.update(&mut world);
+        assert_eq!(ed.global_post_process_count, 2);
+        assert!(
+            ed.post_has_warning,
+            "duplicate global PostProcess should show warning"
+        );
+        let post_sec = ed.post_section.expect("Post-Process Controls section");
+        // Reset ONLY White Balance (index 4 after scope + warning -> field 6): contrast stays 1.4!
+        ed.edit_post_controls(
+            &mut world,
+            FieldEvent {
+                section: post_sec,
+                field: 6,
+                action: FieldAction::Reset,
+            },
+        );
+        let p = world.get::<PostProcess>(post_a).unwrap();
+        assert_eq!(p.grading.temperature, 0.0, "white balance reset");
+        assert!(
+            (p.grading.contrast - 1.4).abs() < 1e-6,
+            "basic grading preserved"
+        );
+        assert!((p.bloom.intensity - 0.3).abs() < 1e-6, "bloom preserved");
+        // Undo restores white balance.
+        ed.run(&mut world, ed.ids.undo);
+        assert!(
+            (world
+                .get::<PostProcess>(post_a)
+                .unwrap()
+                .grading
+                .temperature
+                - 0.5)
+                .abs()
+                < 1e-6
+        );
+
+        // 4. View -> Post-Processing and Color Vision Simulation never dirty the scene history.
+        let head_before = ed.history.head_of(ed.doc_key);
+        assert!(ed.preview_post_process);
+        ed.run(&mut world, ed.ids.preview_post_process);
+        assert!(!ed.preview_post_process);
+        ed.run(&mut world, ed.ids.color_vision_deutan);
+        assert_eq!(ed.color_vision_sim, Some(Deficiency::Deutan));
+        ed.run(&mut world, ed.ids.color_vision_half);
+        assert!((ed.color_vision_severity - 0.5).abs() < 1e-6);
+        assert_eq!(
+            ed.history.head_of(ed.doc_key),
+            head_before,
+            "viewport preview & color vision simulation must never dirty scene undo history"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

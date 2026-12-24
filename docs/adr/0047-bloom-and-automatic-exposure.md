@@ -107,3 +107,24 @@ ref-1, release, Sponza at 1920 × 1080, GPU µs (medians):
   - bloom is the largest cost, 1.1 ms on the iGPU. Options: R11G11B10 levels (needs
     `shaderStorageImageExtendedFormats`), fewer levels on the iGPU, a single-pass
     downsampler.
+
+## Addendum (2026-12-24, E14.5): Per-view BloomSettings & PostProcess exposure split
+
+- **Per-view bloom (2A).** `ViewSettings.bloom` changes from `bool` to
+  `Option<BloomSettings>`, and `Bloom::add_passes_with(fg, bindless, hdr, settings)` passes
+  per-view bloom parameters directly into the render graph without mutating a shared
+  `Cell<BloomSettings>` on `FrameRenderer`. Two viewports rendered in the same frame with
+  different bloom settings never interfere with each other.
+- **Scene-level `PostProcess` component (1A).** Bloom and auto-exposure histogram/adaptation
+  settings are authored on a separate non-`Pod`, `Reflect`, serializable `PostProcess`
+  component (`PostBloom`, `PostAutoExposure`) resolved in deterministic order:
+  `Engine/Project defaults → Global PostProcess (entity without Camera, lowest Entity::index()
+  on duplicates) → Camera PostProcess → Editor viewport overrides → ViewSettings`.
+- **Exposure responsibility split.** Fixed vs Auto (`Camera.auto_exposure`), Fixed linear
+  multiplier (`Camera.exposure`, neutral `1.0`), and Auto EV compensation (`Camera.exposure`,
+  neutral `0.0 EV`) stay on `Camera`. Histogram and adaptation settings (`min_exposure`,
+  `max_exposure`, `speed_up`, `speed_down`, `low_percent`, `high_percent`,
+  `min_log_luminance`, `max_log_luminance`) live on `PostProcess.auto_exposure` without
+  duplicating `compensation`, and `KEY = 0.18` stays constant. Toggling `Camera.auto_exposure`
+  in the editor converts `Camera.exposure` between linear multiplier and EV compensation in a
+  single Undo step.

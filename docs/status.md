@@ -1926,7 +1926,7 @@ Left in the core: recording on the job system.
   - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(integration of PRs `#556`–`#563`, `#565`. `#556` MT-1 baseline, `#557` MT-2 registered main + `P − 1` pool, `#558` MT-3/MT-4 locality & ETW audio audit, `#559` MT-6 Jolt on `Player::jobs`, `#560`+`#561` MT-5 `SharedNavMesh`/`NavQueryPool`/`NavPathQueue` + Luau `path_batch`/`request_path`/`poll_path`/`cancel_path`, `#562` MT-7/8/9 render/audio/ECS audit, `#563` MT-10 unified `clamp(P/2, 1, 4)` background CPU pool, `#565` MT-11 2/4/6/8C scaling simulation & 10-minute soak)*
   - **E14.3** Physics joints and constraints *(next priority after MT-1…MT-11)*
   - **E14.4** Lighting and GI
-  - **E14.5** Camera and post-processing
+  - **E14.5** Camera and post-processing *(PR 1 `feat/e14-5a-post-process` open: `PostProcess` component + inheritance, per-view `BloomSettings`, Fixed/Auto exposure split, editor `Camera Details`/`Post-Process Controls`, `View → Post-Processing`, `ColorVision::Simulate` vs player `Correct`; PR 2 camera tools next)*
   - **E14.6** Video
   - **E14.7** [Localization table](dev-guide/localization.md#editing-in-the-editor) implemented with Fluent diagnostics, language creation and undo.
   - **E14.8** [Save inspector](dev-guide/saves.md#inspect-saves-without-loading-a-level) implemented with backups, field comparisons and an in-memory cloud test. Steamworks configuration remains game-specific.

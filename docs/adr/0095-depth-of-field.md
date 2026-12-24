@@ -211,3 +211,11 @@ Not done, and why:
 - **A quarter-size gather** (estimated: blur and fields a quarter, about −2.5 ms at f/1.4
   on the Radeon) blurs regions near focus from quarter-size fields. Left until a game
   needs it on an integrated GPU.
+
+## Addendum (2026-12-24, E14.5): Scene `PostProcess.depth_of_field`
+
+- `PostProcess.depth_of_field` (`PostDof`, `PostOverride::Inherit | Disabled | Override`)
+  exposes `focus_distance` (m), `f_number`, `sensor_height` (m), `max_radius` (px), and
+  `rings` with partial inheritance (for example, a cinematic camera can override DoF
+  while inheriting global bloom and color grading). Orthographic cameras with
+  `post_effects == 0` suppress DoF to keep 2D views neutral.

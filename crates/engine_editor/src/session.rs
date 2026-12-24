@@ -271,6 +271,13 @@ pub(crate) struct EditorState {
     pub(crate) pivot: Option<String>,
     /// Whether the viewport shows its overlays (lights' and cameras' icons and reach).
     pub(crate) overlays: Option<bool>,
+    /// Whether the edit-mode viewport applies scene post-processing (default `true`; E14.5).
+    pub(crate) preview_post_process: Option<bool>,
+    /// Color-vision deficiency simulation in the editor viewport (`protan`, `deutan`, `tritan`);
+    /// editor-only session state, never saved in scenes (E14.5).
+    pub(crate) color_vision_sim: Option<String>,
+    /// Color-vision simulation severity (`0.0..=1.0`, default `1.0`; E14.5).
+    pub(crate) color_vision_severity: Option<f32>,
     /// Which errors stop a script in Play (ADR 0119 E9-1b-4): those it does not catch,
     /// those a `pcall` catches.
     pub(crate) error_stops: Option<(bool, bool)>,
@@ -366,6 +373,17 @@ impl SessionFile {
         }
         if let Some(on) = self.editor.overlays {
             let _ = writeln!(out, "overlays = {on}");
+        }
+        if let Some(on) = self.editor.preview_post_process {
+            let _ = writeln!(out, "preview_post_process = {on}");
+        }
+        if let Some(sim) = &self.editor.color_vision_sim {
+            out.push_str("color_vision_sim = ");
+            quote_into(&mut out, sim);
+            out.push('\n');
+        }
+        if let Some(sev) = self.editor.color_vision_severity {
+            let _ = writeln!(out, "color_vision_severity = {sev}");
         }
         if let Some((uncaught, caught)) = self.editor.error_stops {
             let _ = writeln!(out, "error_stops = ({uncaught}, {caught})");
@@ -679,6 +697,19 @@ impl SessionFile {
                             "false" => false,
                             other => return Err(at(format!("`{other}` is not true or false"))),
                         });
+                    }
+                    "preview_post_process" => {
+                        file.editor.preview_post_process = Some(match value {
+                            "true" => true,
+                            "false" => false,
+                            other => return Err(at(format!("`{other}` is not true or false"))),
+                        });
+                    }
+                    "color_vision_sim" => {
+                        file.editor.color_vision_sim = Some(unquote(value).map_err(at)?);
+                    }
+                    "color_vision_severity" => {
+                        file.editor.color_vision_severity = Some(parse_number(value).map_err(at)?);
                     }
                     "auto_play" => {
                         file.editor.auto_play = Some(match value {
@@ -1343,6 +1374,9 @@ mod tests {
                 view_mode: Some(String::from("wireframe")),
                 pivot: Some(String::from("origins")),
                 overlays: Some(false),
+                preview_post_process: Some(false),
+                color_vision_sim: Some(String::from("deutan")),
+                color_vision_severity: Some(0.5),
                 error_stops: Some((true, false)),
                 full_debugging: Some(true),
                 auto_play: Some(true),
