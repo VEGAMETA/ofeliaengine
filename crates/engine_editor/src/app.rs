@@ -7287,6 +7287,8 @@ impl Editor {
         {
             let _ = write!(self.status, "{message}  ·  ");
         }
+        // A new FPS value must not re-shape a long, unchanged tool hint.
+        let stats_start = self.status.len();
         let _ = write!(
             self.status,
             "{} entities  ·  {:.0} FPS  ·  {}×{}",
@@ -8366,7 +8368,7 @@ impl Editor {
                 .stop
                 .as_ref()
                 .is_some_and(|s| s.stopped.error.is_some()),
-            status: &self.status,
+            status: &self.status[..stats_start],
             snap: self.snapping.on,
             steps: self.step_labels.each_ref().map(String::as_str),
             step_menu: self.step_menu.map(|k| (k, step_items[k])),
@@ -8418,6 +8420,7 @@ impl Editor {
             &model,
             &self.palette,
             self.project_settings.as_deref(),
+            &self.status[stats_start..],
         );
         self.ui.end_frame(&mut self.text);
         // The lists' rooms, for the next frame (the sections first: they borrow the

@@ -1797,7 +1797,7 @@ fn icon(ui: &mut Ui, key: &str, glyph: &str, color: Color) {
 
 /// Builds the shell into `ui` (between `begin_frame` and `end_frame`).
 pub fn build(ui: &mut Ui, model: &ShellModel<'_>, p: &Palette) -> ShellResponse {
-    build_with_project(ui, model, p, None).0
+    build_with_project(ui, model, p, None, "").0
 }
 
 pub(crate) fn build_with_project(
@@ -1805,6 +1805,7 @@ pub(crate) fn build_with_project(
     model: &ShellModel<'_>,
     p: &Palette,
     project: Option<&crate::project_input::ProjectSettings>,
+    stats: &str,
 ) -> (ShellResponse, crate::project_input::Edits) {
     engine_profiler::zone!("editor::shell");
     let mut out = ShellResponse::default();
@@ -1865,7 +1866,7 @@ pub(crate) fn build_with_project(
         if let Some(view) = &model.debugger {
             debugger_panel(ui, view, p, &mut out);
         }
-        bottom_bar(ui, model, p, &mut out);
+        bottom_bar(ui, model, p, stats, &mut out);
         if let (Some((entries, open)), Some(at)) = (model.add_menu, model.add_at) {
             let at = menu_place(at, entries, ui.viewport());
             let (popup, beside) = group_menu(
@@ -8405,10 +8406,21 @@ fn tasks_panel(ui: &mut Ui, rows: &[TaskRow<'_>], p: &Palette) {
 }
 
 /// The thin bar of bottom panel tabs, with the status at its right end.
-fn bottom_bar(ui: &mut Ui, model: &ShellModel<'_>, p: &Palette, out: &mut ShellResponse) {
+fn bottom_bar(
+    ui: &mut Ui,
+    model: &ShellModel<'_>,
+    p: &Palette,
+    stats: &str,
+    out: &mut ShellResponse,
+) {
     ui.row("bottom bar", bar(p, 28.0), |ui| {
         out.bottom_tab = tabs(ui, model.bottom_tabs, model.active_bottom, p);
         ui.spacer("fill");
-        text(ui, "status", model.status, SMALL, p.text_dim);
+        if !model.status.is_empty() {
+            text(ui, "status", model.status, SMALL, p.text_dim);
+        }
+        if !stats.is_empty() {
+            text(ui, "stats", stats, SMALL, p.text_dim);
+        }
     });
 }
