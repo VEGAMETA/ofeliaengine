@@ -142,6 +142,72 @@ mod ffi {
         pub(crate) fn e2d_body_set_transform(body: u64, x: f32, y: f32, angle: f32);
         pub(crate) fn e2d_body_velocity(body: u64, out: *mut f32);
         pub(crate) fn e2d_body_set_velocity(body: u64, vx: f32, vy: f32, angular: f32);
+        pub(crate) fn e2d_joint_create_revolute(
+            world: u32,
+            body_a: u64,
+            body_b: u64,
+            ax: f32,
+            ay: f32,
+            angle_a: f32,
+            bx: f32,
+            by: f32,
+            angle_b: f32,
+            collide_connected: i32,
+            enable_limit: i32,
+            lower_angle: f32,
+            upper_angle: f32,
+            spring_hertz: f32,
+            spring_damping: f32,
+        ) -> u64;
+        pub(crate) fn e2d_joint_create_distance(
+            world: u32,
+            body_a: u64,
+            body_b: u64,
+            ax: f32,
+            ay: f32,
+            bx: f32,
+            by: f32,
+            collide_connected: i32,
+            rest_length: f32,
+            enable_limit: i32,
+            min_length: f32,
+            max_length: f32,
+            spring_hertz: f32,
+            spring_damping: f32,
+        ) -> u64;
+        pub(crate) fn e2d_joint_create_weld(
+            world: u32,
+            body_a: u64,
+            body_b: u64,
+            ax: f32,
+            ay: f32,
+            angle_a: f32,
+            bx: f32,
+            by: f32,
+            angle_b: f32,
+            collide_connected: i32,
+            spring_hertz: f32,
+            spring_damping: f32,
+        ) -> u64;
+        pub(crate) fn e2d_joint_create_prismatic(
+            world: u32,
+            body_a: u64,
+            body_b: u64,
+            ax: f32,
+            ay: f32,
+            angle_a: f32,
+            bx: f32,
+            by: f32,
+            angle_b: f32,
+            collide_connected: i32,
+            enable_limit: i32,
+            lower_translation: f32,
+            upper_translation: f32,
+            spring_hertz: f32,
+            spring_damping: f32,
+        ) -> u64;
+        pub(crate) fn e2d_joint_destroy(joint: u64);
+        pub(crate) fn e2d_joint_valid(joint: u64) -> i32;
     }
 }
 
@@ -179,6 +245,81 @@ pub struct BodyId {
 pub struct ShapeId {
     raw: u64,
     world: u64,
+}
+
+/// A 2D joint handle. Stale handles (destroyed joints or joints detached when an
+/// attached body was destroyed) are detected via Box2D's generational id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Joint2dId {
+    raw: u64,
+    world: u64,
+}
+
+/// Soft-constraint spring tuning for 2D joints (`hertz == 0.0` disables the spring).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Spring2d {
+    /// Natural frequency in Hz (`0.0` = rigid / hard).
+    pub hertz: f32,
+    /// Non-dimensional damping ratio (`0.0` = undamped, `1.0` = critically damped).
+    pub damping_ratio: f32,
+}
+
+/// Kind-specific parameters for [`Joint2dDesc`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Joint2dKind {
+    /// Hinge joint about a shared 2D anchor point. Optional angular limits in radians
+    /// (`[-0.99 * PI, 0.99 * PI]`) and rotational spring driving toward relative angle 0.
+    Revolute {
+        /// Optional `(lower, upper)` angle limits in radians.
+        limits: Option<(f32, f32)>,
+        /// Optional rotational spring toward 0 rad.
+        spring: Spring2d,
+    },
+    /// Distance constraint between the two local anchors.
+    Distance {
+        /// Rest length in metres (`>= 0.0`, clamped to Box2D's linear slop minimum).
+        rest_length: f32,
+        /// Optional `(min_length, max_length)` distance bounds in metres.
+        limits: Option<(f32, f32)>,
+        /// Optional linear spring about `rest_length`.
+        spring: Spring2d,
+    },
+    /// Rigidly welds two bodies together (optional linear/angular compliance via `spring`).
+    Weld {
+        /// Optional compliance spring (`hertz == 0.0` = maximum stiffness).
+        spring: Spring2d,
+    },
+    /// Sliding joint along `local_angle_a`'s +X axis on `body_a`, locking relative rotation.
+    Prismatic {
+        /// Optional `(lower, upper)` translation limits in metres.
+        limits: Option<(f32, f32)>,
+        /// Optional linear spring toward 0 m along the slide axis.
+        spring: Spring2d,
+    },
+}
+
+/// Parameters for creating a 2D joint via [`World2d::create_joint`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Joint2dDesc {
+    /// First body.
+    pub body_a: BodyId,
+    /// Second body, or `None` to anchor `body_a` to an internal static world ground body.
+    pub body_b: Option<BodyId>,
+    /// Anchor point in `body_a`'s local space (metres).
+    pub local_anchor_a: Vec2,
+    /// Reference frame angle in `body_a`'s local space (radians; +X is the slide axis for
+    /// [`Joint2dKind::Prismatic`]).
+    pub local_angle_a: f32,
+    /// Anchor point in `body_b`'s local space (or world space when `body_b` is `None`).
+    pub local_anchor_b: Vec2,
+    /// Reference frame angle in `body_b`'s local space (or world angle when `body_b` is
+    /// `None`). Zero relative rotation corresponds to `angle_a + local_angle_a == angle_b +
+    /// local_angle_b`.
+    pub local_angle_b: f32,
+    /// Whether connected bodies collide with each other (default `false`).
+    pub collide_connected: bool,
+    /// Constraint type and parameters.
+    pub kind: Joint2dKind,
 }
 
 /// The maximum number of points in a convex polygon collider.
@@ -417,6 +558,9 @@ pub enum Physics2dError {
     InvalidShape,
     /// Layers are `0..64`.
     InvalidLayer,
+    /// The joint handle was destroyed or its parameters are invalid (self-link,
+    /// non-finite anchors/limits, `min > max`, negative spring/length).
+    InvalidJoint,
 }
 
 impl core::fmt::Display for Physics2dError {
@@ -425,6 +569,7 @@ impl core::fmt::Display for Physics2dError {
             Self::InvalidBody => write!(f, "the body does not exist"),
             Self::InvalidShape => write!(f, "invalid shape geometry"),
             Self::InvalidLayer => write!(f, "layers are 0..64"),
+            Self::InvalidJoint => write!(f, "invalid 2D joint handle or parameters"),
         }
     }
 }
@@ -448,8 +593,10 @@ pub struct Physics2dStats {
 pub struct World2d {
     id: u32,
     owner: u64,
-    /// Live bodies created in this world.
+    /// Live bodies created in this world (excludes the internal ground anchor body).
     body_count: u32,
+    /// Lazy static shapeless body at `(0, 0)` used as `body_b` for world-anchored joints.
+    ground_body: Option<u64>,
     /// Begin-contact pairs of the last step.
     contacts: Vec<ContactBegin>,
     /// Raw pairs from the shim (reused).
@@ -482,6 +629,7 @@ impl World2d {
             id,
             owner: *worlds,
             body_count: 0,
+            ground_body: None,
             contacts: Vec::new(),
             raw: Vec::new(),
             sensors: Vec::new(),
@@ -531,12 +679,235 @@ impl World2d {
         }
     }
 
-    /// Destroys a body and its shapes.
+    /// Destroys a body and its shapes (and any Box2D joints attached to it).
     pub fn destroy_body(&mut self, body: BodyId) -> Result<(), Physics2dError> {
         let raw = self.check(body)?;
         // SAFETY: the body is valid.
         unsafe { ffi::e2d_body_destroy(raw) };
         self.body_count = self.body_count.saturating_sub(1);
+        Ok(())
+    }
+
+    fn ensure_ground_body(&mut self) -> u64 {
+        if let Some(raw) = self.ground_body {
+            return raw;
+        }
+        // SAFETY: the world is alive; creates a static body with no shapes at origin.
+        let raw = unsafe { ffi::e2d_body_create(self.id, 0, 0.0, 0.0, 0.0) };
+        self.ground_body = Some(raw);
+        raw
+    }
+
+    /// Creates a 2D joint connecting `desc.body_a` to `desc.body_b` (or to an internal
+    /// static world anchor body when `desc.body_b` is `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Physics2dError::InvalidBody`] if either body is invalid, or
+    /// [`Physics2dError::InvalidJoint`] if `body_a == body_b` or any anchor, angle,
+    /// limit, or spring parameter is non-finite or out of range.
+    pub fn create_joint(&mut self, desc: &Joint2dDesc) -> Result<Joint2dId, Physics2dError> {
+        let raw_a = self.check(desc.body_a)?;
+        if !desc.local_anchor_a.is_finite()
+            || !desc.local_anchor_b.is_finite()
+            || !desc.local_angle_a.is_finite()
+            || !desc.local_angle_b.is_finite()
+        {
+            return Err(Physics2dError::InvalidJoint);
+        }
+        let raw_b = match desc.body_b {
+            Some(b) => {
+                if b == desc.body_a {
+                    return Err(Physics2dError::InvalidJoint);
+                }
+                self.check(b)?
+            }
+            None => self.ensure_ground_body(),
+        };
+        let valid_spring = |s: Spring2d| {
+            s.hertz.is_finite()
+                && s.hertz >= 0.0
+                && s.damping_ratio.is_finite()
+                && s.damping_ratio >= 0.0
+        };
+        let collide = i32::from(desc.collide_connected);
+        let raw = match desc.kind {
+            Joint2dKind::Revolute { limits, spring } => {
+                if !valid_spring(spring) {
+                    return Err(Physics2dError::InvalidJoint);
+                }
+                let (enable_limit, lo, hi) = match limits {
+                    Some((lo, hi)) => {
+                        let max_angle = core::f32::consts::PI + 1e-4;
+                        if !lo.is_finite()
+                            || !hi.is_finite()
+                            || lo > hi
+                            || lo < -max_angle
+                            || hi > max_angle
+                        {
+                            return Err(Physics2dError::InvalidJoint);
+                        }
+                        // Box2D clamps revolute limits to [-0.99*PI, 0.99*PI].
+                        let cap = 0.99 * core::f32::consts::PI;
+                        (1, lo.clamp(-cap, cap), hi.clamp(-cap, cap))
+                    }
+                    None => (0, 0.0, 0.0),
+                };
+                // SAFETY: world and both bodies are validated above.
+                unsafe {
+                    ffi::e2d_joint_create_revolute(
+                        self.id,
+                        raw_a,
+                        raw_b,
+                        desc.local_anchor_a.x,
+                        desc.local_anchor_a.y,
+                        desc.local_angle_a,
+                        desc.local_anchor_b.x,
+                        desc.local_anchor_b.y,
+                        desc.local_angle_b,
+                        collide,
+                        enable_limit,
+                        lo,
+                        hi,
+                        spring.hertz,
+                        spring.damping_ratio,
+                    )
+                }
+            }
+            Joint2dKind::Distance {
+                rest_length,
+                limits,
+                spring,
+            } => {
+                if !rest_length.is_finite() || rest_length < 0.0 || !valid_spring(spring) {
+                    return Err(Physics2dError::InvalidJoint);
+                }
+                // Box2D requires strictly positive distance length (>= B2_LINEAR_SLOP = 0.005).
+                let min_slop = 0.005_f32;
+                let (enable_limit, lo, hi, rest) = match limits {
+                    Some((lo, hi)) => {
+                        if !lo.is_finite() || !hi.is_finite() || lo < 0.0 || lo > hi {
+                            return Err(Physics2dError::InvalidJoint);
+                        }
+                        let lo = lo.max(min_slop);
+                        let hi = hi.max(lo);
+                        let rest = rest_length.max(min_slop).clamp(lo, hi);
+                        (1, lo, hi, rest)
+                    }
+                    None => (
+                        0,
+                        min_slop,
+                        rest_length.max(min_slop),
+                        rest_length.max(min_slop),
+                    ),
+                };
+                // SAFETY: world and both bodies are validated above.
+                unsafe {
+                    ffi::e2d_joint_create_distance(
+                        self.id,
+                        raw_a,
+                        raw_b,
+                        desc.local_anchor_a.x,
+                        desc.local_anchor_a.y,
+                        desc.local_anchor_b.x,
+                        desc.local_anchor_b.y,
+                        collide,
+                        rest,
+                        enable_limit,
+                        lo,
+                        hi,
+                        spring.hertz,
+                        spring.damping_ratio,
+                    )
+                }
+            }
+            Joint2dKind::Weld { spring } => {
+                if !valid_spring(spring) {
+                    return Err(Physics2dError::InvalidJoint);
+                }
+                // SAFETY: world and both bodies are validated above.
+                unsafe {
+                    ffi::e2d_joint_create_weld(
+                        self.id,
+                        raw_a,
+                        raw_b,
+                        desc.local_anchor_a.x,
+                        desc.local_anchor_a.y,
+                        desc.local_angle_a,
+                        desc.local_anchor_b.x,
+                        desc.local_anchor_b.y,
+                        desc.local_angle_b,
+                        collide,
+                        spring.hertz,
+                        spring.damping_ratio,
+                    )
+                }
+            }
+            Joint2dKind::Prismatic { limits, spring } => {
+                if !valid_spring(spring) {
+                    return Err(Physics2dError::InvalidJoint);
+                }
+                let (enable_limit, lo, hi) = match limits {
+                    Some((lo, hi)) => {
+                        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                            return Err(Physics2dError::InvalidJoint);
+                        }
+                        (1, lo, hi)
+                    }
+                    None => (0, 0.0, 0.0),
+                };
+                // SAFETY: world and both bodies are validated above.
+                unsafe {
+                    ffi::e2d_joint_create_prismatic(
+                        self.id,
+                        raw_a,
+                        raw_b,
+                        desc.local_anchor_a.x,
+                        desc.local_anchor_a.y,
+                        desc.local_angle_a,
+                        desc.local_anchor_b.x,
+                        desc.local_anchor_b.y,
+                        desc.local_angle_b,
+                        collide,
+                        enable_limit,
+                        lo,
+                        hi,
+                        spring.hertz,
+                        spring.damping_ratio,
+                    )
+                }
+            }
+        };
+        if raw == 0 {
+            return Err(Physics2dError::InvalidJoint);
+        }
+        Ok(Joint2dId {
+            raw,
+            world: self.owner,
+        })
+    }
+
+    /// Whether `joint` is still live in this world.
+    pub fn is_joint_valid(&self, joint: Joint2dId) -> bool {
+        if joint.world != self.owner || joint.raw == 0 {
+            return false;
+        }
+        // SAFETY: joint belongs to this world; Box2D validates its generation.
+        unsafe { ffi::e2d_joint_valid(joint.raw) != 0 }
+    }
+
+    /// Destroys a 2D joint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Physics2dError::InvalidJoint`] if the joint was already destroyed or
+    /// belongs to another world.
+    pub fn destroy_joint(&mut self, joint: Joint2dId) -> Result<(), Physics2dError> {
+        if !self.is_joint_valid(joint) {
+            return Err(Physics2dError::InvalidJoint);
+        }
+        // SAFETY: joint was validated above.
+        unsafe { ffi::e2d_joint_destroy(joint.raw) };
         Ok(())
     }
 

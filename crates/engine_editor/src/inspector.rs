@@ -581,14 +581,20 @@ unsafe fn is_joint_angle_limit(
     base: *const u8,
     path: &str,
 ) -> bool {
-    if world.component_id::<engine_app::Joint>() != Some(component)
-        || !matches!(path, "min_limit" | "max_limit")
-    {
+    if !matches!(path, "min_limit" | "max_limit") {
         return false;
     }
-    // SAFETY: `ComponentId` matched via `TypeId` guarantees `engine_app::Joint` at `base`.
-    let joint = unsafe { &*base.cast::<engine_app::Joint>() };
-    joint.kind == engine_app::JointKind::Hinge
+    if world.component_id::<engine_app::Joint>() == Some(component) {
+        // SAFETY: `ComponentId` matched via `TypeId` guarantees `engine_app::Joint` at `base`.
+        let joint = unsafe { &*base.cast::<engine_app::Joint>() };
+        return joint.kind == engine_app::JointKind::Hinge;
+    }
+    if world.component_id::<engine_app::Joint2d>() == Some(component) {
+        // SAFETY: `ComponentId` matched via `TypeId` guarantees `engine_app::Joint2d` at `base`.
+        let joint = unsafe { &*base.cast::<engine_app::Joint2d>() };
+        return joint.kind == engine_app::JointKind2d::Revolute;
+    }
+    false
 }
 
 /// Conditional field visibility in the inspector so only applicable fields appear.
@@ -629,6 +635,26 @@ unsafe fn field_visible(
                     has_limits
                         && (joint.kind == engine_app::JointKind::Distance || joint.limits_enabled)
                 }
+                _ => true,
+            };
+        }
+        if world.component_id::<engine_app::Joint2d>() == Some(component) {
+            let joint = &*base.cast::<engine_app::Joint2d>();
+            let has_limits = matches!(
+                joint.kind,
+                engine_app::JointKind2d::Revolute
+                    | engine_app::JointKind2d::Distance
+                    | engine_app::JointKind2d::Prismatic
+            );
+            return match path {
+                "body_b" => joint.target == engine_app::JointTarget::Body,
+                "auto_target_anchor" => joint.kind != engine_app::JointKind2d::Distance,
+                "anchor_b" => {
+                    joint.kind == engine_app::JointKind2d::Distance || !joint.auto_target_anchor
+                }
+                "axis" => joint.kind == engine_app::JointKind2d::Prismatic,
+                "limits_enabled" => has_limits,
+                "min_limit" | "max_limit" => has_limits && joint.limits_enabled,
                 _ => true,
             };
         }
@@ -1564,5 +1590,93 @@ mod tests {
         assert!(!dist_names.contains(&"auto_target_anchor"));
         assert!(dist_names.contains(&"anchor_b"));
         assert!(dist_names.contains(&"spring_frequency"));
+    }
+
+    #[test]
+    fn joint2d_fields_filter_by_kind_and_revolute_edits_in_degrees() {
+        use engine_app::{Joint2d, JointKind2d, JointTarget};
+
+        let mut world = World::new();
+        let a = world.spawn((Name::new("Body2DA"),));
+        let b = world.spawn((Name::new("Body2DB"),));
+        let mut defaults = Defaults::new();
+        let paths = AssetPaths::new();
+        let mut inspector = Inspector::new();
+
+        fn names(ins: &Inspector) -> Vec<&str> {
+            let s = ins
+                .sections()
+                .iter()
+                .find(|s| s.title == "Joint2d")
+                .unwrap();
+            ins.properties()[s.properties.clone()]
+                .iter()
+                .map(|p| ins.name(p))
+                .collect()
+        }
+
+        // Weld + World hides body_b, anchor_b (auto), axis, limits_enabled, min/max_limit.
+        let j = world.spawn((Joint2d::weld_to_world(a),));
+        inspector.build(&world, j, &paths, &mut defaults, None);
+        let weld_names = names(&inspector);
+        assert!(!weld_names.contains(&"body_b"));
+        assert!(!weld_names.contains(&"axis"));
+        assert!(!weld_names.contains(&"limits_enabled"));
+        assert!(weld_names.contains(&"spring_frequency"));
+
+        // Revolute + Body + limits_enabled edits limits in degrees.
+        world.insert(
+            j,
+            Joint2d {
+                kind: JointKind2d::Revolute,
+                body_a: a,
+                target: JointTarget::Body,
+                body_b: b,
+                limits_enabled: true,
+                min_limit: -core::f32::consts::FRAC_PI_4,
+                max_limit: core::f32::consts::FRAC_PI_2,
+                ..Joint2d::default()
+            },
+        );
+        inspector.build(&world, j, &paths, &mut defaults, None);
+        let rev_names = names(&inspector);
+        assert!(rev_names.contains(&"body_b"));
+        assert!(!rev_names.contains(&"axis"));
+        assert!(rev_names.contains(&"max_limit"));
+        let max_p = *inspector
+            .properties()
+            .iter()
+            .find(|p| inspector.name(p) == "max_limit")
+            .unwrap();
+        assert!(matches!(max_p.kind, Kind::Numbers { degrees: true, .. }));
+        assert_eq!(inspector.values(&max_p).next(), Some("90"));
+
+        // Prismatic shows axis and edits limits in metres (degrees: false).
+        world.insert(
+            j,
+            Joint2d {
+                kind: JointKind2d::Prismatic,
+                body_a: a,
+                target: JointTarget::Body,
+                body_b: b,
+                limits_enabled: true,
+                min_limit: -1.0,
+                max_limit: 2.5,
+                ..Joint2d::default()
+            },
+        );
+        inspector.build(&world, j, &paths, &mut defaults, None);
+        let pris_names = names(&inspector);
+        assert!(pris_names.contains(&"axis"));
+        let pris_max = *inspector
+            .properties()
+            .iter()
+            .find(|p| inspector.name(p) == "max_limit")
+            .unwrap();
+        assert!(matches!(
+            pris_max.kind,
+            Kind::Numbers { degrees: false, .. }
+        ));
+        assert_eq!(inspector.values(&pris_max).next(), Some("2.5"));
     }
 }

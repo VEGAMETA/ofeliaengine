@@ -1924,7 +1924,7 @@ Left in the core: recording on the job system.
   - **E14.1** Built-in profiler and Open in Tracy (merged in `#550`–`#553`)
   - **E14.2** Navigation tools (merged in `#554`)
   - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(merged in `#566`)*
-  - **E14.3** Physics joints and constraints *(in flight — Stage 1 3D open PRs `#567` Jolt constraints & collision pair filtering, `#568` scene `Joint` & save/load frames, PR 3 editor gizmos/handles/inspector/Play-Stop; Stage 2 2D Box2D `Joint2d` next)*
+  - **E14.3** Physics joints and constraints *(in flight — Stage 1 3D open PRs `#567` Jolt constraints & collision pair filtering, `#568` scene `Joint` & save/load frames, `#572` editor 3D gizmos/handles/inspector/Play-Stop; Stage 2 2D open PR 4 Box2D `Joint2d`, `ScenePhysics2d` sync/save/load, and 2D editor tools)*
   - **E14.4** Lighting and GI
   - **E14.5** Camera and post-processing
   - **E14.6** Video

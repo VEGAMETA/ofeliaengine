@@ -221,6 +221,35 @@ fn the_editors_frames_do_not_allocate() {
         "{} allocations in 120 frames with a selected 3D Joint",
         after_joint - base
     );
+    // A selected 2D Revolute joint with limits: 2D gizmo, Anchor A/B handles, filtered inspector.
+    let joint2d_entity = player.world_mut().spawn((
+        SceneId::new(),
+        Name::new("Hinge2D"),
+        Transform::from_xyz(2.0, 0.0, 0.0),
+        engine_app::Joint2d {
+            kind: engine_app::JointKind2d::Revolute,
+            body_a: crate_3,
+            target: engine_app::JointTarget::Body,
+            body_b: other,
+            limits_enabled: true,
+            min_limit: -core::f32::consts::FRAC_PI_4,
+            max_limit: core::f32::consts::FRAC_PI_2,
+            ..engine_app::Joint2d::default()
+        },
+    ));
+    game.select(Some(joint2d_entity));
+    for n in 0..240 {
+        if n == 120 {
+            COUNTING.with(|c| c.set(true));
+        }
+        frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    let after_joint2d = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 frames with a selected 2D Joint2d",
+        after_joint2d - after_joint
+    );
     // Deselect back to crate_3 for the 2D collider tool checks.
     game.select(Some(crate_3));
     // The selected polygon in point editing and a capsule in the full overlay.
@@ -255,7 +284,7 @@ fn the_editors_frames_do_not_allocate() {
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     println!(
         "{} allocations in 120 frames with 2D collider tools",
-        allocations - after_joint
+        allocations - after_joint2d
     );
     player.world_mut().insert(
         crate_3,

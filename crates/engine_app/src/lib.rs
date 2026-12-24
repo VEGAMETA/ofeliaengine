@@ -70,6 +70,7 @@ mod game;
 mod graphs;
 pub mod input_user;
 mod joints;
+mod joints2d;
 mod lights2d;
 mod loading;
 mod nav_debug;
@@ -125,6 +126,7 @@ pub use entry::{Start, run};
 pub use field_clips::{ClipField, ClipFields, KeptField, TrackCurve, euler_near, key_value};
 pub use game::{FrameParts, Game, PlayFrom, SceneParts};
 pub use joints::{Joint, JointDiagnostic, JointKind, JointTarget};
+pub use joints2d::{Joint2d, JointKind2d};
 pub use lights2d::{Light2d, LightKind2d, Occluder2d, OccluderShape2d, ShadowMode2d};
 pub use nav_debug::{
     MAX_NAV_DEBUG_CORNERS, MAX_NAV_DEBUG_ENTRIES, NavDebugEntry, NavDebugKind, NavDebugLog,

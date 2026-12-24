@@ -75,7 +75,9 @@ use crate::input::{Button, InputCollector, Stroke};
 use crate::inspector::{self, Defaults, Inspector, Kind, Property};
 use crate::joint_handles::{
     JointAnchor, JointDrag, JointHandles, JointLineKind, is_error as joint_is_error, joint_lines,
-    preview as joint_preview, static_diagnostic as joint_static_diagnostic,
+    joint2d_lines, preview as joint_preview, preview_2d as joint2d_preview,
+    preview_any as joint_preview_any, static_diagnostic as joint_static_diagnostic,
+    static_diagnostic_2d as joint2d_static_diagnostic,
 };
 use crate::paint::{UiText, paint};
 use crate::script::{self, Effect, Script};
@@ -99,9 +101,9 @@ use engine_app::project_settings::{InputSettings, SETTINGS_FOLDER};
 use engine_app::scripts::{ErrorStops, Place, Resume};
 use engine_app::{
     AppError, AssetMeta, AudioListener, AudioSource, AudioSource3D, Brush, BrushGroup, BrushOp,
-    BrushShape, ColliderState, Game, Joint, JointDiagnostic, JointTarget, Light2d, LightKind2d,
-    MaterialFile, Model, ModelCollider, Occluder2d, Overlay, OverlayOutput, OverlayPass, Player,
-    PlayerSettings, ReverbZone, Setup, Window, builtin,
+    BrushShape, ColliderState, Game, Joint, Joint2d, JointDiagnostic, JointTarget, Light2d,
+    LightKind2d, MaterialFile, Model, ModelCollider, Occluder2d, Overlay, OverlayOutput,
+    OverlayPass, Player, PlayerSettings, ReverbZone, Setup, Window, builtin,
 };
 use engine_core::math::{Affine3A, Quat, Vec2, Vec3, Vec4, look_at, vulkan_orthographic};
 use engine_ecs::{ComponentId, Entity, GlobalTransform, QueryState, Transform, World};
@@ -139,7 +141,7 @@ pub type Start<G> = fn(&mut Player) -> Result<G, Error>;
 /// entity's name), its label in its group, and its icon, the same in the menu, the tree and
 /// the palette. The menu groups them ([`ADD_MESHES`], [`ADD_BLOCKOUT`], [`ADD_LIGHTS`],
 /// [`ADD_SOUND`]).
-const ADD: [(&str, &str, &str); 27] = [
+const ADD: [(&str, &str, &str); 28] = [
     ("Point", "Point", icons::NODE_3D),
     ("Cube", "Cube", icons::CUBE),
     ("Sphere", "Sphere", icons::SPHERE),
@@ -167,6 +169,7 @@ const ADD: [(&str, &str, &str); 27] = [
     ("Ambient Light 2D", "Ambient Light 2D", icons::LIGHT),
     ("Occluder 2D", "Occluder 2D", icons::CUBE),
     ("Joint", "Joint", icons::CUBE),
+    ("Joint 2D", "Joint 2D", icons::CUBE),
 ];
 
 /// The add menu's groups: its meshes, its blockout brushes, its lights (the owner,
@@ -178,8 +181,8 @@ const ADD_2D_LIGHTING: [usize; 5] = [21, 22, 23, 24, 25];
 /// Its sounds (ADR 0107 E11, `docs/research/ux/sound.md`): one heard as it is, one in the
 /// world, the listener, a reverb zone.
 const ADD_SOUND: [usize; 4] = [17, 18, 19, 20];
-/// 3D physics objects (E14.3).
-const ADD_PHYSICS: [usize; 1] = [26];
+/// Physics joints (E14.3: 3D `Joint` and 2D `Joint2d`).
+const ADD_PHYSICS: [usize; 2] = [26, 27];
 
 /// The first of the add menu's brushes (tests add one).
 #[cfg(test)]
@@ -4714,6 +4717,9 @@ fn spawn(world: &mut World, what: usize, name: &str, at: Vec3) -> Entity {
         26 => {
             world.insert(e, Joint::default());
         }
+        27 => {
+            world.insert(e, Joint2d::default());
+        }
         9..=16 => {
             let brush = match what {
                 9 => Brush::new(BrushShape::Box, Vec3::splat(2.0)),
@@ -5845,7 +5851,9 @@ impl Editor {
         let mut entity_options: Vec<&str> = recycle(std::mem::take(&mut self.lists.entity_options));
         entity_options.extend(self.entity_choices.iter().map(|(_, s)| s.as_str()));
         let joint_comp = world.component_id::<Joint>();
+        let joint2d_comp = world.component_id::<Joint2d>();
         let active_joint = self.active().and_then(|e| world.get::<Joint>(e).copied());
+        let active_joint2d = self.active().and_then(|e| world.get::<Joint2d>(e).copied());
         // The Animation tab's timeline (ADR 0124's E12-3a) names whose clips they are:
         // found once, before the lists below borrow the Clips.
         if self.bottom == Some(ANIMATION_TAB)
@@ -6024,28 +6032,36 @@ impl Editor {
                     }
                 }
                 Kind::Text if engine_scene::text::is_entity(p.ty) => {
-                    let missing = p.mixed == 0
-                        && joint_comp == Some(p.component)
-                        && active_joint.is_some_and(|j| {
-                            let field = self.inspector.name(p);
-                            let diag = self
-                                .live_joint_diag
-                                .unwrap_or_else(|| joint_static_diagnostic(world, &j));
-                            (field == "body_a"
+                    let diag_for_field = if p.mixed == 0 && joint_comp == Some(p.component) {
+                        active_joint.map(|j| {
+                            self.live_joint_diag
+                                .unwrap_or_else(|| joint_static_diagnostic(world, &j))
+                        })
+                    } else if p.mixed == 0 && joint2d_comp == Some(p.component) {
+                        active_joint2d.map(|j| {
+                            self.live_joint_diag
+                                .unwrap_or_else(|| joint2d_static_diagnostic(world, &j))
+                        })
+                    } else {
+                        None
+                    };
+                    let missing = diag_for_field.is_some_and(|diag| {
+                        let field = self.inspector.name(p);
+                        (field == "body_a"
+                            && matches!(
+                                diag,
+                                JointDiagnostic::MissingBodyA
+                                    | JointDiagnostic::BodyAHasNoPhysics
+                                    | JointDiagnostic::SameBody
+                            ))
+                            || (field == "body_b"
                                 && matches!(
                                     diag,
-                                    JointDiagnostic::MissingBodyA
-                                        | JointDiagnostic::BodyAHasNoPhysics
+                                    JointDiagnostic::MissingBodyB
+                                        | JointDiagnostic::BodyBHasNoPhysics
                                         | JointDiagnostic::SameBody
                                 ))
-                                || (field == "body_b"
-                                    && matches!(
-                                        diag,
-                                        JointDiagnostic::MissingBodyB
-                                            | JointDiagnostic::BodyBHasNoPhysics
-                                            | JointDiagnostic::SameBody
-                                    ))
-                        });
+                    });
                     Widget::Choice {
                         current: first,
                         open: (open == Some((p.component, p.offset)))
@@ -6601,24 +6617,36 @@ impl Editor {
                     removable: s.title != "Transform",
                 })
             }));
-            if let Some(j) = active_joint {
-                let diag = self
-                    .live_joint_diag
-                    .unwrap_or_else(|| joint_static_diagnostic(world, &j));
-                if joint_is_error(diag) {
-                    joint_diag_fields = [Field {
-                        name: "issue",
-                        widget: Widget::Text(diag.message()),
-                        changed: false,
-                        key: None,
-                    }];
-                    sections.push(Section {
-                        title: "Joint Warning",
-                        fields: &joint_diag_fields[..],
-                        script: "",
-                        removable: false,
-                    });
-                }
+            let joint_diag = if let Some(j) = active_joint {
+                Some((
+                    "Joint Warning",
+                    self.live_joint_diag
+                        .unwrap_or_else(|| joint_static_diagnostic(world, &j)),
+                ))
+            } else {
+                active_joint2d.map(|j| {
+                    (
+                        "Joint 2D Warning",
+                        self.live_joint_diag
+                            .unwrap_or_else(|| joint2d_static_diagnostic(world, &j)),
+                    )
+                })
+            };
+            if let Some((title, diag)) = joint_diag
+                && joint_is_error(diag)
+            {
+                joint_diag_fields = [Field {
+                    name: "issue",
+                    widget: Widget::Text(diag.message()),
+                    changed: false,
+                    key: None,
+                }];
+                sections.push(Section {
+                    title,
+                    fields: &joint_diag_fields[..],
+                    script: "",
+                    removable: false,
+                });
             }
             // In Play, what the active character's graph does (ADR 0124's E12-5e), after
             // its components, then its parameters (E12-5e-2): numbers dragged or typed,
@@ -10954,6 +10982,20 @@ impl Editor {
                     }
                 });
             }
+            if let Some(joint2d) = world.get::<Joint2d>(e)
+                && let Some(p) = joint2d_preview(world, e, self.live_joint_diag)
+            {
+                joint2d_lines(&p, joint2d, |a, b, kind| {
+                    let reach = match kind {
+                        JointLineKind::Primary => Reach::Joint,
+                        JointLineKind::Limit => Reach::JointLimit,
+                        JointLineKind::Error => Reach::JointError,
+                    };
+                    if let Some((a, b)) = segment_on_screen(&view, a, b) {
+                        self.reach_lines.push((a, b, reach));
+                    }
+                });
+            }
             let Some(g) = world.get::<GlobalTransform>(e) else {
                 continue;
             };
@@ -13029,7 +13071,17 @@ impl Editor {
                 let e = drag.entity;
                 self.history.begin(step_name, Some(drag.merge));
                 self.history.touch(world, e);
-                if let Some(j) = world.get_mut::<Joint>(e) {
+                if drag.is_2d {
+                    if let Some(j) = world.get_mut::<Joint2d>(e) {
+                        match drag.anchor {
+                            JointAnchor::A => j.anchor_a = local.truncate(),
+                            JointAnchor::B => {
+                                j.auto_target_anchor = false;
+                                j.anchor_b = local.truncate();
+                            }
+                        }
+                    }
+                } else if let Some(j) = world.get_mut::<Joint>(e) {
                     match drag.anchor {
                         JointAnchor::A => j.anchor_a = local,
                         JointAnchor::B => {
@@ -13063,7 +13115,7 @@ impl Editor {
         self.write_phys_joint_label(world);
         if let (Some(anchor), Some(e)) = (self.hovered_phys_joint, self.phys_joint_handles.entity)
             && self.input.pressed(Button::Left)
-            && let (Some(at), Some(p)) = (cursor, joint_preview(world, e, self.live_joint_diag))
+            && let (Some(at), Some(p)) = (cursor, joint_preview_any(world, e, self.live_joint_diag))
         {
             self.gestures += 1;
             self.phys_joint_drag = Some(JointDrag::start(view, at, e, anchor, &p, self.gestures));
@@ -13075,7 +13127,7 @@ impl Editor {
     fn layout_phys_joint_handles(&mut self, world: &World, view: &ViewProj, scale: f32) {
         match self
             .active()
-            .and_then(|e| Some((e, joint_preview(world, e, self.live_joint_diag)?)))
+            .and_then(|e| Some((e, joint_preview_any(world, e, self.live_joint_diag)?)))
         {
             Some((e, p)) => self.phys_joint_handles.layout(view, e, &p, scale),
             None => self.phys_joint_handles.clear(),
@@ -13088,21 +13140,31 @@ impl Editor {
         else {
             return;
         };
-        let Some(j) = world.get::<Joint>(e) else {
-            return;
-        };
-        let (tag, v) = match anchor {
-            JointAnchor::A => ("Anchor A ", j.anchor_a),
-            JointAnchor::B => ("Anchor B ", j.anchor_b),
-        };
-        self.phys_joint_label.push_str(tag);
-        self.phys_joint_label.push('(');
-        self.phys_joint_label.push_str(&transform::short(v.x));
-        self.phys_joint_label.push_str(", ");
-        self.phys_joint_label.push_str(&transform::short(v.y));
-        self.phys_joint_label.push_str(", ");
-        self.phys_joint_label.push_str(&transform::short(v.z));
-        self.phys_joint_label.push(')');
+        if let Some(j) = world.get::<Joint>(e) {
+            let (tag, v) = match anchor {
+                JointAnchor::A => ("Anchor A ", j.anchor_a),
+                JointAnchor::B => ("Anchor B ", j.anchor_b),
+            };
+            self.phys_joint_label.push_str(tag);
+            self.phys_joint_label.push('(');
+            self.phys_joint_label.push_str(&transform::short(v.x));
+            self.phys_joint_label.push_str(", ");
+            self.phys_joint_label.push_str(&transform::short(v.y));
+            self.phys_joint_label.push_str(", ");
+            self.phys_joint_label.push_str(&transform::short(v.z));
+            self.phys_joint_label.push(')');
+        } else if let Some(j) = world.get::<Joint2d>(e) {
+            let (tag, v) = match anchor {
+                JointAnchor::A => ("Anchor A ", j.anchor_a),
+                JointAnchor::B => ("Anchor B ", j.anchor_b),
+            };
+            self.phys_joint_label.push_str(tag);
+            self.phys_joint_label.push('(');
+            self.phys_joint_label.push_str(&transform::short(v.x));
+            self.phys_joint_label.push_str(", ");
+            self.phys_joint_label.push_str(&transform::short(v.y));
+            self.phys_joint_label.push(')');
+        }
     }
 
     /// The active brush's handles, alone in the selection or not; none for anything else.
@@ -13505,7 +13567,7 @@ impl Editor {
             let order = self.last_root_order(world);
             let e = spawn(world, what, &name, at);
             world.insert(e, RootOrder(order));
-            if what == 26 {
+            if what == 26 || what == 27 {
                 // Pre-fill body_a (and body_b when two entities are selected) without
                 // coupling the joint to the Transform parent hierarchy.
                 let mut bodies = self
@@ -13515,7 +13577,17 @@ impl Editor {
                     .filter(|&sel| sel != e && world.contains(sel));
                 let first = bodies.next();
                 let second = bodies.next();
-                if let Some(j) = world.get_mut::<Joint>(e)
+                if what == 26
+                    && let Some(j) = world.get_mut::<Joint>(e)
+                    && let Some(first) = first
+                {
+                    j.body_a = first;
+                    if let Some(second) = second {
+                        j.body_b = second;
+                        j.target = JointTarget::Body;
+                    }
+                } else if what == 27
+                    && let Some(j) = world.get_mut::<Joint2d>(e)
                     && let Some(first) = first
                 {
                     j.body_a = first;
@@ -26608,11 +26680,11 @@ impl Editor {
         {
             crate::agraph::write_now(&mut self.anim_status, &now);
         }
-        self.live_joint_diag = if playing
-            && let Some(e) = active
-            && let Some(physics) = player.physics()
-        {
-            physics.joint_diagnostic(e)
+        self.live_joint_diag = if playing && let Some(e) = active {
+            player
+                .physics()
+                .and_then(|p| p.joint_diagnostic(e))
+                .or_else(|| player.physics2d().and_then(|p| p.joint_diagnostic(e)))
         } else {
             None
         };
@@ -31299,10 +31371,14 @@ impl Editor {
         for &e in &targets {
             self.history.touch(world, e);
             if registry.insert_default(world, e, name) {
-                // Auto-fill `Joint::body_a` with the selected entity when adding `Joint`
+                // Auto-fill `body_a` with the selected entity when adding `Joint` or `Joint2d`
                 // directly onto it (E14.3).
                 if name == "Joint"
                     && let Some(j) = world.get_mut::<Joint>(e)
+                {
+                    j.body_a = e;
+                } else if name == "Joint2d"
+                    && let Some(j) = world.get_mut::<Joint2d>(e)
                 {
                     j.body_a = e;
                 }
@@ -50962,6 +51038,45 @@ return Coin
         assert!(dup_bodies.contains(&dup_j.body_b));
         ed.history.undo(&mut world);
         assert!(!world.contains(dup_joint_entity));
+
+        // 6. Add -> Physics -> Joint 2D (item 27) creates unparented Joint2d pre-filling
+        // body_a/body_b, shows Joint 2D Warning on missing body_b, drags Anchor B in XY,
+        // and remaps on cross-root Duplicate.
+        ed.selection = vec![a, b];
+        ed.add(&mut world, 27);
+        let j2d_entity = ed.active().unwrap();
+        assert_eq!(world.parent(j2d_entity), None);
+        let j2d = *world.get::<Joint2d>(j2d_entity).unwrap();
+        assert_eq!(
+            (j2d.body_a, j2d.body_b, j2d.target),
+            (a, b, JointTarget::Body)
+        );
+        world.get_mut::<Joint2d>(j2d_entity).unwrap().body_b = Entity::NULL;
+        ed.update(&mut world);
+        assert!(!texts(&ed, "Joint 2D Warning").is_empty());
+        world.get_mut::<Joint2d>(j2d_entity).unwrap().body_b = b;
+        ed.update(&mut world);
+        assert!(texts(&ed, "Joint 2D Warning").is_empty());
+        assert_eq!(ed.phys_joint_handles.at.len(), 2);
+        let hb2d = ed
+            .phys_joint_handles
+            .at
+            .iter()
+            .find(|&&(anchor, _)| anchor == JointAnchor::B)
+            .unwrap()
+            .1;
+        mouse(&mut ed, hb2d.to_array(), None);
+        ed.update(&mut world);
+        mouse(&mut ed, hb2d.to_array(), Some(true));
+        ed.update(&mut world);
+        let to2d = [hb2d.x + 50.0, hb2d.y - 25.0];
+        mouse(&mut ed, to2d, None);
+        ed.update(&mut world);
+        mouse(&mut ed, to2d, Some(false));
+        ed.update(&mut world);
+        let j2d_after = *world.get::<Joint2d>(j2d_entity).unwrap();
+        assert!(!j2d_after.auto_target_anchor);
+        assert!(j2d_after.anchor_b.length() > 0.01);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

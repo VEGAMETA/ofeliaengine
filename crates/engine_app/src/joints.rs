@@ -87,8 +87,8 @@ impl JointDiagnostic {
             Self::MissingBodyA => "Body A is missing",
             Self::MissingBodyB => "Body B is missing (switch Target to World to anchor in space)",
             Self::SameBody => "Body A and Body B refer to the same entity",
-            Self::BodyAHasNoPhysics => "Body A has no 3D physics body",
-            Self::BodyBHasNoPhysics => "Body B has no 3D physics body",
+            Self::BodyAHasNoPhysics => "Body A has no physics body",
+            Self::BodyBHasNoPhysics => "Body B has no physics body",
             Self::DegenerateAxis => "Axis is zero or non-finite",
             Self::InvalidParameters => "Invalid anchor, limit, or spring parameters",
         }

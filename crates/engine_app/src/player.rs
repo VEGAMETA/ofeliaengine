@@ -5503,6 +5503,9 @@ impl Player {
         {
             own.save(world, &mut image);
         }
+        if let Some(p2d) = self.physics2d.as_ref() {
+            p2d.save(world, &mut image);
+        }
         game.before_save(world, &mut image);
         let header = engine_save::SaveHeader {
             slot: slot.to_owned(),
@@ -5577,6 +5580,10 @@ impl Player {
             && let Err(e) = own.restore(world, &save)
         {
             say_once(&mut self.physics_error, &e.to_string());
+        }
+        crate::physics2d::prepare(&mut self.physics2d, world, self.runtime.clock.dt());
+        if let Some(p2d) = self.physics2d.as_mut() {
+            p2d.restore(world, &save);
         }
         game.after_load(world, &save, &report);
         Ok(report)

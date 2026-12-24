@@ -270,3 +270,148 @@ fn editor_play_simulates_3d_hinge_joint_and_stop_restores_scene() {
     overlay.destroy(&mut player).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn editor_play_simulates_2d_revolute_joint_and_stop_restores_scene() {
+    let dir = std::env::temp_dir().join(format!(
+        "ofelia-editor-joints2d-play-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut world = World::new();
+    let bar = world.spawn((
+        SceneId::new(),
+        Name::new("Pendulum2D"),
+        Transform::from_xyz(1.0, 4.0, 0.0),
+        engine_app::Collider2d {
+            half_extents: engine_core::math::Vec2::new(1.0, 0.1),
+            ..engine_app::Collider2d::default()
+        },
+        engine_app::Body2d {
+            motion: engine_app::Motion2d::Dynamic,
+        },
+    ));
+    world.spawn((
+        SceneId::new(),
+        Name::new("Hinge2D"),
+        Transform::from_xyz(0.0, 4.0, 0.0),
+        engine_app::Joint2d {
+            kind: engine_app::JointKind2d::Revolute,
+            body_a: bar,
+            target: JointTarget::World,
+            anchor_a: engine_core::math::Vec2::new(-1.0, 0.0),
+            auto_target_anchor: true,
+            limits_enabled: true,
+            min_limit: -core::f32::consts::FRAC_PI_2,
+            max_limit: core::f32::consts::FRAC_PI_2,
+            ..engine_app::Joint2d::default()
+        },
+    ));
+    world.spawn((
+        SceneId::new(),
+        Name::new("Camera"),
+        Transform::from_xyz(0.0, 4.0, 10.0),
+        Camera::orthographic(10.0),
+    ));
+
+    let mut text = String::new();
+    save_with(
+        &mut world,
+        &SceneRegistry::from_program(),
+        &SaveOptions {
+            id: Some(AssetId::new()),
+            assets: None,
+            prefabs: None,
+        },
+        &mut text,
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.scene"), &text).unwrap();
+
+    let settings = PlayerSettings {
+        title: String::from("editor joints2d play test"),
+        window: Window::Offscreen {
+            width: 1280,
+            height: 720,
+        },
+        scene: Some("main.scene".into()),
+        project: Some(dir.clone()),
+        process_setup: false,
+        pipeline_cache: Some(None),
+        warm_up: false,
+        ..PlayerSettings::default()
+    };
+    let required = std::env::var("ENGINE_REQUIRE_GPU").is_ok_and(|v| v == "1");
+    let mut player = match Player::new(&settings) {
+        Ok(player) => player,
+        Err(e) if !required => {
+            println!("skipping (set ENGINE_REQUIRE_GPU=1 to make this an error): {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        Err(e) => panic!("GPU required but unavailable: {e}"),
+    };
+    let (mut game, mut overlay) =
+        engine_editor::editor(&mut player, &settings, |_| Ok(NoGame)).unwrap();
+    player.set_frame_time(Some(1.0 / 60.0));
+
+    let bar_entity = find_named(player.world_mut(), "Pendulum2D").unwrap();
+    let hinge_entity = find_named(player.world_mut(), "Hinge2D").unwrap();
+    game.select(Some(hinge_entity));
+    for _ in 0..10 {
+        frame(&mut player, &mut game, &mut overlay);
+    }
+    let initial_transform = *player.world().get::<Transform>(bar_entity).unwrap();
+
+    assert!(game.run_command(player.world_mut(), "play.play"));
+    for _ in 0..45 {
+        frame(&mut player, &mut game, &mut overlay);
+    }
+    assert!(game.playing());
+    let hinge_now = find_named(player.world_mut(), "Hinge2D").unwrap();
+    assert_eq!(
+        player
+            .physics2d()
+            .and_then(|p| p.joint_diagnostic(hinge_now)),
+        Some(JointDiagnostic::Active)
+    );
+    let bar_now = find_named(player.world_mut(), "Pendulum2D").unwrap();
+    let playing_t = *player.world().get::<Transform>(bar_now).unwrap();
+    assert!(
+        playing_t.translation.y < initial_transform.translation.y - 0.15,
+        "2D pendulum should swing down during Play: {:?}",
+        playing_t.translation
+    );
+    let world_anchor = playing_t.translation + playing_t.rotation * Vec3::new(-1.0, 0.0, 0.0);
+    assert!(
+        world_anchor
+            .truncate()
+            .distance(engine_core::math::Vec2::new(0.0, 4.0))
+            < 0.08,
+        "2D revolute anchor should stay pinned at (0, 4): {:?}",
+        world_anchor
+    );
+
+    assert!(game.run_command(player.world_mut(), "play.stop"));
+    for _ in 0..5 {
+        frame(&mut player, &mut game, &mut overlay);
+    }
+    assert!(!game.playing());
+    let bar_after = find_named(player.world_mut(), "Pendulum2D").unwrap();
+    let hinge_after = find_named(player.world_mut(), "Hinge2D").unwrap();
+    assert_eq!(
+        *player.world().get::<Transform>(bar_after).unwrap(),
+        initial_transform
+    );
+    let restored = *player
+        .world()
+        .get::<engine_app::Joint2d>(hinge_after)
+        .unwrap();
+    assert_eq!(restored.body_a, bar_after);
+    assert_eq!(restored.kind, engine_app::JointKind2d::Revolute);
+
+    overlay.destroy(&mut player).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
