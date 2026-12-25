@@ -210,6 +210,32 @@ loading screen), as its owner chooses.
   without crashing. Verified `0` steady-state allocations on RTX 4060 Ti (`1,449` frames)
   and Radeon 2-CU (`1,076` frames).
 
+## Addendum (2026-12-25, E14.6c): Editor tooling, Edit-mode poster cache & `.webm` preview
+
+- **Shared Edit-mode poster-frame cache (`engine_app::video_ecs::PosterCache`):**
+  Keyed by `(AssetId, revision, position_ms)` with a bounded LRU byte budget
+  (`DEFAULT_POSTER_CACHE_BYTES = 64 MiB`). `PreparedVideo::decode_poster_rgba` decodes a
+  single RGBA8 frame on a lazy single-thread `ofelia-video-poster` background worker so
+  Edit mode displays authored poster frames on 3D materials (via per-entity private
+  material clones) and 2D `Sprite`s with **sound OFF** and **0 live `VideoPlayer`
+  instances** (never obscuring the editor viewport with `VideoTarget::Fullscreen`). Multiple
+  screens referencing the same clip at the same authored position share one cached poster
+  texture; hot reload bumps `revision`; Play transitions to live decoding and Stop restores
+  authored scene state and hits the warm poster cache.
+- **`Add → Video Screen`, `.webm` drag-and-drop & inspector (`engine_editor`):**
+  Added `FileKind::Video` (`icons::VIDEO`), `Add → Video Screen` (16:9 screen +
+  `VideoSource`), undoable `.webm` drag-and-drop onto empty viewport / scene tree (spawning
+  a screen or 2D sprite), onto existing entities (attaching/updating `VideoSource`), and
+  onto `VideoSource.video` fields. Filtered `VideoSource` inspector fields by target and
+  `sound`, and added a zero-allocation `Video Status` diagnostics section displaying live
+  status, actual GPU/CPU decoder + fallback reason, resolution/duration, and audio gain in
+  dB (`Player::video_diagnostics`).
+- **Single active `.webm` inspector preview (`engine_editor::video_view`):**
+  Inspecting a `.webm` file opens a single active preview player (closed on switching
+  selection or entering Play), starting silent until explicit Play, rendering directly via
+  bindless `UiImage`, showing resolution/duration/bit-depth/Opus/decoder+fallback metadata,
+  and coalescing scrub seeks so only the latest requested timestamp reaches the decoder.
+
 ## 8b-1 as built (2026-10-15)
 
 `crates/engine_video`, no GPU yet:

@@ -514,6 +514,7 @@ fn main() {
         files: &files,
         auto_play: false,
         sound: None,
+        video: None,
         material_preview: None,
         blend: None,
         mask: None,

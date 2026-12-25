@@ -172,7 +172,9 @@ pub use tilemap::TileMap;
 pub mod effects {
     pub use engine_audio::dsp::{EFFECTS, EffectInfo, ParamInfo, Unit, effect_info};
 }
-pub use video_ecs::{VideoFit, VideoSource, VideoStatus, VideoTarget};
+pub use video_ecs::{
+    DEFAULT_POSTER_CACHE_BYTES, VideoDiagnostics, VideoFit, VideoSource, VideoStatus, VideoTarget,
+};
 pub use videos::{DEFAULT_VIDEO_CACHE_BYTES, MaterialSlot, VideoId, VideoLoadStatus, Videos};
 // What opening a video takes and tells (ADR 0100, E14.6a).
 pub use engine_video::player::{PreparedVideo, VideoDecoderKind, VideoDesc, VideoEvent};

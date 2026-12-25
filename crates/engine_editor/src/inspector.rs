@@ -688,6 +688,19 @@ unsafe fn field_visible(
         {
             return (&*base.cast::<engine_runtime::Camera>()).is_orthographic();
         }
+        if world.component_id::<engine_app::VideoSource>() == Some(component) {
+            let video = &*base.cast::<engine_app::VideoSource>();
+            return match path {
+                "fit" => video.target == engine_app::VideoTarget::Fullscreen,
+                "material_slot" => matches!(
+                    video.target,
+                    engine_app::VideoTarget::MaterialBaseColor
+                        | engine_app::VideoTarget::MaterialEmissive
+                ),
+                "bus" | "volume" => video.sound,
+                _ => true,
+            };
+        }
         true
     }
 }
@@ -1683,5 +1696,59 @@ mod tests {
             Kind::Numbers { degrees: false, .. }
         ));
         assert_eq!(inspector.values(&pris_max).next(), Some("2.5"));
+    }
+
+    #[test]
+    fn video_source_conditional_fields_match_target_and_sound() {
+        use engine_app::{VideoSource, VideoTarget};
+
+        let mut world = World::new();
+        let mut defaults = Defaults::new();
+        let paths = AssetPaths::new();
+        let mut inspector = Inspector::new();
+
+        fn names(ins: &Inspector) -> Vec<&str> {
+            let s = ins
+                .sections()
+                .iter()
+                .find(|s| s.title == "VideoSource")
+                .unwrap();
+            ins.properties()[s.properties.clone()]
+                .iter()
+                .map(|p| ins.name(p))
+                .collect()
+        }
+
+        // Default: MaterialEmissive + sound=true -> shows material_slot, bus, volume; hides fit.
+        let e = world.spawn((VideoSource::default(),));
+        inspector.build(&world, e, &paths, &mut defaults, None);
+        let emissive = names(&inspector);
+        assert!(emissive.contains(&"material_slot"));
+        assert!(!emissive.contains(&"fit"));
+        assert!(emissive.contains(&"bus"));
+        assert!(emissive.contains(&"volume"));
+
+        // Fullscreen + sound=false -> shows fit; hides material_slot, bus, volume.
+        world.insert(
+            e,
+            VideoSource::default()
+                .with_target(VideoTarget::Fullscreen)
+                .muted(),
+        );
+        inspector.build(&world, e, &paths, &mut defaults, None);
+        let fs = names(&inspector);
+        assert!(fs.contains(&"fit"));
+        assert!(!fs.contains(&"material_slot"));
+        assert!(!fs.contains(&"bus"));
+        assert!(!fs.contains(&"volume"));
+
+        // Sprite + sound=true -> hides both fit and material_slot; shows bus, volume.
+        world.insert(e, VideoSource::default().with_target(VideoTarget::Sprite));
+        inspector.build(&world, e, &paths, &mut defaults, None);
+        let spr = names(&inspector);
+        assert!(!spr.contains(&"fit"));
+        assert!(!spr.contains(&"material_slot"));
+        assert!(spr.contains(&"bus"));
+        assert!(spr.contains(&"volume"));
     }
 }

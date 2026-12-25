@@ -2660,6 +2660,28 @@ impl Player {
         self.scene_videos.status_of(&self.runtime.world, entity)
     }
 
+    /// Detailed read-only diagnostics for a [`crate::VideoSource`] entity (status, active
+    /// GPU/CPU decoder, fallback reason, time, duration, size, audio track; E14.6c).
+    pub fn video_diagnostics(&self, entity: Entity) -> crate::VideoDiagnostics<'_> {
+        self.scene_videos
+            .diagnostics_of(&self.runtime.world, entity)
+    }
+
+    /// Number of poster frames currently held in the shared Edit-mode poster cache (E14.6c).
+    pub fn poster_cache_entries(&self) -> usize {
+        self.scene_videos.poster_cache_entries()
+    }
+
+    /// Sets the byte budget of the shared Edit-mode poster-frame cache (E14.6c).
+    pub fn set_poster_cache_budget(&mut self, max_bytes: usize) {
+        self.scene_videos.set_poster_cache_budget(
+            max_bytes,
+            &mut self.textures,
+            &self.bindless,
+            self.last_frame,
+        );
+    }
+
     /// Runtime [`crate::VideoId`] managed for a [`crate::VideoSource`] entity, if any.
     pub fn video_id(&self, entity: Entity) -> Option<crate::VideoId> {
         self.scene_videos.video_id_of(entity)
@@ -4325,6 +4347,10 @@ impl Player {
             &self.assets,
             &mut self.videos,
             &self.sound,
+            &self.device,
+            &mut self.allocator,
+            &mut self.textures,
+            &self.bindless,
             &mut self.materials,
             &mut self.scene,
             frame.number,
@@ -4345,6 +4371,7 @@ impl Player {
         self.scene_videos.sync_after_update(
             &mut self.runtime,
             &self.videos,
+            &self.textures,
             &mut self.materials,
             &mut self.scene,
             frame.number,
@@ -5557,6 +5584,8 @@ impl Drop for Player {
             self.ring.destroy(&mut self.allocator);
             self.geometry.destroy(&mut self.allocator);
             self.materials.destroy(&mut self.allocator);
+            self.scene_videos
+                .clear_posters(&mut self.textures, &self.bindless, self.last_frame);
             self.textures.destroy(&mut self.allocator, &self.bindless);
             if let Some(offscreen) = &mut self.offscreen
                 && let Some(memory) = offscreen.memory.take()

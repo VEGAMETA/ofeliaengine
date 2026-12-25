@@ -4,7 +4,9 @@
 //! and save/load position restoration, and exposes zero-allocation runtime state for the
 //! Luau `video.*` API.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
 
 use engine_audio::BusId;
 use engine_core::math::Vec2;
@@ -12,15 +14,20 @@ use engine_ecs::{Entity, QueryState, World, reflect_component};
 use engine_reflect::Reflect;
 use engine_render::gpu_scene::GpuScene;
 use engine_render::material::{MaterialDesc, MaterialId, MaterialTable, TextureRef};
-use engine_render::texture_pool::TextureId;
+use engine_render::texture_pool::{TextureFormat, TextureId, TextureLevels, TexturePool};
 use engine_render2d::{Canvas, Quad};
+use engine_rhi::{Allocator, Bindless, Device};
 use engine_runtime::{MeshRenderer, Runtime};
 use engine_scene::{AssetId, AssetRef};
-use engine_video::player::VideoDesc;
+use engine_video::player::{PreparedVideo, VideoDecoderKind, VideoDesc};
 
 use crate::assets::{Assets, model_part_entity};
 use crate::sound::Sound;
 use crate::videos::{MaterialSlot, VideoId, VideoLoadStatus, Videos};
+
+/// Default memory budget (64 MiB of RGBA8 poster textures) for the shared Edit-mode
+/// poster-frame cache (ADR 0100, E14.6c).
+pub const DEFAULT_POSTER_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Where a [`VideoSource`] displays its decoded frames (ADR 0100, E14.6b).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
@@ -213,6 +220,43 @@ pub(crate) enum VideoCommand {
     Seek(f64),
 }
 
+/// Read-only runtime diagnostics for a [`VideoSource`] entity (editor inspector & tests,
+/// ADR 0100, E14.6c). Borrows from the world's [`VideoBridge`] with zero allocations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoDiagnostics<'a> {
+    /// Current playback/loading status.
+    pub status: VideoStatus,
+    /// Active decoder backend (`Gpu` or `Software`) while playing, `None` in Edit mode.
+    pub decoder_kind: Option<VideoDecoderKind>,
+    /// Reason software decoding is active, when known.
+    pub fallback_reason: Option<&'a str>,
+    /// Error message when `status == VideoStatus::Failed`.
+    pub error: Option<&'a str>,
+    /// Current playback (or poster) time in seconds.
+    pub time: f64,
+    /// Clip duration in seconds (`0.0` before metadata is known).
+    pub duration: f64,
+    /// Display pixel dimensions (`[width, height]`), once known.
+    pub size: Option<[u32; 2]>,
+    /// Whether the clip contains an Opus audio track.
+    pub has_audio: bool,
+}
+
+impl Default for VideoDiagnostics<'_> {
+    fn default() -> Self {
+        Self {
+            status: VideoStatus::Empty,
+            decoder_kind: None,
+            fallback_reason: None,
+            error: None,
+            time: 0.0,
+            duration: 0.0,
+            size: None,
+            has_audio: false,
+        }
+    }
+}
+
 /// Per-entity live video state exposed to Luau scripts and editor diagnostics.
 #[derive(Debug, Clone)]
 pub(crate) struct VideoEntitySnapshot {
@@ -222,8 +266,10 @@ pub(crate) struct VideoEntitySnapshot {
     pub(crate) has_ended: bool,
     pub(crate) time: f64,
     pub(crate) duration: f64,
+    pub(crate) size: Option<[u32; 2]>,
+    pub(crate) has_audio: bool,
     pub(crate) error: Option<String>,
-    pub(crate) decoder_kind: Option<engine_video::player::VideoDecoderKind>,
+    pub(crate) decoder_kind: Option<VideoDecoderKind>,
     pub(crate) fallback_reason: Option<String>,
 }
 
@@ -256,8 +302,10 @@ impl VideoBridge {
         has_ended: bool,
         time: f64,
         duration: f64,
+        size: Option<[u32; 2]>,
+        has_audio: bool,
         error: Option<&str>,
-        decoder_kind: Option<engine_video::player::VideoDecoderKind>,
+        decoder_kind: Option<VideoDecoderKind>,
         fallback_reason: Option<&str>,
     ) {
         let idx = entity.index() as usize;
@@ -272,6 +320,8 @@ impl VideoBridge {
             slot.has_ended = has_ended;
             slot.time = time;
             slot.duration = duration;
+            slot.size = size;
+            slot.has_audio = has_audio;
             slot.decoder_kind = decoder_kind;
             if slot.error.as_deref() != error {
                 slot.error = error.map(str::to_owned);
@@ -288,6 +338,8 @@ impl VideoBridge {
             has_ended,
             time,
             duration,
+            size,
+            has_audio,
             error: error.map(str::to_owned),
             decoder_kind,
             fallback_reason: fallback_reason.map(str::to_owned),
@@ -312,6 +364,379 @@ impl VideoBridge {
     }
 }
 
+/// Key for the shared Edit-mode poster-frame cache (ADR 0100, E14.6c): keyed by video
+/// asset, hot-reload revision, and quantized millisecond position so multiple screens
+/// showing the same clip at the same authored time share one decoded poster texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PosterKey {
+    pub(crate) asset: AssetId,
+    pub(crate) revision: u64,
+    pub(crate) position_ms: u64,
+}
+
+impl PosterKey {
+    pub(crate) fn new(asset: AssetId, revision: u64, position_seconds: f64) -> Self {
+        let ms = if position_seconds.is_finite() && position_seconds > 0.0 {
+            (position_seconds * 1000.0).round() as u64
+        } else {
+            0
+        };
+        Self {
+            asset,
+            revision,
+            position_ms: ms,
+        }
+    }
+}
+
+struct PosterJob {
+    key: PosterKey,
+    path: PathBuf,
+    prepared: Option<Arc<PreparedVideo>>,
+}
+
+struct PosterDecoded {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    duration: f64,
+    has_audio: bool,
+}
+
+struct PosterDone {
+    key: PosterKey,
+    result: Result<PosterDecoded, String>,
+}
+
+struct PosterWorker {
+    tx: Option<mpsc::Sender<PosterJob>>,
+    rx: mpsc::Receiver<PosterDone>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PosterWorker {
+    fn start() -> Result<Self, String> {
+        let (job_tx, job_rx) = mpsc::channel::<PosterJob>();
+        let (done_tx, done_rx) = mpsc::channel::<PosterDone>();
+        let handle = std::thread::Builder::new()
+            .name(String::from("ofelia-video-poster"))
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let result = decode_poster_job(job.path, job.prepared, job.key.position_ms);
+                    if done_tx
+                        .send(PosterDone {
+                            key: job.key,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to start video poster worker: {e}"))?;
+        Ok(Self {
+            tx: Some(job_tx),
+            rx: done_rx,
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, job: PosterJob) -> Result<(), String> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| String::from("video poster worker stopped"))?
+            .send(job)
+            .map_err(|_| String::from("video poster worker disconnected"))
+    }
+}
+
+impl Drop for PosterWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn decode_poster_job(
+    path: PathBuf,
+    prepared: Option<Arc<PreparedVideo>>,
+    position_ms: u64,
+) -> Result<PosterDecoded, String> {
+    let prep = match prepared {
+        Some(p) => p,
+        None => {
+            let bytes: Arc<[u8]> = std::fs::read(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .into();
+            Arc::new(PreparedVideo::prepare(bytes).map_err(|e| e.to_string())?)
+        }
+    };
+    let time_s = position_ms as f64 * 1e-3;
+    let (width, height, rgba) = prep.decode_poster_rgba(time_s).map_err(|e| e.to_string())?;
+    Ok(PosterDecoded {
+        width,
+        height,
+        rgba,
+        duration: prep.duration(),
+        has_audio: prep.has_audio(),
+    })
+}
+
+struct PosterEntry {
+    texture: Option<TextureId>,
+    size: [u32; 2],
+    bytes: usize,
+    duration: f64,
+    has_audio: bool,
+    error: Option<String>,
+    last_used: u64,
+}
+
+/// Shared Edit-mode poster-frame cache (ADR 0100, E14.6c): decodes poster frames on a
+/// lazy background thread, deduplicates concurrent requests, uploads RGBA8 sRGB textures
+/// into [`TexturePool`], and bounds VRAM/RAM usage with LRU eviction.
+pub(crate) struct PosterCache {
+    worker: Option<PosterWorker>,
+    entries: HashMap<PosterKey, PosterEntry>,
+    in_flight: HashSet<PosterKey>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl PosterCache {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            worker: None,
+            entries: HashMap::new(),
+            in_flight: HashSet::new(),
+            total_bytes: 0,
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn set_budget(
+        &mut self,
+        max_bytes: usize,
+        textures: &mut TexturePool,
+        bindless: &Bindless,
+        frame: u64,
+    ) {
+        self.max_bytes = max_bytes.max(1);
+        self.evict_over_budget(textures, bindless, frame);
+    }
+
+    /// Touches a cached poster (0 allocations) or queues a background decode once per key.
+    fn request_or_touch(
+        &mut self,
+        key: PosterKey,
+        asset_ref: AssetRef,
+        assets: &Assets,
+        videos: &mut Videos,
+        frame: u64,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = frame;
+            return;
+        }
+        if self.in_flight.contains(&key) {
+            return;
+        }
+        let Some(rel) = assets.paths().get(asset_ref) else {
+            self.entries.insert(
+                key,
+                PosterEntry {
+                    texture: None,
+                    size: [0, 0],
+                    bytes: 0,
+                    duration: 0.0,
+                    has_audio: false,
+                    error: Some(format!("unknown video asset id {}", asset_ref.file)),
+                    last_used: frame,
+                },
+            );
+            return;
+        };
+        let rel_path = rel.split('#').next().unwrap_or(rel);
+        let full_path = assets.root().join(rel_path);
+        let prepared = videos.cached_prepared(key.asset, key.revision, frame);
+        if self.worker.is_none() {
+            match PosterWorker::start() {
+                Ok(w) => self.worker = Some(w),
+                Err(why) => {
+                    self.entries.insert(
+                        key,
+                        PosterEntry {
+                            texture: None,
+                            size: [0, 0],
+                            bytes: 0,
+                            duration: 0.0,
+                            has_audio: false,
+                            error: Some(why),
+                            last_used: frame,
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(worker) = &self.worker {
+            match worker.submit(PosterJob {
+                key,
+                path: full_path,
+                prepared,
+            }) {
+                Ok(()) => {
+                    self.in_flight.insert(key);
+                }
+                Err(why) => {
+                    self.entries.insert(
+                        key,
+                        PosterEntry {
+                            texture: None,
+                            size: [0, 0],
+                            bytes: 0,
+                            duration: 0.0,
+                            has_audio: false,
+                            error: Some(why),
+                            last_used: frame,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Drains finished background poster decodes and uploads them into `textures`.
+    fn poll_uploads(
+        &mut self,
+        device: &Device,
+        allocator: &mut Allocator,
+        textures: &mut TexturePool,
+        bindless: &Bindless,
+        frame: u64,
+    ) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let mut uploaded_any = false;
+        while let Ok(done) = worker.rx.try_recv() {
+            self.in_flight.remove(&done.key);
+            if let Some(old) = self.entries.remove(&done.key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                if let Some(tid) = old.texture {
+                    textures.remove(tid, frame, bindless);
+                }
+            }
+            match done.result {
+                Ok(decoded) => {
+                    let bytes = decoded.rgba.len();
+                    let levels = TextureLevels {
+                        width: decoded.width,
+                        height: decoded.height,
+                        format: TextureFormat::Rgba8Srgb,
+                        levels: vec![decoded.rgba],
+                    };
+                    match textures.add(device, allocator, levels) {
+                        Ok(tex_id) => {
+                            self.total_bytes = self.total_bytes.saturating_add(bytes);
+                            self.entries.insert(
+                                done.key,
+                                PosterEntry {
+                                    texture: Some(tex_id),
+                                    size: [decoded.width, decoded.height],
+                                    bytes,
+                                    duration: decoded.duration,
+                                    has_audio: decoded.has_audio,
+                                    error: None,
+                                    last_used: frame,
+                                },
+                            );
+                            uploaded_any = true;
+                        }
+                        Err(e) => {
+                            self.entries.insert(
+                                done.key,
+                                PosterEntry {
+                                    texture: None,
+                                    size: [decoded.width, decoded.height],
+                                    bytes: 0,
+                                    duration: decoded.duration,
+                                    has_audio: decoded.has_audio,
+                                    error: Some(format!("poster texture upload failed: {e}")),
+                                    last_used: frame,
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(why) => {
+                    self.entries.insert(
+                        done.key,
+                        PosterEntry {
+                            texture: None,
+                            size: [0, 0],
+                            bytes: 0,
+                            duration: 0.0,
+                            has_audio: false,
+                            error: Some(why),
+                            last_used: frame,
+                        },
+                    );
+                }
+            }
+        }
+        if uploaded_any {
+            self.evict_over_budget(textures, bindless, frame);
+        }
+    }
+
+    fn evict_over_budget(&mut self, textures: &mut TexturePool, bindless: &Bindless, frame: u64) {
+        while self.total_bytes > self.max_bytes {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.bytes > 0 && e.last_used < frame)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(&k, _)| k);
+            let Some(key) = victim else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                if let Some(tid) = old.texture {
+                    textures.remove(tid, frame, bindless);
+                }
+            }
+        }
+    }
+
+    fn get(&self, key: PosterKey) -> Option<&PosterEntry> {
+        self.entries.get(&key)
+    }
+
+    fn is_in_flight(&self, key: PosterKey) -> bool {
+        self.in_flight.contains(&key)
+    }
+
+    /// Removes all cached poster textures from `textures` (called on `Player::drop`).
+    pub(crate) fn clear(&mut self, textures: &mut TexturePool, bindless: &Bindless, frame: u64) {
+        for (_, entry) in self.entries.drain() {
+            if let Some(tid) = entry.texture {
+                textures.remove(tid, frame, bindless);
+            }
+        }
+        self.in_flight.clear();
+        self.total_bytes = 0;
+    }
+}
+
 /// Private per-entity material binding for `MaterialBaseColor` / `MaterialEmissive`.
 struct MaterialBinding {
     target_entity: Entity,
@@ -329,6 +754,7 @@ struct EntityVideo {
     asset: AssetRef,
     asset_revision: u64,
     video_id: Option<VideoId>,
+    poster_key: Option<PosterKey>,
     error: Option<String>,
     target: VideoTarget,
     fit: VideoFit,
@@ -349,10 +775,13 @@ struct EntityVideo {
 }
 
 /// Synchronizes ECS [`VideoSource`] components with [`Videos`], per-entity private
-/// materials, 2D sprites, fullscreen quads, audio routing, saves, and Luau scripts.
+/// materials, 2D sprites, fullscreen quads, audio routing, saves, Edit-mode poster frames,
+/// and Luau scripts.
 pub(crate) struct SceneVideos {
     sources: QueryState<(Entity, &'static mut VideoSource)>,
     slots: Vec<Option<EntityVideo>>,
+    /// Shared Edit-mode poster-frame cache keyed by `(asset, revision, position_ms)`.
+    posters: PosterCache,
     /// Private materials retired on close/remove/material change, freed once the last
     /// frame referencing them has finished on the GPU.
     retired_materials: Vec<(MaterialId, u64)>,
@@ -374,12 +803,37 @@ impl SceneVideos {
         Self {
             sources: QueryState::new(world),
             slots: Vec::new(),
+            posters: PosterCache::new(DEFAULT_POSTER_CACHE_BYTES),
             retired_materials: Vec::new(),
             warned_buses: HashSet::new(),
             commands: Vec::new(),
             fullscreen_canvas: Canvas::new(),
             stamp: 0,
         }
+    }
+
+    pub(crate) fn poster_cache_entries(&self) -> usize {
+        self.posters.len()
+    }
+
+    pub(crate) fn set_poster_cache_budget(
+        &mut self,
+        max_bytes: usize,
+        textures: &mut TexturePool,
+        bindless: &Bindless,
+        frame: u64,
+    ) {
+        self.posters
+            .set_budget(max_bytes, textures, bindless, frame);
+    }
+
+    pub(crate) fn clear_posters(
+        &mut self,
+        textures: &mut TexturePool,
+        bindless: &Bindless,
+        frame: u64,
+    ) {
+        self.posters.clear(textures, bindless, frame);
     }
 
     /// Reclaims private materials whose frames have completed on the GPU.
@@ -499,8 +953,10 @@ impl SceneVideos {
     }
 
     /// Synchronizes all [`VideoSource`] components before [`Videos::update`] runs:
-    /// opens/reloads assets, drains Luau commands, applies live audio/playback parameter
-    /// changes without restarting decoders, and cleans up removed/despawned entities.
+    /// opens/reloads assets (in Play mode) or requests shared cached poster frames (in Edit
+    /// mode, with sound OFF and 0 live players), drains Luau commands, applies live
+    /// audio/playback parameter changes without restarting decoders, and cleans up
+    /// removed/despawned entities.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_before_update(
         &mut self,
@@ -508,6 +964,10 @@ impl SceneVideos {
         assets: &Assets,
         videos: &mut Videos,
         sound: &Sound,
+        device: &Device,
+        allocator: &mut Allocator,
+        textures: &mut TexturePool,
+        bindless: &Bindless,
         materials: &mut MaterialTable,
         scene: &mut GpuScene,
         frame: u64,
@@ -515,6 +975,8 @@ impl SceneVideos {
         simulating: bool,
     ) {
         Self::reclaim_materials(&mut self.retired_materials, materials, frame, in_flight);
+        self.posters
+            .poll_uploads(device, allocator, textures, bindless, frame);
         if runtime.world.resource::<VideoBridge>().is_none() {
             runtime.world.insert_resource(VideoBridge::default());
         }
@@ -525,17 +987,107 @@ impl SceneVideos {
             self.commands.append(&mut bridge.pending);
         }
 
-        // When not simulating (Edit mode), keep scene videos quiet and do not advance
-        // playback or consume Play-mode state.
+        self.stamp = self.stamp.wrapping_add(1).max(1);
+        let stamp = self.stamp;
+
+        // Edit mode (`!simulating`): keep scene videos quiet (sound OFF, 0 `VideoPlayer`s)
+        // and display shared cached poster frames for authored `VideoSource` positions.
         if !simulating {
-            if self.slots.iter().any(Option::is_some) {
-                self.clear_live(runtime, videos, scene, frame);
+            let Self {
+                sources,
+                slots,
+                posters,
+                retired_materials,
+                ..
+            } = self;
+            sources.for_each(&mut runtime.world, |(entity, source)| {
+                let idx = entity.index() as usize;
+                if idx >= slots.len() {
+                    slots.resize_with(idx + 1, || None);
+                }
+                if let Some(existing) = slots[idx].as_ref()
+                    && existing.entity != entity
+                    && let Some(old) = slots[idx].take()
+                {
+                    if let Some(vid) = old.video_id {
+                        videos.close(vid);
+                    }
+                    if let Some(binding) = old.binding {
+                        retired_materials.push((binding.private_material, frame));
+                    }
+                }
+
+                let current_rev = if source.video.is_none() {
+                    0
+                } else {
+                    videos.asset_revision(source.video.file)
+                };
+                let poster_key = (!source.video.is_none())
+                    .then(|| PosterKey::new(source.video.file, current_rev, source.position));
+                if let Some(key) = poster_key {
+                    posters.request_or_touch(key, source.video, assets, videos, frame);
+                }
+
+                if let Some(slot) = slots[idx].as_mut() {
+                    if let Some(vid) = slot.video_id.take() {
+                        videos.close(vid);
+                    }
+                    slot.stamp = stamp;
+                    slot.asset = source.video;
+                    slot.asset_revision = current_rev;
+                    slot.poster_key = poster_key;
+                    slot.target = source.target;
+                    slot.fit = source.fit;
+                    slot.material_slot = source.material_slot;
+                    slot.last_position = source.position;
+                    slot.error = None;
+                } else {
+                    slots[idx] = Some(EntityVideo {
+                        entity,
+                        asset: source.video,
+                        asset_revision: current_rev,
+                        video_id: None,
+                        poster_key,
+                        error: None,
+                        target: source.target,
+                        fit: source.fit,
+                        material_slot: source.material_slot,
+                        last_playing: source.playing,
+                        last_looping: source.looping,
+                        last_speed: source.speed,
+                        last_sound: source.sound,
+                        last_bus: String::new(),
+                        last_volume: source.volume,
+                        last_position: source.position,
+                        started_once: false,
+                        was_ended: false,
+                        ready_texture: None,
+                        binding: None,
+                        stamp,
+                    });
+                }
+            });
+            for entry in slots.iter_mut() {
+                let stale = entry.as_ref().is_some_and(|s| s.stamp != stamp);
+                if !stale {
+                    continue;
+                }
+                let Some(old) = entry.take() else {
+                    continue;
+                };
+                if let Some(vid) = old.video_id {
+                    videos.close(vid);
+                }
+                if let Some(binding) = old.binding {
+                    Self::detach_binding(binding, runtime, scene, retired_materials, frame);
+                }
+                if let Some(bridge) = runtime.world.resource_mut::<VideoBridge>() {
+                    bridge.clear_snapshot(old.entity);
+                }
             }
             return;
         }
 
-        self.stamp = self.stamp.wrapping_add(1).max(1);
-        let stamp = self.stamp;
         let Self {
             sources,
             slots,
@@ -574,7 +1126,13 @@ impl SceneVideos {
 
             let need_reopen = match slots[idx].as_ref() {
                 None => true,
-                Some(slot) => slot.asset != source.video || slot.asset_revision != current_rev,
+                Some(slot) => {
+                    slot.asset != source.video
+                        || slot.asset_revision != current_rev
+                        || (slot.video_id.is_none()
+                            && !source.video.is_none()
+                            && slot.error.is_none())
+                }
             };
 
             if need_reopen {
@@ -592,6 +1150,7 @@ impl SceneVideos {
                     asset: source.video,
                     asset_revision: current_rev,
                     video_id,
+                    poster_key: None,
                     error,
                     target: source.target,
                     fit: source.fit,
@@ -722,24 +1281,24 @@ impl SceneVideos {
         }
     }
 
-    /// Runs right after [`Videos::update`]: binds/updates per-entity private materials,
-    /// writes back playback positions into [`VideoSource`] for saves, and refreshes
-    /// [`VideoBridge`] snapshots for Luau scripts.
+    /// Runs right after [`Videos::update`]: binds/updates per-entity private materials
+    /// (live video frames in Play mode or cached poster frames in Edit mode), writes back
+    /// playback positions into [`VideoSource`] for saves, and refreshes [`VideoBridge`]
+    /// snapshots for Luau scripts and editor diagnostics.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_after_update(
         &mut self,
         runtime: &mut Runtime,
         videos: &Videos,
+        textures: &TexturePool,
         materials: &mut MaterialTable,
         scene: &mut GpuScene,
         frame: u64,
         simulating: bool,
     ) {
-        if !simulating {
-            return;
-        }
         let Self {
             slots,
+            posters,
             retired_materials,
             ..
         } = self;
@@ -751,8 +1310,14 @@ impl SceneVideos {
                 VideoTarget::MaterialEmissive => Some(MaterialSlot::Emissive),
                 VideoTarget::Sprite | VideoTarget::Fullscreen => None,
             };
-            let video_tex = slot.video_id.and_then(|vid| videos.texture(vid));
-            match (wanted_slot, video_tex) {
+            let active_tex = if simulating {
+                slot.video_id.and_then(|vid| videos.texture(vid))
+            } else {
+                slot.poster_key
+                    .and_then(|k| posters.get(k))
+                    .and_then(|e| e.texture)
+            };
+            match (wanted_slot, active_tex) {
                 (Some(slot_kind), Some(tex_id)) => {
                     let target_entity =
                         model_part_entity(&runtime.world, slot.entity, slot.material_slot);
@@ -821,90 +1386,185 @@ impl SceneVideos {
                 }
             }
 
-            // 2. Sync live clock / ended state back to `VideoSource` and `VideoBridge`.
-            let (status, is_playing, has_ended, time, duration, err, decoder_kind, fallback_reason) =
-                match slot.video_id {
-                    None => {
-                        if let Some(err) = slot.error.as_deref() {
+            // 2. Sync live clock / ended state (Play) or poster state (Edit) to `VideoBridge`.
+            if !simulating {
+                let (status, duration, size, has_audio, err, ready) = match slot.poster_key {
+                    None => (VideoStatus::Empty, 0.0, None, false, None, None),
+                    Some(key) => match posters.get(key) {
+                        Some(entry) if entry.error.is_some() => (
+                            VideoStatus::Failed,
+                            entry.duration,
+                            (entry.size[0] > 0 && entry.size[1] > 0).then_some(entry.size),
+                            entry.has_audio,
+                            entry.error.as_deref(),
+                            None,
+                        ),
+                        Some(entry) => {
+                            // In Edit mode, show poster on 2D Sprites, never cover the editor
+                            // viewport with `VideoTarget::Fullscreen`.
+                            let ready = if slot.target == VideoTarget::Sprite {
+                                entry
+                                    .texture
+                                    .and_then(|tid| textures.index(tid))
+                                    .map(|idx| (idx, entry.size))
+                            } else {
+                                None
+                            };
                             (
-                                VideoStatus::Failed,
-                                false,
-                                false,
-                                0.0,
-                                0.0,
-                                Some(err),
+                                VideoStatus::Ready,
+                                entry.duration,
+                                Some(entry.size),
+                                entry.has_audio,
                                 None,
-                                None,
+                                ready,
                             )
-                        } else {
-                            (VideoStatus::Empty, false, false, 0.0, 0.0, None, None, None)
                         }
+                        None if posters.is_in_flight(key) => {
+                            (VideoStatus::Loading, 0.0, None, false, None, None)
+                        }
+                        None => (VideoStatus::Empty, 0.0, None, false, None, None),
+                    },
+                };
+                slot.ready_texture = ready;
+                if let Some(bridge) = runtime.world.resource_mut::<VideoBridge>() {
+                    bridge.set_snapshot(
+                        slot.entity,
+                        status,
+                        false,
+                        false,
+                        slot.last_position,
+                        duration,
+                        size,
+                        has_audio,
+                        err,
+                        None,
+                        None,
+                    );
+                }
+                continue;
+            }
+
+            let (
+                status,
+                is_playing,
+                has_ended,
+                time,
+                duration,
+                size,
+                has_audio,
+                err,
+                decoder_kind,
+                fallback_reason,
+            ) = match slot.video_id {
+                None => {
+                    if let Some(err) = slot.error.as_deref() {
+                        (
+                            VideoStatus::Failed,
+                            false,
+                            false,
+                            0.0,
+                            0.0,
+                            None,
+                            false,
+                            Some(err),
+                            None,
+                            None,
+                        )
+                    } else {
+                        (
+                            VideoStatus::Empty,
+                            false,
+                            false,
+                            0.0,
+                            0.0,
+                            None,
+                            false,
+                            None,
+                            None,
+                            None,
+                        )
                     }
-                    Some(vid) => {
-                        let load_status = videos.status(vid);
-                        let dur = videos.duration(vid).unwrap_or(0.0);
-                        let t = videos.time(vid).unwrap_or(slot.last_position);
-                        let playing = videos.is_playing(vid);
-                        let ended = videos.has_ended(vid);
-                        let dk = videos.decoder_kind(vid);
-                        let fb = videos.fallback_reason(vid);
-                        match load_status {
-                            None => (VideoStatus::Empty, false, false, 0.0, 0.0, None, None, None),
-                            Some(VideoLoadStatus::Loading) => (
-                                VideoStatus::Loading,
-                                false,
-                                false,
-                                slot.last_position,
-                                dur,
-                                None,
-                                None,
-                                None,
-                            ),
-                            Some(VideoLoadStatus::Failed) => (
-                                VideoStatus::Failed,
-                                false,
-                                false,
-                                t,
-                                dur,
-                                videos.error(vid),
-                                None,
-                                None,
-                            ),
-                            Some(VideoLoadStatus::Open) => {
-                                if playing {
-                                    slot.started_once = true;
-                                }
-                                if ended && !slot.was_ended {
-                                    slot.was_ended = true;
-                                    slot.last_playing = false;
-                                    if let Some(src) =
-                                        runtime.world.get_mut::<VideoSource>(slot.entity)
-                                    {
-                                        src.playing = false;
-                                    }
-                                } else if !ended {
-                                    slot.was_ended = false;
-                                }
-                                // Write back live clock for save games without fighting user seeks.
+                }
+                Some(vid) => {
+                    let load_status = videos.status(vid);
+                    let dur = videos.duration(vid).unwrap_or(0.0);
+                    let t = videos.time(vid).unwrap_or(slot.last_position);
+                    let playing = videos.is_playing(vid);
+                    let ended = videos.has_ended(vid);
+                    let dk = videos.decoder_kind(vid);
+                    let fb = videos.fallback_reason(vid);
+                    let sz = videos.size(vid);
+                    let audio = videos.prepared(vid).is_some_and(|p| p.has_audio());
+                    match load_status {
+                        None => (
+                            VideoStatus::Empty,
+                            false,
+                            false,
+                            0.0,
+                            0.0,
+                            None,
+                            false,
+                            None,
+                            None,
+                            None,
+                        ),
+                        Some(VideoLoadStatus::Loading) => (
+                            VideoStatus::Loading,
+                            false,
+                            false,
+                            slot.last_position,
+                            dur,
+                            sz,
+                            audio,
+                            None,
+                            None,
+                            None,
+                        ),
+                        Some(VideoLoadStatus::Failed) => (
+                            VideoStatus::Failed,
+                            false,
+                            false,
+                            t,
+                            dur,
+                            sz,
+                            audio,
+                            videos.error(vid),
+                            None,
+                            None,
+                        ),
+                        Some(VideoLoadStatus::Open) => {
+                            if playing {
+                                slot.started_once = true;
+                            }
+                            if ended && !slot.was_ended {
+                                slot.was_ended = true;
+                                slot.last_playing = false;
                                 if let Some(src) = runtime.world.get_mut::<VideoSource>(slot.entity)
                                 {
-                                    src.position = t;
-                                    slot.last_position = t;
+                                    src.playing = false;
                                 }
-                                let status = if ended {
-                                    VideoStatus::Ended
-                                } else if playing {
-                                    VideoStatus::Playing
-                                } else if slot.started_once {
-                                    VideoStatus::Paused
-                                } else {
-                                    VideoStatus::Ready
-                                };
-                                (status, playing, ended, t, dur, None, dk, fb)
+                            } else if !ended {
+                                slot.was_ended = false;
                             }
+                            // Write back live clock for save games without fighting user seeks.
+                            if let Some(src) = runtime.world.get_mut::<VideoSource>(slot.entity) {
+                                src.position = t;
+                                slot.last_position = t;
+                            }
+                            let status = if ended {
+                                VideoStatus::Ended
+                            } else if playing {
+                                VideoStatus::Playing
+                            } else if slot.started_once {
+                                VideoStatus::Paused
+                            } else {
+                                VideoStatus::Ready
+                            };
+                            (status, playing, ended, t, dur, sz, audio, None, dk, fb)
                         }
                     }
-                };
+                }
+            };
             slot.ready_texture = slot.video_id.and_then(|vid| {
                 let index = videos.texture_index(vid)?;
                 let size = videos.size(vid)?;
@@ -918,6 +1578,8 @@ impl SceneVideos {
                     has_ended,
                     time,
                     duration,
+                    size,
+                    has_audio,
                     err,
                     decoder_kind,
                     fallback_reason,
@@ -996,15 +1658,37 @@ impl SceneVideos {
 
     /// Returns the live status snapshot of `entity` (for editor inspector / diagnostics).
     pub(crate) fn status_of(&self, world: &World, entity: Entity) -> VideoStatus {
+        self.diagnostics_of(world, entity).status
+    }
+
+    /// Returns read-only diagnostics for `entity` from [`VideoBridge`] (0 allocations).
+    pub(crate) fn diagnostics_of<'a>(
+        &self,
+        world: &'a World,
+        entity: Entity,
+    ) -> VideoDiagnostics<'a> {
         if let Some(snap) = world
             .resource::<VideoBridge>()
             .and_then(|b| b.snapshot(entity))
         {
-            return snap.status;
+            return VideoDiagnostics {
+                status: snap.status,
+                decoder_kind: snap.decoder_kind,
+                fallback_reason: snap.fallback_reason.as_deref(),
+                error: snap.error.as_deref(),
+                time: snap.time,
+                duration: snap.duration,
+                size: snap.size,
+                has_audio: snap.has_audio,
+            };
         }
         match world.get::<VideoSource>(entity) {
-            Some(src) if !src.video.is_none() => VideoStatus::Loading,
-            _ => VideoStatus::Empty,
+            Some(src) if !src.video.is_none() => VideoDiagnostics {
+                status: VideoStatus::Loading,
+                time: src.position,
+                ..VideoDiagnostics::default()
+            },
+            _ => VideoDiagnostics::default(),
         }
     }
 

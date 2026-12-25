@@ -104,7 +104,8 @@ use engine_app::{
     AppError, AssetMeta, AudioListener, AudioSource, AudioSource3D, Brush, BrushGroup, BrushOp,
     BrushShape, ColliderState, Game, Joint, Joint2d, JointDiagnostic, JointTarget, Light2d,
     LightKind2d, LightingStatus, MaterialFile, Model, ModelCollider, Occluder2d, Overlay,
-    OverlayOutput, OverlayPass, Player, PlayerSettings, ReverbZone, Setup, Window, builtin,
+    OverlayOutput, OverlayPass, Player, PlayerSettings, ReverbZone, Setup, Sprite, VideoSource,
+    VideoStatus, VideoTarget, Window, builtin,
 };
 use engine_core::math::{Affine3A, Mat3, Quat, Vec2, Vec3, Vec4, look_at, vulkan_orthographic};
 use engine_ecs::{ComponentId, Entity, GlobalTransform, QueryState, Transform, World};
@@ -145,7 +146,7 @@ pub type Start<G> = fn(&mut Player) -> Result<G, Error>;
 /// entity's name), its label in its group, and its icon, the same in the menu, the tree and
 /// the palette. The menu groups them ([`ADD_MESHES`], [`ADD_BLOCKOUT`], [`ADD_LIGHTS`],
 /// [`ADD_SOUND`]).
-const ADD: [(&str, &str, &str); 31] = [
+const ADD: [(&str, &str, &str); 32] = [
     ("Point", "Point", icons::NODE_3D),
     ("Cube", "Cube", icons::CUBE),
     ("Sphere", "Sphere", icons::SPHERE),
@@ -177,6 +178,7 @@ const ADD: [(&str, &str, &str); 31] = [
     ("Reflection Probe", "Reflection Probe", icons::SPHERE),
     ("GI Volume", "GI Volume", icons::CUBE),
     ("Scene Environment", "Scene Environment", icons::SUN),
+    ("Video Screen", "Video Screen", icons::VIDEO),
 ];
 
 /// The add menu's groups: its meshes, its blockout brushes, its lights (the owner,
@@ -2476,6 +2478,28 @@ fn sound_panel(
     })
 }
 
+/// The inspector's video preview panel under `section` (ADR 0100, E14.6c).
+fn video_panel(
+    view: Option<&crate::video_view::VideoView>,
+    section: usize,
+) -> Option<crate::shell::VideoPanel<'_>> {
+    let view = view?;
+    let image = view.texture_index.map(|texture| engine_ui::UiImage {
+        texture,
+        uv: [0.0, 0.0, 1.0, 1.0],
+    });
+    Some(crate::shell::VideoPanel {
+        section,
+        image,
+        aspect: view.aspect(),
+        note: view.note(),
+        playing: view.playing,
+        playhead: view.playhead(),
+        looping: view.looping,
+        time: &view.time,
+    })
+}
+
 /// A material row's number being dragged in the inspector (ADR 0120's E10-1c): the row,
 /// the part, its numbers at the press, the gesture's merge key, whether it moved.
 #[derive(Debug, Clone, Copy)]
@@ -3964,6 +3988,12 @@ struct Editor {
     anim_status: String,
     /// Live diagnostic of the active entity's [`Joint`] while playing (E14.3).
     live_joint_diag: Option<JointDiagnostic>,
+    /// Live diagnostics of the active entity's [`VideoSource`] (E14.6c, pre-allocated).
+    video_diag_active: bool,
+    video_diag_status: String,
+    video_diag_decoder: String,
+    video_diag_info: String,
+    video_diag_error: String,
     /// The character the shown graph tab watches in Play (E12-5e).
     anim_watched: Option<Entity>,
     /// In Play, the active character's graph's parameters as its last tick left them, for
@@ -4003,6 +4033,10 @@ struct Editor {
     /// overlay's bindless index; none without an overlay).
     sound_view: Option<crate::sound_view::SoundView>,
     wave_texture: Option<u32>,
+    /// Single active `.webm` inspector preview player (ADR 0100, E14.6c).
+    video_view: Option<crate::video_view::VideoView>,
+    /// Previous preview [`engine_app::VideoId`] queued for close on the next player frame.
+    video_view_closing: Vec<engine_app::VideoId>,
     /// The shown material's preview (E10-4d) and its texture's bindless index.
     material_preview: Option<MaterialPreview>,
     material_texture: Option<u32>,
@@ -4719,6 +4753,8 @@ fn kind_of(world: &World, e: Entity) -> (&'static str, &'static str) {
         (icons::CUBE, "Occluder 2D")
     } else if world.get::<Joint>(e).is_some() {
         (icons::CUBE, "Joint")
+    } else if world.get::<VideoSource>(e).is_some() {
+        (icons::VIDEO, "Video")
     } else if let Some(model) = world.get::<Model>(e) {
         (model_icon(model), "Model")
     } else if let Some(brush) = world.get::<Brush>(e) {
@@ -4956,6 +4992,11 @@ fn spawn(world: &mut World, what: usize, name: &str, at: Vec3) -> Entity {
                     fog: None,
                 },
             );
+        }
+        31 => {
+            transform.scale = Vec3::new(1.6, 0.9, 0.05);
+            world.insert(e, model(builtin::CUBE));
+            world.insert(e, VideoSource::default());
         }
         9..=16 => {
             let brush = match what {
@@ -5212,6 +5253,11 @@ impl Editor {
             anim_closed: Vec::new(),
             anim_status: String::new(),
             live_joint_diag: None,
+            video_diag_active: false,
+            video_diag_status: String::with_capacity(32),
+            video_diag_decoder: String::with_capacity(64),
+            video_diag_info: String::with_capacity(64),
+            video_diag_error: String::with_capacity(64),
             anim_watched: None,
             live_params: Vec::new(),
             live_entity: None,
@@ -5231,6 +5277,8 @@ impl Editor {
             browser_columns: 4,
             sound_view: None,
             wave_texture: None,
+            video_view: None,
+            video_view_closing: Vec::new(),
             material_preview: None,
             material_texture: None,
             mixer_path: String::from("main.mixer"),
@@ -5843,6 +5891,7 @@ impl Editor {
         }
         self.thumbnails.begin_frame();
         self.follow_sound_view();
+        self.follow_video_view();
         self.follow_mixer(world);
         self.follow_falloff(world);
         if let Some(under) = self.under_pointer.take() {
@@ -6348,10 +6397,12 @@ impl Editor {
         self.clips_section = None;
         self.skeleton_section = None;
         let mut sound_section = None;
+        let mut video_section = None;
         let scale_value: [&str; 1];
         let mut live_values: Vec<&str> = recycle(std::mem::take(&mut self.lists.live_values));
         let mut live_fields: Vec<Field<'_>> = recycle(std::mem::take(&mut self.lists.live_fields));
         let joint_diag_fields: [Field<'_>; 1];
+        let video_diag_fields: [Field<'_>; 4];
         let mut lighting_fields: Vec<Field<'_>> =
             recycle(std::mem::take(&mut self.lists.lighting_fields));
         self.live_section = None;
@@ -6806,6 +6857,27 @@ impl Editor {
                 });
             }
             let facts = asset_fields.len();
+            // A video file's facts (E14.6c), once prepared / open.
+            let vview = self
+                .video_view
+                .as_ref()
+                .filter(|v| v.id == asset.id && v.has_facts());
+            for (name, value) in vview.into_iter().flat_map(|v| {
+                [
+                    ("size", v.size_text.as_str()),
+                    ("length", v.length_text.as_str()),
+                    ("format", v.format_text.as_str()),
+                    ("decoder", v.decoder_text.as_str()),
+                ]
+            }) {
+                asset_fields.push(Field {
+                    name,
+                    widget: Widget::Text(value),
+                    changed: false,
+                    key: None,
+                });
+            }
+            let video_facts = asset_fields.len();
             // A material file's own rows (E10-1c), edited live.
             let doc = self
                 .shown_material
@@ -6844,11 +6916,20 @@ impl Editor {
                     removable: false,
                 });
             }
+            if self.video_view.as_ref().is_some_and(|v| v.id == asset.id) {
+                video_section = Some(sections.len());
+                sections.push(Section {
+                    title: "Video",
+                    fields: &asset_fields[facts..video_facts],
+                    script: "",
+                    removable: false,
+                });
+            }
             if doc.is_some() {
                 self.material_section = Some(sections.len());
                 sections.push(Section {
                     title: self.material_title.as_str(),
-                    fields: &asset_fields[facts..],
+                    fields: &asset_fields[video_facts..],
                     script: "",
                     removable: false,
                 });
@@ -6906,6 +6987,45 @@ impl Editor {
                 sections.push(Section {
                     title,
                     fields: &joint_diag_fields[..],
+                    script: "",
+                    removable: false,
+                });
+            }
+            if self.video_diag_active {
+                video_diag_fields = [
+                    Field {
+                        name: "status",
+                        widget: Widget::Text(&self.video_diag_status),
+                        changed: false,
+                        key: None,
+                    },
+                    Field {
+                        name: "decoder",
+                        widget: Widget::Text(&self.video_diag_decoder),
+                        changed: false,
+                        key: None,
+                    },
+                    Field {
+                        name: "info",
+                        widget: Widget::Text(&self.video_diag_info),
+                        changed: false,
+                        key: None,
+                    },
+                    Field {
+                        name: "error",
+                        widget: Widget::Text(&self.video_diag_error),
+                        changed: false,
+                        key: None,
+                    },
+                ];
+                let count = if self.video_diag_error.is_empty() {
+                    3
+                } else {
+                    4
+                };
+                sections.push(Section {
+                    title: "Video Status",
+                    fields: &video_diag_fields[..count],
                     script: "",
                     removable: false,
                 });
@@ -7128,6 +7248,7 @@ impl Editor {
             group(icons::SPEAKER, "Sound", &sound[..]),
             group(icons::CUBE, "Physics", &physics[..]),
             leaf(8),
+            leaf(31),
         ];
         // The view modes' menu: the current one checked.
         let mut view_mode_items: Vec<MenuItem<'_>> =
@@ -8259,6 +8380,7 @@ impl Editor {
                     section,
                 )
             }),
+            video: video_section.and_then(|section| video_panel(self.video_view.as_ref(), section)),
             material_preview: self.material_section.and_then(|section| {
                 let p = self
                     .material_preview
@@ -8579,6 +8701,20 @@ impl Editor {
         }
         if let Some(wave) = response.sound_wave {
             self.use_wave(wave);
+        }
+        // The inspector's video preview (ADR 0100, E14.6c): Play/Pause, Loop, scrub bar.
+        if response.video_play
+            && let Some(view) = self.video_view.as_mut()
+        {
+            view.toggle_play();
+        }
+        if response.video_loop
+            && let Some(view) = self.video_view.as_mut()
+        {
+            view.toggle_loop();
+        }
+        if let Some(scrub) = response.video_scrub {
+            self.use_video_scrub(scrub);
         }
         if let Some(turn) = response.material_turn {
             let pointer = self.input.cursor();
@@ -23793,6 +23929,57 @@ impl Editor {
         }
     }
 
+    /// Single active `.webm` inspector preview (ADR 0100, E14.6c): opens when a video file
+    /// is inspected in Edit mode and closes when another asset/entity is selected or Play
+    /// starts.
+    fn follow_video_view(&mut self) {
+        let shown = if self.play.is_none() {
+            self.inspected
+                .as_ref()
+                .filter(|i| i.kind == engine_scene::AssetKind::Video)
+                .map(|i| i.id)
+        } else {
+            None
+        };
+        if shown != self.video_view.as_ref().map(|v| v.id) {
+            if let Some(old) = self.video_view.take()
+                && let Some(vid) = old.video_id
+            {
+                self.video_view_closing.push(vid);
+            }
+            self.video_view = shown.and_then(|id| {
+                let path = self.root.join(&self.asset_db.get(id)?.path);
+                Some(crate::video_view::VideoView::open(id, path))
+            });
+        }
+    }
+
+    /// Scrub bar interaction for the active video preview (ADR 0100, E14.6c): coalesces
+    /// seeks so only the latest requested timestamp reaches the decoder.
+    fn use_video_scrub(&mut self, scrub: crate::shell::WaveUse) {
+        let (Some(r), Some([x, _])) = (self.ui.rect_of(scrub.node), self.ui.input().mouse) else {
+            return;
+        };
+        let along = ((x - r.pos[0]) / r.size[0].max(1.0)).clamp(0.0, 1.0);
+        let Some(view) = self.video_view.as_mut() else {
+            return;
+        };
+        let Some(duration) = view.duration else {
+            return;
+        };
+        let target_s = f64::from(along) * duration;
+        if scrub.pressed {
+            view.scrub = Some(along);
+            view.request_seek(target_s);
+        } else if scrub.released {
+            view.scrub = None;
+            view.request_seek(target_s);
+        } else if scrub.held {
+            view.scrub = Some(along);
+            view.request_seek(target_s);
+        }
+    }
+
     /// Asset `id` is a sound file.
     fn is_sound(&self, id: AssetId) -> bool {
         self.asset_db
@@ -27580,6 +27767,55 @@ impl Editor {
         } else {
             None
         };
+        // Selected `VideoSource` live status, actual GPU/CPU decoder + fallback reason,
+        // duration/resolution, and dB gain (0 steady-state allocations; E14.6c).
+        self.video_diag_active = false;
+        self.video_diag_status.clear();
+        self.video_diag_decoder.clear();
+        self.video_diag_info.clear();
+        self.video_diag_error.clear();
+        if let Some(e) = active
+            && let Some(src) = player.world().get::<VideoSource>(e)
+        {
+            let diag = player.video_diagnostics(e);
+            self.video_diag_active = true;
+            self.video_diag_status.push_str(diag.status.as_str());
+            if !playing && diag.status == VideoStatus::Ready {
+                self.video_diag_status.push_str(" (poster)");
+            }
+            if playing {
+                crate::video_view::format_decoder(
+                    &mut self.video_diag_decoder,
+                    diag.decoder_kind,
+                    diag.fallback_reason,
+                );
+            } else {
+                self.video_diag_decoder.push_str("Edit poster (sound off)");
+            }
+            if let Some([w, h]) = diag.size {
+                let _ = write!(self.video_diag_info, "{w}\u{00d7}{h}");
+            }
+            if diag.duration > 0.0 {
+                if !self.video_diag_info.is_empty() {
+                    self.video_diag_info.push_str(" \u{00b7} ");
+                }
+                crate::sound_view::clock(&mut self.video_diag_info, diag.time);
+                self.video_diag_info.push_str(" / ");
+                crate::sound_view::clock(&mut self.video_diag_info, diag.duration);
+            }
+            if src.sound {
+                if !self.video_diag_info.is_empty() {
+                    self.video_diag_info.push_str(" \u{00b7} ");
+                }
+                crate::video_view::format_db(&mut self.video_diag_info, src.volume);
+            }
+            if self.video_diag_info.is_empty() {
+                self.video_diag_info.push('\u{2014}');
+            }
+            if let Some(err) = diag.error {
+                self.video_diag_error.push_str(err);
+            }
+        }
         // Its parameters, for the Graph section (E12-5e-2), their rows' room kept.
         let params = active
             .filter(|_| playing && !self.anim_status.is_empty())
@@ -29206,6 +29442,14 @@ impl Editor {
             }
             (DropTarget::View | DropTarget::Tree, K::TileSet) => self.add_tile_map(world, &drag),
             (DropTarget::Tree, K::Sound) => self.add_sound(world, &drag, None),
+            // A `.webm` video onto an entity attaches/updates `VideoSource`; onto empty
+            // viewport or scene tree spawns a 16:9 `Video Screen` (or 2D sprite in 2D mode).
+            (DropTarget::View, K::Video) => match self.sound_target() {
+                Some(e) => self.give_video(world, e, &drag),
+                None => self.add_video_screen(world, &drag, drag.point),
+            },
+            (DropTarget::Row(e), K::Video) => self.give_video(world, e, &drag),
+            (DropTarget::Tree, K::Video) => self.add_video_screen(world, &drag, None),
             (DropTarget::Field(section, field), _) => {
                 self.drop_on_field(world, section, field, &mut drag);
             }
@@ -29220,8 +29464,8 @@ impl Editor {
                 }
             }
             (DropTarget::View | DropTarget::Row(_) | DropTarget::Tree, _) => self.say(format!(
-                "{name}: models, scenes, materials and sounds go into the scene; other assets \
-                 onto fields"
+                "{name}: models, scenes, materials, sounds and videos go into the scene; other \
+                 assets onto fields"
             )),
             (DropTarget::Nowhere, _) => {}
         }
@@ -30324,6 +30568,71 @@ impl Editor {
         self.say(format!("{name}: {} plays here", drag.name));
     }
 
+    /// Entity `e` given dropped `.webm` video `drag` (ADR 0100, E14.6c): updates an
+    /// existing [`VideoSource`] or attaches one (`VideoTarget::Sprite` when the entity has a
+    /// [`Sprite`] and no [`Model`], else `VideoTarget::MaterialEmissive`); one undo step.
+    fn give_video(&mut self, world: &mut World, e: Entity, drag: &AssetDrag) {
+        let target = world
+            .get::<Name>(e)
+            .map_or_else(|| String::from("The entity"), |n| n.as_str().to_owned());
+        self.history
+            .begin(&format!("Give {target} {}", drag.name), None);
+        self.history.touch(world, e);
+        let asset = AssetRef::file(drag.asset);
+        if let Some(v) = world.get_mut::<VideoSource>(e) {
+            v.video = asset;
+        } else {
+            let kind = if world.get::<Sprite>(e).is_some() && world.get::<Model>(e).is_none() {
+                VideoTarget::Sprite
+            } else {
+                VideoTarget::MaterialEmissive
+            };
+            world.insert(e, VideoSource::new(asset).with_target(kind));
+        }
+        self.history.commit(world);
+        self.say(format!("{} \u{2192} {target}", drag.name));
+    }
+
+    /// Spawns a 16:9 `Video Screen` (or a 2D [`Sprite`] with `VideoTarget::Sprite` when in
+    /// flat 2D view) for dropped `.webm` asset `drag` (ADR 0100, E14.6c); one undo step.
+    fn add_video_screen(&mut self, world: &mut World, drag: &AssetDrag, at: Option<Vec3>) {
+        let stem = drag
+            .name
+            .rsplit_once('.')
+            .map_or(drag.name.as_str(), |(stem, _)| stem);
+        let name = self.sibling_name(world, None, stem, None);
+        let order = self.last_root_order(world);
+        let asset = AssetRef::file(drag.asset);
+        self.history.begin(&format!("Add {}", drag.name), None);
+        let e = if self.orbit.flat.is_some() {
+            let place = at.map_or(Vec3::ZERO, |p| Vec3::new(p.x, p.y, 0.0));
+            world.spawn((
+                SceneId::new(),
+                Name::new(&name),
+                Transform::from_translation(place),
+                GlobalTransform::default(),
+                RootOrder(order),
+                Sprite::default().with_size(Vec2::new(1.6, 0.9)),
+                VideoSource::new(asset).with_target(VideoTarget::Sprite),
+            ))
+        } else {
+            world.spawn((
+                SceneId::new(),
+                Name::new(&name),
+                Transform::from_translation(at.unwrap_or(Vec3::ZERO))
+                    .with_scale(Vec3::new(1.6, 0.9, 0.05)),
+                GlobalTransform::default(),
+                RootOrder(order),
+                Model::new(builtin::CUBE, builtin::MATERIAL),
+                VideoSource::new(asset),
+            ))
+        };
+        self.history.touch_new(world, e);
+        self.history.commit(world);
+        self.show(world, e);
+        self.say(format!("{name}: video screen for {}", drag.name));
+    }
+
     fn give_material(&mut self, world: &mut World, e: Entity, drag: &AssetDrag) {
         let target = world
             .get::<Name>(e)
@@ -30451,6 +30760,11 @@ impl Editor {
             ("Model.material", K::Material) => AssetRef::file(drag.asset),
             ("Model.material", _) => {
                 self.say(format!("{path} takes a material, not {}", drag.name));
+                return;
+            }
+            ("VideoSource.video", K::Video) => AssetRef::file(drag.asset),
+            ("VideoSource.video", _) => {
+                self.say(format!("{path} takes a video, not {}", drag.name));
                 return;
             }
             _ => AssetRef::file(drag.asset),
@@ -33177,6 +33491,19 @@ impl<G> EditorGame<G> {
             if shared.sound_view.as_ref().is_some_and(|v| v.id == id) {
                 shared.sound_view = None;
             }
+            // A `.webm` video written anew: invalidate cached clip + poster and reopen preview.
+            if shared
+                .asset_db
+                .get(id)
+                .is_some_and(|e| e.kind == engine_scene::AssetKind::Video)
+            {
+                player.invalidate_video_asset(id);
+                if let Some(old) = shared.video_view.take_if(|v| v.id == id)
+                    && let Some(vid) = old.video_id
+                {
+                    shared.video_view_closing.push(vid);
+                }
+            }
             // The mixer's layout written anew (E11-1b): read again when unedited; edited,
             // given to the player again over the file it reads.
             if let Some(doc) = shared.mixer.as_mut().filter(|d| d.id == id) {
@@ -33326,6 +33653,13 @@ impl<G> EditorGame<G> {
             }) => player.preview_sound(&file, from, looping),
             Some(PreviewAsk::Stop) => player.stop_sound_preview(),
             None => {}
+        }
+        // Single active `.webm` inspector preview (ADR 0100, E14.6c).
+        for old_vid in shared.video_view_closing.drain(..) {
+            player.videos_mut().close(old_vid);
+        }
+        if let Some(view) = shared.video_view.as_mut() {
+            view.sync(player.videos_mut());
         }
         if let Some(shown) = shared.preview.as_mut() {
             match player.sound_preview() {
@@ -35818,13 +36152,12 @@ fn file_kind(kind: engine_scene::AssetKind) -> FileKind {
         K::Model => FileKind::Mesh,
         K::Texture => FileKind::Texture,
         K::Sound => FileKind::Audio,
+        K::Video => FileKind::Video,
         K::Script => FileKind::Script,
         // A graph is a material type, as a module is (ADR 0123); a function is a graph's
         // part (E10-3g-2).
         K::Shader | K::Graph | K::Function => FileKind::Shader,
-        K::Material | K::Video | K::Font | K::Mixer | K::Anim | K::AnimGraph | K::TileSet => {
-            FileKind::Other
-        }
+        K::Material | K::Font | K::Mixer | K::Anim | K::AnimGraph | K::TileSet => FileKind::Other,
     }
 }
 
@@ -35839,6 +36172,7 @@ fn file_icon_of(kind: engine_scene::AssetKind) -> &'static str {
         FileKind::Texture => icons::TEXTURE,
         FileKind::Mesh => icons::MESH,
         FileKind::Audio => icons::AUDIO,
+        FileKind::Video => icons::VIDEO,
         FileKind::Other => icons::FILE,
     }
 }
@@ -52291,6 +52625,137 @@ return Coin
         assert!(!ed.show_gi_probes);
         ed.run(&mut world, id_view);
         assert!(ed.show_gi_probes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_screen_add_drag_drop_undo_redo_and_single_preview() {
+        let dir = project("e14-6c-video");
+        std::fs::create_dir_all(dir.join("videos")).unwrap();
+        let clip_a = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../engine_video/tests/clips/svt_8bit_320x180.webm"
+        );
+        let clip_b = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../engine_video/tests/clips/rav1e_8bit_320x180.webm"
+        );
+        std::fs::write(
+            dir.join("videos/intro.webm"),
+            std::fs::read(clip_a).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("videos/outro.webm"),
+            std::fs::read(clip_b).unwrap(),
+        )
+        .unwrap();
+
+        let (mut world, mut ed) = start(&dir);
+        ed.open_assets();
+        ed.update(&mut world);
+
+        // 1. Add -> Video Screen (index 31) spawns 16:9 Model + VideoSource, undoable.
+        ed.add(&mut world, 31);
+        let screen = ed.active().unwrap();
+        assert!(world.get::<Model>(screen).is_some());
+        let vs = world.get::<VideoSource>(screen).unwrap();
+        assert_eq!(vs.target, VideoTarget::MaterialEmissive);
+        let scale = world.get::<Transform>(screen).unwrap().scale;
+        assert!((scale.x - 1.6).abs() < 1e-4 && (scale.y - 0.9).abs() < 1e-4);
+        assert_eq!(kind_of(&world, screen).0, icons::VIDEO);
+        ed.run(&mut world, ed.ids.undo);
+        assert!(world.get::<VideoSource>(screen).is_none());
+        ed.run(&mut world, ed.ids.redo);
+
+        let intro_id = ed
+            .asset_db
+            .entries()
+            .iter()
+            .find(|e| e.path == "videos/intro.webm")
+            .unwrap()
+            .id;
+        let outro_id = ed
+            .asset_db
+            .entries()
+            .iter()
+            .find(|e| e.path == "videos/outro.webm")
+            .unwrap()
+            .id;
+        assert_eq!(file_kind(engine_scene::AssetKind::Video), FileKind::Video);
+        assert_eq!(file_icon_of(engine_scene::AssetKind::Video), icons::VIDEO);
+
+        // 2. Drag `.webm` onto empty viewport -> spawns Video Screen with asset, undoable.
+        let drag_intro = AssetDrag {
+            asset: intro_id,
+            kind: engine_scene::AssetKind::Video,
+            path: String::from("videos/intro.webm"),
+            name: String::from("intro.webm"),
+            plan: None,
+            refused: None,
+            placed: None,
+            selection: Vec::new(),
+            over: DropTarget::View,
+            point: Some(Vec3::new(2.0, 1.0, 0.0)),
+            tried: None,
+        };
+        ed.hovered = None;
+        ed.drop_asset(&mut world, drag_intro);
+        let dropped = ed.active().unwrap();
+        assert_eq!(
+            world.get::<VideoSource>(dropped).unwrap().video,
+            AssetRef::file(intro_id)
+        );
+        assert_eq!(
+            world.get::<Transform>(dropped).unwrap().translation,
+            Vec3::new(2.0, 1.0, 0.0)
+        );
+        ed.run(&mut world, ed.ids.undo);
+        assert!(world.get::<VideoSource>(dropped).is_none());
+
+        // 3. Drag `.webm` onto an existing Sprite entity attaches VideoTarget::Sprite.
+        let spr = world.spawn((
+            SceneId::new(),
+            Name::new("Banner"),
+            Transform::IDENTITY,
+            GlobalTransform::default(),
+            Sprite::default(),
+        ));
+        let drag_row = AssetDrag {
+            asset: outro_id,
+            kind: engine_scene::AssetKind::Video,
+            path: String::from("videos/outro.webm"),
+            name: String::from("outro.webm"),
+            plan: None,
+            refused: None,
+            placed: None,
+            selection: Vec::new(),
+            over: DropTarget::Row(spr),
+            point: None,
+            tried: None,
+        };
+        ed.drop_asset(&mut world, drag_row);
+        let spr_vid = world.get::<VideoSource>(spr).unwrap();
+        assert_eq!(spr_vid.video, AssetRef::file(outro_id));
+        assert_eq!(spr_vid.target, VideoTarget::Sprite);
+        ed.run(&mut world, ed.ids.undo);
+        assert!(world.get::<VideoSource>(spr).is_none());
+
+        // 4. Inspecting `.webm` opens a single active VideoView; switching closes the old one.
+        ed.reveal_asset(intro_id);
+        ed.follow_video_view();
+        assert_eq!(ed.video_view.as_ref().map(|v| v.id), Some(intro_id));
+        assert!(!ed.video_view.as_ref().unwrap().playing);
+        // Switching to another `.webm` replaces the single active preview.
+        ed.reveal_asset(outro_id);
+        ed.follow_video_view();
+        assert_eq!(ed.video_view.as_ref().map(|v| v.id), Some(outro_id));
+        // Selecting an entity closes the file preview.
+        ed.select_only(spr);
+        ed.inspected = None;
+        ed.follow_video_view();
+        assert!(ed.video_view.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

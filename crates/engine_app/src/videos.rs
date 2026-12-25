@@ -482,6 +482,18 @@ impl Videos {
         })
     }
 
+    /// Returns a cached [`PreparedVideo`] for `asset` at `revision` if already prepared
+    /// (zero disk I/O), bumping its LRU timestamp to `frame`.
+    pub(crate) fn cached_prepared(
+        &mut self,
+        asset: AssetId,
+        revision: u64,
+        frame: u64,
+    ) -> Option<Arc<PreparedVideo>> {
+        let effective_rev = revision.max(self.cache.current_revision(asset));
+        self.cache.get(asset, effective_rev, frame)
+    }
+
     /// Opens a WebM file asynchronously by [`AssetId`] and disk `path` (E14.6a).
     ///
     /// - On cache hit (matching `asset` and at least `revision`), reuses the shared

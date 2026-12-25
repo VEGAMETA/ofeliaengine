@@ -367,6 +367,129 @@ impl PreparedVideo {
     pub fn sequence(&self) -> &SequenceHeader {
         &self.sequence
     }
+
+    /// Decodes a single poster frame at `time_seconds` (clamped to `[0, duration]`) into
+    /// RGBA8 sRGB pixels (`width * height * 4` bytes, top-to-bottom) entirely on the CPU
+    /// using a single-thread low-latency software decoder (ADR 0100, E14.6c).
+    ///
+    /// Safe to run on background threads so Edit-mode poster caching never blocks the UI or
+    /// opens a live GPU `VideoPlayer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if software decoding fails or the clip contains no displayable frame.
+    #[cfg(feature = "software")]
+    pub fn decode_poster_rgba(&self, time_seconds: f64) -> Result<(u32, u32, Vec<u8>), VideoError> {
+        engine_profiler::zone!("video::PreparedVideo::decode_poster_rgba");
+        let target_s = if time_seconds.is_finite() {
+            time_seconds.clamp(0.0, self.duration)
+        } else {
+            0.0
+        };
+        let target_ns = nanoseconds(target_s);
+        let key = keyframe_before(&self.units, target_ns);
+        let mut decoder = crate::software::SoftwareDecoder::new(&crate::software::Settings {
+            threads: 1,
+            max_frame_delay: 1,
+            apply_grain: true,
+            output_invisible_frames: false,
+        })
+        .map_err(|e| VideoError::Software(e.to_string()))?;
+        let mut picked: Option<crate::software::Picture> = None;
+        let mut last: Option<crate::software::Picture> = None;
+        for unit in &self.units[key..] {
+            decoder
+                .decode(unit.bytes(&self.data), unit.time_ns, |pic| {
+                    if picked.is_none() && pic.timestamp() >= target_ns {
+                        picked = Some(pic);
+                    } else {
+                        last = Some(pic);
+                    }
+                })
+                .map_err(|e| VideoError::Software(e.to_string()))?;
+            if picked.is_some() {
+                break;
+            }
+        }
+        if picked.is_none() {
+            decoder
+                .finish(|pic| {
+                    if picked.is_none() && pic.timestamp() >= target_ns {
+                        picked = Some(pic);
+                    } else {
+                        last = Some(pic);
+                    }
+                })
+                .map_err(|e| VideoError::Software(e.to_string()))?;
+        }
+        let pic = picked
+            .or(last)
+            .ok_or(Av1Error::Unsupported("video produced no displayable frame"))?;
+        let w = pic.width().max(1);
+        let h = pic.height().max(1);
+        let conversion = Conversion::new(&self.sequence.color, w, h);
+        let rgba = picture_to_rgba8(&pic, &conversion);
+        Ok((w, h, rgba))
+    }
+}
+
+#[cfg(feature = "software")]
+fn picture_to_rgba8(pic: &crate::software::Picture, conversion: &Conversion) -> Vec<u8> {
+    let w = pic.width() as usize;
+    let h = pic.height() as usize;
+    let depth = pic.bit_depth();
+    let (y_bytes, y_stride) = pic.plane(0).unwrap_or((&[], 0));
+    let u_plane = pic.plane(1);
+    let v_plane = pic.plane(2);
+    let (cw, ch) = pic.plane_size(1);
+    let (cw, ch) = (cw as usize, ch as usize);
+    let neutral_chroma = f32::from(1u16 << depth.saturating_sub(1).min(15));
+    let sample_at = |plane: &[u8], stride: usize, x: usize, y: usize| -> f32 {
+        if depth > 8 {
+            let off = y * stride + x * 2;
+            if off + 1 < plane.len() {
+                f32::from(u16::from_le_bytes([plane[off], plane[off + 1]]))
+            } else {
+                0.0
+            }
+        } else {
+            let off = y * stride + x;
+            f32::from(*plane.get(off).unwrap_or(&0))
+        }
+    };
+    let mut out = vec![255u8; w * h * 4];
+    for y in 0..h {
+        let cy = if ch > 0 {
+            ((y as f32 * conversion.chroma_step[1] + conversion.chroma_bias[1])
+                .round()
+                .max(0.0) as usize)
+                .min(ch - 1)
+        } else {
+            0
+        };
+        for x in 0..w {
+            let luma = sample_at(y_bytes, y_stride, x, y);
+            let (cb, cr) = if let (Some((ub, us)), Some((vb, vs))) = (u_plane, v_plane)
+                && cw > 0
+                && ch > 0
+            {
+                let cx = ((x as f32 * conversion.chroma_step[0] + conversion.chroma_bias[0])
+                    .round()
+                    .max(0.0) as usize)
+                    .min(cw - 1);
+                (sample_at(ub, us, cx, cy), sample_at(vb, vs, cx, cy))
+            } else {
+                (neutral_chroma, neutral_chroma)
+            };
+            let [r, g, b] = conversion.rgb([luma, cb, cr]);
+            let dst = (y * w + x) * 4;
+            out[dst] = r;
+            out[dst + 1] = g;
+            out[dst + 2] = b;
+            out[dst + 3] = 255;
+        }
+    }
+    out
 }
 
 /// A playing video (see the module).
@@ -1497,5 +1620,27 @@ mod software {
                 return;
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "software"))]
+mod poster_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_video_decodes_poster_rgba_at_zero_and_midpoint() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/clips/svt_8bit_320x180.webm"
+        );
+        let data: Arc<[u8]> = std::fs::read(path).expect("read clip").into();
+        let prep = PreparedVideo::prepare(data).expect("prepare");
+        let (w0, h0, rgba0) = prep.decode_poster_rgba(0.0).expect("poster at 0");
+        assert_eq!([w0, h0], [320, 180]);
+        assert_eq!(rgba0.len(), 320 * 180 * 4);
+        assert!(rgba0.chunks_exact(4).all(|px| px[3] == 255));
+        let (w1, h1, rgba1) = prep.decode_poster_rgba(0.4).expect("poster at 0.4");
+        assert_eq!([w1, h1], [320, 180]);
+        assert_ne!(rgba0, rgba1, "poster frames at 0.0s and 0.4s should differ");
     }
 }

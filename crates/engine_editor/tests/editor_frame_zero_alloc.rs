@@ -129,6 +129,17 @@ fn the_editors_frames_do_not_allocate() {
     engine_scene::AssetMeta::default()
         .write(&pixel_file, pixel_id)
         .unwrap();
+    let clip_src = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../engine_video/tests/clips/svt_8bit_320x180.webm"
+    );
+    std::fs::create_dir_all(dir.join("videos")).unwrap();
+    let video_file = dir.join("videos/clip.webm");
+    std::fs::write(&video_file, std::fs::read(clip_src).unwrap()).unwrap();
+    let clip_id = AssetId::new();
+    engine_scene::AssetMeta::default()
+        .write(&video_file, clip_id)
+        .unwrap();
     let (width, height) = (1280u32, 720u32);
     let settings = PlayerSettings {
         title: String::from("editor allocations"),
@@ -371,6 +382,44 @@ fn the_editors_frames_do_not_allocate() {
     }
     assert!(game.run_command(player.world_mut(), "view.lit"));
     let after_lighting = ALLOCATIONS.load(Ordering::Relaxed);
+    // A selected `VideoSource` screen with a real `.webm` clip in Edit mode (shared poster
+    // frame cached, `Video Status` inspector diagnostics, sound OFF): must allocate 0 bytes
+    // in steady state (E14.6c).
+    let video_screen = player.world_mut().spawn((
+        SceneId::new(),
+        Name::new("VideoScreen"),
+        Transform::from_xyz(0.0, 1.2, 0.0).with_scale(Vec3::new(1.6, 0.9, 0.05)),
+        engine_ecs::GlobalTransform::default(),
+        engine_app::Model::new(engine_app::builtin::CUBE, engine_app::builtin::MATERIAL),
+        engine_app::VideoSource::new(engine_scene::AssetRef::file(clip_id)),
+    ));
+    game.select(Some(video_screen));
+    let timer = engine_platform::time::HighResTimer::new().unwrap();
+    for n in 0..200 {
+        frame(n, &mut player, &mut game, &mut overlay);
+        if player.video_status(video_screen) == engine_app::VideoStatus::Ready {
+            break;
+        }
+        let _ = timer.sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(
+        player.video_status(video_screen),
+        engine_app::VideoStatus::Ready,
+        "Edit-mode VideoSource poster should warm up before zero-alloc measurement"
+    );
+    for n in 0..180 {
+        if n == 60 {
+            COUNTING.with(|c| c.set(true));
+        }
+        frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    let after_video = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 frames with selected VideoSource (Edit-mode poster)",
+        after_video - after_lighting
+    );
+    game.select(Some(crate_3));
     // Drive real network ticks even on a fast GPU. Warm the history rings
     // and both movement directions before measuring the live counters.
     assert!(game.run_command(player.world_mut(), "multiplayer.toggle"));
@@ -382,7 +431,7 @@ fn the_editors_frames_do_not_allocate() {
         frame(n, &mut player, &mut game, &mut overlay);
     }
     COUNTING.with(|c| c.set(false));
-    let previous = after_lighting;
+    let previous = after_video;
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     println!(
         "{} allocations in 120 multiplayer frames",
