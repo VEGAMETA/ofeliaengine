@@ -7282,12 +7282,13 @@ impl Editor {
                 self.compressing
             );
         }
+        // Keep the tool hint cached when the notice expires or the FPS changes.
+        let notice_start = self.status.len();
         if let Some((message, at)) = &self.message
             && at.elapsed().as_secs_f32() < MESSAGE_SECONDS
         {
             let _ = write!(self.status, "{message}  ·  ");
         }
-        // A new FPS value must not re-shape a long, unchanged tool hint.
         let stats_start = self.status.len();
         let _ = write!(
             self.status,
@@ -8368,7 +8369,7 @@ impl Editor {
                 .stop
                 .as_ref()
                 .is_some_and(|s| s.stopped.error.is_some()),
-            status: &self.status[..stats_start],
+            status: &self.status[..notice_start],
             snap: self.snapping.on,
             steps: self.step_labels.each_ref().map(String::as_str),
             step_menu: self.step_menu.map(|k| (k, step_items[k])),
@@ -8420,6 +8421,7 @@ impl Editor {
             &model,
             &self.palette,
             self.project_settings.as_deref(),
+            &self.status[notice_start..stats_start],
             &self.status[stats_start..],
         );
         self.ui.end_frame(&mut self.text);
