@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
-use engine_audio::Audio;
+use engine_audio::{Audio, BusId};
 use engine_render::graph::FrameGraph;
 use engine_render::material::{MaterialDesc, MaterialId, MaterialTable, TextureRef};
 use engine_render::texture_pool::{TextureId, TexturePool};
@@ -277,6 +277,9 @@ struct Controls {
     seek: Option<f64>,
     looping: Option<bool>,
     speed: Option<f64>,
+    gain: Option<f32>,
+    bus: Option<BusId>,
+    sound: Option<bool>,
 }
 
 /// A material showing a video, and what it was before.
@@ -593,6 +596,25 @@ impl Videos {
     /// Plays `speed` times as fast, the sound's pitch with it.
     pub fn set_speed(&mut self, id: VideoId, speed: f64) {
         self.control(id, |p| p.set_speed(speed), |c| c.speed = Some(speed));
+    }
+
+    /// Sets linear audio gain without restarting decoding or resetting playback position (E14.6b).
+    pub fn set_gain(&mut self, id: VideoId, gain: f32) {
+        self.control(id, |p| p.set_gain(gain), |c| c.gain = Some(gain));
+    }
+
+    /// Routes video audio to `bus` without restarting decoding or resetting position (E14.6b).
+    pub fn set_bus(&mut self, id: VideoId, bus: BusId) {
+        self.control(id, |p| p.set_bus(bus), |c| c.bus = Some(bus));
+    }
+
+    /// Enables or disables video audio without restarting decoding or resetting position (E14.6b).
+    pub fn set_sound_enabled(&mut self, id: VideoId, enabled: bool) {
+        self.control(
+            id,
+            |p| p.set_sound_enabled(enabled),
+            |c| c.sound = Some(enabled),
+        );
     }
 
     /// Shows the video in `material`'s `slot` (its texture replaced; the rest of the
@@ -914,6 +936,15 @@ impl Videos {
                         if let Some(speed) = c.speed {
                             player.set_speed(speed);
                         }
+                        if let Some(gain) = c.gain {
+                            player.set_gain(gain);
+                        }
+                        if let Some(bus) = c.bus {
+                            player.set_bus(bus);
+                        }
+                        if let Some(enabled) = c.sound {
+                            player.set_sound_enabled(enabled && sound.available());
+                        }
                         if let Some(time) = c.seek {
                             player.seek(time);
                         }
@@ -949,6 +980,9 @@ impl Videos {
             let State::Open(player) = &mut entry.state else {
                 continue;
             };
+            if player.sound_enabled() && player.is_playing() && sound.available() {
+                sound.want_output();
+            }
             let tick = Tick {
                 frame,
                 in_flight: in_flight as u64,

@@ -3084,6 +3084,18 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     audio.set("play_at", lua.create_function(audio_play_at)?)?;
     audio.set("blend", lua.create_function(audio_blend)?)?;
     globals.set("audio", audio)?;
+    // Videos (ADR 0100, E14.6b): playback controls and diagnostics on `VideoSource` entities.
+    let video = lua.create_table()?;
+    video.set("play", lua.create_function(video_play)?)?;
+    video.set("pause", lua.create_function(video_pause)?)?;
+    video.set("seek", lua.create_function(video_seek)?)?;
+    video.set("is_playing", lua.create_function(video_is_playing)?)?;
+    video.set("has_ended", lua.create_function(video_has_ended)?)?;
+    video.set("time", lua.create_function(video_time)?)?;
+    video.set("duration", lua.create_function(video_duration)?)?;
+    video.set("status", lua.create_function(video_status)?)?;
+    video.set("error", lua.create_function(video_error)?)?;
+    globals.set("video", video)?;
     // The session (ADR 0114 §4, §8).
     let net = lua.create_table()?;
     let asks: [(&str, mlua::ffi::lua_CFunction); 3] = [
@@ -4291,6 +4303,166 @@ fn overlap_sphere(
 /// The world the host opened for this stage (null outside), for the fast path.
 pub(crate) fn open_world() -> *mut World {
     OPEN_WORLD.get()
+}
+
+fn require_video_entity(what: &str, value: &Value) -> mlua::Result<Entity> {
+    script_views::value_entity(value)
+        .ok_or_else(|| mlua::Error::runtime(format!("video.{what}: expected an Entity")))
+}
+
+fn video_play(lua: &Lua, entity: Value) -> mlua::Result<()> {
+    let entity = require_video_entity("play", &entity)?;
+    // SAFETY: the host's world for this stage; borrow ends before returning to Lua.
+    let world = unsafe { &mut *world_ptr(lua)? };
+    if !world.contains(entity) {
+        return Ok(());
+    }
+    if let Some(src) = world.get_mut::<crate::VideoSource>(entity) {
+        src.playing = true;
+    }
+    if world.resource::<crate::video_ecs::VideoBridge>().is_none() {
+        world.insert_resource(crate::video_ecs::VideoBridge::default());
+    }
+    if let Some(bridge) = world.resource_mut::<crate::video_ecs::VideoBridge>() {
+        bridge.push_command(entity, crate::video_ecs::VideoCommand::Play);
+    }
+    Ok(())
+}
+
+fn video_pause(lua: &Lua, entity: Value) -> mlua::Result<()> {
+    let entity = require_video_entity("pause", &entity)?;
+    // SAFETY: the host's world for this stage; borrow ends before returning to Lua.
+    let world = unsafe { &mut *world_ptr(lua)? };
+    if !world.contains(entity) {
+        return Ok(());
+    }
+    if let Some(src) = world.get_mut::<crate::VideoSource>(entity) {
+        src.playing = false;
+    }
+    if world.resource::<crate::video_ecs::VideoBridge>().is_none() {
+        world.insert_resource(crate::video_ecs::VideoBridge::default());
+    }
+    if let Some(bridge) = world.resource_mut::<crate::video_ecs::VideoBridge>() {
+        bridge.push_command(entity, crate::video_ecs::VideoCommand::Pause);
+    }
+    Ok(())
+}
+
+fn video_seek(lua: &Lua, (entity, seconds): (Value, f64)) -> mlua::Result<()> {
+    let entity = require_video_entity("seek", &entity)?;
+    let t = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    // SAFETY: the host's world for this stage; borrow ends before returning to Lua.
+    let world = unsafe { &mut *world_ptr(lua)? };
+    if !world.contains(entity) {
+        return Ok(());
+    }
+    if let Some(src) = world.get_mut::<crate::VideoSource>(entity) {
+        src.position = t;
+    }
+    if world.resource::<crate::video_ecs::VideoBridge>().is_none() {
+        world.insert_resource(crate::video_ecs::VideoBridge::default());
+    }
+    if let Some(bridge) = world.resource_mut::<crate::video_ecs::VideoBridge>() {
+        bridge.push_command(entity, crate::video_ecs::VideoCommand::Seek(t));
+    }
+    Ok(())
+}
+
+fn video_is_playing(lua: &Lua, entity: Value) -> mlua::Result<bool> {
+    let entity = require_video_entity("is_playing", &entity)?;
+    // SAFETY: the host's world for this stage; read-only borrow ends immediately.
+    let world = unsafe { &*world_ptr(lua)? };
+    if !world.contains(entity) {
+        return Ok(false);
+    }
+    Ok(world
+        .resource::<crate::video_ecs::VideoBridge>()
+        .and_then(|b| b.snapshot(entity))
+        .is_some_and(|s| s.is_playing))
+}
+
+fn video_has_ended(lua: &Lua, entity: Value) -> mlua::Result<bool> {
+    let entity = require_video_entity("has_ended", &entity)?;
+    // SAFETY: the host's world for this stage; read-only borrow ends immediately.
+    let world = unsafe { &*world_ptr(lua)? };
+    if !world.contains(entity) {
+        return Ok(false);
+    }
+    Ok(world
+        .resource::<crate::video_ecs::VideoBridge>()
+        .and_then(|b| b.snapshot(entity))
+        .is_some_and(|s| s.has_ended))
+}
+
+fn video_time(lua: &Lua, entity: Value) -> mlua::Result<f64> {
+    let entity = require_video_entity("time", &entity)?;
+    // SAFETY: the host's world for this stage; read-only borrow ends immediately.
+    let world = unsafe { &*world_ptr(lua)? };
+    if !world.contains(entity) {
+        return Ok(0.0);
+    }
+    if let Some(snap) = world
+        .resource::<crate::video_ecs::VideoBridge>()
+        .and_then(|b| b.snapshot(entity))
+    {
+        return Ok(snap.time);
+    }
+    Ok(world
+        .get::<crate::VideoSource>(entity)
+        .map_or(0.0, |s| s.position))
+}
+
+fn video_duration(lua: &Lua, entity: Value) -> mlua::Result<f64> {
+    let entity = require_video_entity("duration", &entity)?;
+    // SAFETY: the host's world for this stage; read-only borrow ends immediately.
+    let world = unsafe { &*world_ptr(lua)? };
+    if !world.contains(entity) {
+        return Ok(0.0);
+    }
+    Ok(world
+        .resource::<crate::video_ecs::VideoBridge>()
+        .and_then(|b| b.snapshot(entity))
+        .map_or(0.0, |s| s.duration))
+}
+
+fn video_status(lua: &Lua, entity: Value) -> mlua::Result<&'static str> {
+    let entity = require_video_entity("status", &entity)?;
+    // SAFETY: the host's world for this stage; read-only borrow ends immediately.
+    let world = unsafe { &*world_ptr(lua)? };
+    if !world.contains(entity) {
+        return Ok(crate::VideoStatus::Empty.as_str());
+    }
+    if let Some(snap) = world
+        .resource::<crate::video_ecs::VideoBridge>()
+        .and_then(|b| b.snapshot(entity))
+    {
+        return Ok(snap.status.as_str());
+    }
+    let status = match world.get::<crate::VideoSource>(entity) {
+        Some(src) if !src.video.is_none() => crate::VideoStatus::Loading,
+        _ => crate::VideoStatus::Empty,
+    };
+    Ok(status.as_str())
+}
+
+fn video_error(lua: &Lua, entity: Value) -> mlua::Result<Option<String>> {
+    let entity = require_video_entity("error", &entity)?;
+    let err = {
+        // SAFETY: the host's world for this stage; borrow ends before returning to Lua.
+        let world = unsafe { &*world_ptr(lua)? };
+        if !world.contains(entity) {
+            return Ok(None);
+        }
+        world
+            .resource::<crate::video_ecs::VideoBridge>()
+            .and_then(|b| b.snapshot(entity))
+            .and_then(|s| s.error.clone())
+    };
+    Ok(err)
 }
 
 /// `f` with `world` open to scripts as a hook has it, the world and physics world open

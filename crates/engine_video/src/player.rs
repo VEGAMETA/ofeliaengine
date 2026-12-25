@@ -233,6 +233,8 @@ struct Sound {
     /// The sound ended before the picture (or could not start): the time steps run the
     /// clock until the next seek.
     done: bool,
+    /// Whether audio output is enabled for this video (can toggle live without decoder restart).
+    enabled: bool,
     bus: BusId,
     gain: f32,
 }
@@ -394,6 +396,8 @@ pub struct VideoPlayer {
     waiting: bool,
     speed: f64,
     speed_changed: bool,
+    gain_changed: bool,
+    bus_changed: bool,
     looping: bool,
     /// Decoding reached the end of the stream.
     drained: bool,
@@ -470,15 +474,16 @@ impl VideoPlayer {
         };
         let data = prepared.data.clone();
         let units = prepared.units.clone();
-        let sound = match (&prepared.audio_packets, &prepared.audio_private, desc.sound) {
-            (Some(packets), Some(private), true) => Some(Sound {
+        let sound = match (&prepared.audio_packets, &prepared.audio_private) {
+            (Some(packets), Some(private)) => Some(Sound {
                 track: VideoAudio::new(data.clone(), packets.clone(), private)?,
                 start: prepared.audio_start,
                 voice: None,
                 base: 0.0,
                 done: false,
+                enabled: desc.sound,
                 bus: desc.bus,
-                gain: desc.gain,
+                gain: desc.gain.max(0.0),
             }),
             _ => None,
         };
@@ -540,6 +545,8 @@ impl VideoPlayer {
             waiting: true,
             speed: 1.0,
             speed_changed: false,
+            gain_changed: false,
+            bus_changed: false,
             looping: desc.looping,
             drained: false,
             ended: false,
@@ -583,6 +590,57 @@ impl VideoPlayer {
             self.speed = speed;
             self.speed_changed = true;
         }
+    }
+
+    /// Sets the video's linear audio gain without restarting decoding or changing playback
+    /// position (E14.6b).
+    pub fn set_gain(&mut self, gain: f32) {
+        let gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
+        if let Some(sound) = &mut self.sound
+            && (sound.gain - gain).abs() > f32::EPSILON
+        {
+            sound.gain = gain;
+            self.gain_changed = true;
+        }
+    }
+
+    /// Routes the video's audio to `bus` without restarting decoding or changing playback
+    /// position (E14.6b).
+    pub fn set_bus(&mut self, bus: BusId) {
+        if let Some(sound) = &mut self.sound
+            && sound.bus != bus
+        {
+            sound.bus = bus;
+            self.bus_changed = true;
+        }
+    }
+
+    /// Enables or disables the video's audio track without restarting decoding or changing
+    /// playback position (E14.6b).
+    pub fn set_sound_enabled(&mut self, enabled: bool) {
+        if let Some(sound) = &mut self.sound
+            && sound.enabled != enabled
+        {
+            sound.enabled = enabled;
+            if enabled {
+                sound.done = false;
+            }
+        }
+    }
+
+    /// Current linear audio gain (`0.0` if the clip has no audio track).
+    pub fn gain(&self) -> f32 {
+        self.sound.as_ref().map_or(0.0, |s| s.gain)
+    }
+
+    /// Current audio bus (`BusId::MASTER` if the clip has no audio track).
+    pub fn bus(&self) -> BusId {
+        self.sound.as_ref().map_or(BusId::MASTER, |s| s.bus)
+    }
+
+    /// Whether audio playback is enabled on this player.
+    pub fn sound_enabled(&self) -> bool {
+        self.sound.as_ref().is_some_and(|s| s.enabled)
     }
 
     /// The clock, in seconds from the start.
@@ -1000,17 +1058,27 @@ impl VideoPlayer {
         let (Some(sound), Some(audio)) = (&mut self.sound, audio) else {
             return Ok(());
         };
-        let wanted = self.playing && !self.waiting && !sound.done && !self.ended;
+        let wanted = sound.enabled && self.playing && !self.waiting && !sound.done && !self.ended;
         if let Some(voice) = sound.voice {
             if !wanted || self.restart_sound {
                 audio.stop(voice, FADE);
                 sound.voice = None;
-            } else if self.speed_changed {
-                audio.set_voice_pitch(voice, self.speed as f32);
+            } else {
+                if self.speed_changed {
+                    audio.set_voice_pitch(voice, self.speed as f32);
+                }
+                if self.gain_changed {
+                    audio.set_voice_gain(voice, sound.gain, FADE);
+                }
+                if self.bus_changed {
+                    audio.set_voice_bus(voice, sound.bus);
+                }
             }
         }
         self.restart_sound = false;
         self.speed_changed = false;
+        self.gain_changed = false;
+        self.bus_changed = false;
         if !wanted || sound.voice.is_some() {
             return Ok(());
         }

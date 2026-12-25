@@ -177,6 +177,39 @@ loading screen), as its owner chooses.
   - HDR video output (`RGBA16F`, PQ/HLG), alpha-channel video, spatial video audio, and
     subtitles.
 
+## Addendum (2026-12-25, E14.6b): `VideoSource` ECS, private materials, Sprite/Fullscreen, audio routing & Luau
+
+- **Reflected `VideoSource` component (`engine_app::VideoSource`):**
+  Single reflected non-`Pod` component with `video: AssetRef`, `target: VideoTarget`
+  (`MaterialBaseColor`, `MaterialEmissive` default, `Sprite`, `Fullscreen`),
+  `fit: VideoFit` (`Contain` default, `Cover`, `Stretch`), `material_slot: u32`, `playing`,
+  `looping`, `speed`, `sound`, `bus: String` (`"music"` default), `volume: f32` (linear,
+  matching `AudioSource`), `position: f64`, and `restart_on_load: bool`.
+- **Per-entity private material clones:**
+  Binding `MaterialBaseColor` / `MaterialEmissive` clones the entity's resolved
+  `MaterialDesc` into a private `MaterialId` (leaving the shared material untouched so two
+  screens sharing a material play independent clips). On removal, despawn, close, or base
+  material change, the original material is restored and the private `MaterialId` is
+  retired in a deferred queue freed only after GPU `frames-in-flight` complete.
+- **`Sprite` and `Fullscreen` targets:**
+  `VideoTarget::Sprite` feeds the video's bindless texture directly into `Sprites::record`
+  (preserving sorting, flips, color, unlit/lit, and working with no static `Sprite.image`).
+  `VideoTarget::Fullscreen` renders a reusable screen-space `Canvas` after post-processing
+  and before all game UI canvases (`Contain` letterbox, `Cover` UV crop, `Stretch`).
+- **Live audio routing & saves:**
+  Added lock-free `Audio::set_voice_bus` and `VideoPlayer::{set_gain, set_bus,
+  set_sound_enabled}` so changing volume, bus, or mute never restarts the video decoder or
+  resets playback position; unknown bus names fall back to `BusId::MASTER` with a one-time
+  warning. Live playback clocks are written back to `VideoSource.position` each frame and
+  in `before_save`; `after_load` restores at `position` (or `0.0` when `restart_on_load`).
+- **Luau `video.*` API & `.d.luau` types:**
+  Implemented `video.play`, `pause`, `seek`, `is_playing`, `has_ended`, `time`, `duration`,
+  `status` (`Empty | Loading | Ready | Playing | Paused | Ended | Failed`), and `error`
+  backed by a zero-allocation `VideoBridge` resource; commands sent during `Loading` queue
+  until open, `play` after `Ended` restarts from `0.0`, and read/decode errors are reported
+  without crashing. Verified `0` steady-state allocations on RTX 4060 Ti (`1,449` frames)
+  and Radeon 2-CU (`1,076` frames).
+
 ## 8b-1 as built (2026-10-15)
 
 `crates/engine_video`, no GPU yet:

@@ -615,6 +615,16 @@ impl Audio {
         self.voice_command(voice, VoiceChange::Pitch(pitch));
     }
 
+    /// Reroutes a playing voice to `bus` without restarting it or changing its playback
+    /// position. Returns `false` if `bus` does not exist in the mixer graph.
+    pub fn set_voice_bus(&mut self, voice: VoiceHandle, bus: BusId) -> bool {
+        if self.graph.bus(bus.0).is_none() {
+            return false;
+        }
+        self.voice_command(voice, VoiceChange::Bus(bus.0));
+        true
+    }
+
     /// Moves a spatial voice (one played with [`PlayParams::spatial`]); `velocity` in m/s
     /// drives the Doppler effect. Call each frame for sounds that move.
     pub fn set_voice_position(&mut self, voice: VoiceHandle, position: Vec3, velocity: Vec3) {

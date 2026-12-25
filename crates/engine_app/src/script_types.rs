@@ -30,7 +30,7 @@ use std::fmt::Write as _;
 
 /// Names the definitions give their own types; a component of one of these names is left
 /// out (it would shadow them).
-const RESERVED: [&str; 13] = [
+const RESERVED: [&str; 14] = [
     "Entity",
     "Quat",
     "ScriptSelf",
@@ -44,6 +44,7 @@ const RESERVED: [&str; 13] = [
     "AnimatorParam",
     "AnimatorTrigger",
     "InputAction",
+    "VideoStatus",
 ];
 
 /// The parameters' names of the project's animation graphs (`.agraph` files, ADR 0124's
@@ -427,6 +428,30 @@ declare audio: {
     -- Moves snapshot `name` of the mixer to `weight` (0 not heard, 1 all of it) over
     -- `fade` seconds (the snapshot's own fade when none): whether the mixer has it.
     blend: (name: string, weight: number, fade: number?) -> boolean,
+}
+
+export type VideoStatus = "Empty" | "Loading" | "Ready" | "Playing" | "Paused" | "Ended" | "Failed"
+
+-- Playback controls and runtime status for entities with a `VideoSource` component (ADR 0100).
+declare video: {
+    -- Starts or resumes playback (restarts from 0.0 if ended; queued while loading).
+    play: (entity: Entity) -> (),
+    -- Pauses playback where it is (queued while loading).
+    pause: (entity: Entity) -> (),
+    -- Seeks to `seconds` (queued while loading).
+    seek: (entity: Entity, seconds: number) -> (),
+    -- Whether the video is actively playing.
+    is_playing: (entity: Entity) -> boolean,
+    -- Whether a non-looping video reached its end.
+    has_ended: (entity: Entity) -> boolean,
+    -- Current playback clock in seconds.
+    time: (entity: Entity) -> number,
+    -- Clip duration in seconds (0 while empty/loading/failed).
+    duration: (entity: Entity) -> number,
+    -- Current load/playback status.
+    status: (entity: Entity) -> VideoStatus,
+    -- Read or decode error message when status is "Failed", else nil.
+    error: (entity: Entity) -> string?,
 }
 
 -- The session the game plays in.

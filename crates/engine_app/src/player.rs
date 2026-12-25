@@ -578,6 +578,10 @@ pub struct Player {
     gi_rays: Option<RayScene>,
     /// The game's videos (ADR 0100).
     videos: Videos,
+    /// ECS `VideoSource` synchronization, private materials, Sprite & Fullscreen targets (E14.6b).
+    scene_videos: crate::video_ecs::SceneVideos,
+    /// Most recent frame number submitted (for deferred material retirement on `end_run` / load).
+    last_frame: u64,
     /// Sound (ADR 0105): the mixer, its device, the sources' voices; the videos' sound
     /// plays through it.
     sound: Sound,
@@ -1297,6 +1301,7 @@ impl Player {
 
         let bg_jobs = crate::loading::BackgroundJobs::default();
         let scene_lighting = SceneLighting::new(&mut runtime.world);
+        let scene_videos = crate::video_ecs::SceneVideos::new(&mut runtime.world);
         let mut player = Self {
             runtime,
             cameras,
@@ -1312,6 +1317,8 @@ impl Player {
             gi: None,
             gi_rays: None,
             videos: Videos::new(),
+            scene_videos,
+            last_frame: 0,
             sound,
             net,
             text,
@@ -1831,6 +1838,12 @@ impl Player {
     pub fn end_run(&mut self) {
         // A stage stopped halfway ends first (ADR 0119).
         self.end_script_stop();
+        self.scene_videos.clear_live(
+            &mut self.runtime,
+            &mut self.videos,
+            &mut self.scene,
+            self.last_frame,
+        );
         self.videos.close_all();
         self.sound.stop_all();
         if let Some(input) = self.runtime.world.resource_mut::<engine_input::Input>() {
@@ -2640,6 +2653,16 @@ impl Player {
     /// Mutable access to the player's video manager.
     pub fn videos_mut(&mut self) -> &mut Videos {
         &mut self.videos
+    }
+
+    /// Live playback/load status of a [`crate::VideoSource`] entity (E14.6b).
+    pub fn video_status(&self, entity: Entity) -> crate::VideoStatus {
+        self.scene_videos.status_of(&self.runtime.world, entity)
+    }
+
+    /// Runtime [`crate::VideoId`] managed for a [`crate::VideoSource`] entity, if any.
+    pub fn video_id(&self, entity: Entity) -> Option<crate::VideoId> {
+        self.scene_videos.video_id_of(entity)
     }
 
     /// What the pack's scene holds.
@@ -4295,7 +4318,19 @@ impl Player {
             self.simulating,
         );
         report.sound = us(t);
-        // Videos: their clocks, decoding ahead, the pictures due (ADR 0100).
+        // Videos: ECS VideoSource sync, clocks, decoding ahead, pictures due, private materials (ADR 0100, E14.6b).
+        self.last_frame = frame.number;
+        self.scene_videos.sync_before_update(
+            &mut self.runtime,
+            &self.assets,
+            &mut self.videos,
+            &self.sound,
+            &mut self.materials,
+            &mut self.scene,
+            frame.number,
+            self.frames.in_flight(),
+            self.simulating,
+        );
         self.videos.update(
             &self.device,
             &mut self.allocator,
@@ -4306,6 +4341,14 @@ impl Player {
             self.frames.in_flight(),
             elapsed,
             &mut self.sound,
+        );
+        self.scene_videos.sync_after_update(
+            &mut self.runtime,
+            &self.videos,
+            &mut self.materials,
+            &mut self.scene,
+            frame.number,
+            self.simulating,
         );
         marker(
             &mut self.latency,
@@ -4409,6 +4452,11 @@ impl Player {
                 unsafe { view.destroy(&mut self.allocator, &self.bindless) };
             }
         }
+        // Ensure the UI renderer exists before borrowing `self.view` when a fullscreen video
+        // will draw after post-processing and before game UI (ADR 0100, E14.6b).
+        if self.scene_videos.has_fullscreen() && self.ui.is_none() {
+            let _ = self.ui_mut()?;
+        }
         let view = self
             .view
             .get_or_insert_with(|| View::new(&self.device, needed.next_power_of_two()));
@@ -4496,22 +4544,52 @@ impl Player {
         }
         report.compose = us(t);
         let lod_bias = self.materials.texture_lod_bias();
-        // The UI layer's canvases, in an array (no allocation).
+        // Fullscreen video quad (after post-processing, before game UI; ADR 0100, E14.6b).
+        let fs_rect = match if view_image.is_some() {
+            None
+        } else {
+            view_rect
+        } {
+            Some(r) => [
+                r.offset.x as f32,
+                r.offset.y as f32,
+                r.extent.width as f32,
+                r.extent.height as f32,
+            ],
+            None => [
+                0.0,
+                0.0,
+                view_extent.width as f32,
+                view_extent.height as f32,
+            ],
+        };
+        let has_fs = self.scene_videos.prepare_fullscreen(fs_rect);
+        let fullscreen_video = has_fs.then(|| self.scene_videos.fullscreen_canvas());
+        // The UI layer's canvases, in an array (no allocation), with fullscreen video first.
         let ui_canvases = self.ui.as_ref().and_then(|ui| {
-            let (canvas, placement) = ui.canvases.first()?;
             let mut layer = [UiCanvas {
-                canvas,
-                placement: *placement,
-            }; MAX_UI_CANVASES];
+                canvas: fullscreen_video.or_else(|| ui.canvases.first().map(|(c, _)| c))?,
+                placement: engine_frame::Placement::Screen,
+            }; MAX_UI_CANVASES + 1];
             let mut count = 0;
-            for (slot, (canvas, placement)) in layer.iter_mut().zip(&ui.canvases) {
-                *slot = UiCanvas {
+            if let Some(video_canvas) = fullscreen_video {
+                layer[0] = UiCanvas {
+                    canvas: video_canvas,
+                    placement: engine_frame::Placement::Screen,
+                };
+                count = 1;
+            }
+            for (canvas, placement) in &ui.canvases {
+                if count >= layer.len() {
+                    break;
+                }
+                layer[count] = UiCanvas {
                     canvas,
                     placement: *placement,
                 };
                 count += 1;
             }
-            Some((layer, count))
+            (count > 0).then_some((layer, count))
         });
         let layer: &[UiCanvas<'_>] = match &ui_canvases {
             Some((layer, count)) => &layer[..*count],
@@ -4782,6 +4860,7 @@ impl Player {
                         alpha,
                         crate::sprites::ViewRect::of(&camera, prepared.render),
                         lit,
+                        |e| self.scene_videos.sprite_video(e),
                     );
                     report.sprites = us(t);
                     self.renderer
@@ -5694,6 +5773,9 @@ impl Player {
         if let Some(scripts) = self.scripts.as_deref_mut() {
             scripts.before_save(&mut self.runtime.world);
         }
+        // Flush live video playback clocks into `VideoSource.position` before capture (E14.6b).
+        self.scene_videos
+            .before_save(&mut self.runtime.world, &self.videos);
         let world = &self.runtime.world;
         let options = engine_save::CaptureOptions {
             level: Some(&self.saves.level_ids),
@@ -5780,6 +5862,14 @@ impl Player {
         cameras.for_each(world, |camera| camera.cut());
         // Every sound starts again where the save had it (ADR 0105).
         self.sound.after_load(world);
+        // Every video resets its runtime binding and resumes at `position` (or 0 if restart_on_load).
+        self.scene_videos.after_load(
+            &mut self.runtime,
+            &mut self.videos,
+            &mut self.scene,
+            self.last_frame,
+        );
+        let world = &mut self.runtime.world;
         // Asynchronous navigation tickets from before the save load are invalidated (MT-5).
         if let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>() {
             queue.reset_for_world_restore();

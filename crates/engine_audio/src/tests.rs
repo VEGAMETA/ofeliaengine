@@ -1483,3 +1483,40 @@ fn dsp_profiling_intervals_stay_consistent_under_concurrent_audio_thread() {
     assert_eq!(sum_blocks, rendered_blocks);
     assert_eq!(sum_frames, rendered_blocks * 256);
 }
+
+#[test]
+fn set_voice_bus_reroutes_without_restarting() {
+    let (mut audio, mut renderer) = Audio::new(&AudioConfig::default());
+    let bus_a = audio.add_bus("a", BusId::MASTER).unwrap();
+    let bus_b = audio.add_bus("b", BusId::MASTER).unwrap();
+    let bus_gone = audio.add_bus("gone", BusId::MASTER).unwrap();
+    audio.remove_bus(bus_gone).unwrap();
+    audio.set_bus_mute(bus_b, true);
+
+    let clip = Clip::from_interleaved(48_000, 1, &vec![0.5f32; 4_800]).unwrap();
+    let voice = audio
+        .play_with(
+            &clip,
+            &PlayParams {
+                bus: bus_a,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+
+    let out_a = render(&mut renderer, 256);
+    assert!(out_a.iter().any(|&s| s.abs() > 0.1));
+    let pos_before = audio.position(voice).unwrap();
+    assert!(pos_before >= 256);
+
+    // Reroute live voice to muted bus_b: position keeps advancing, output silences.
+    assert!(audio.set_voice_bus(voice, bus_b));
+    assert!(!audio.set_voice_bus(voice, bus_gone));
+    let out_b = render(&mut renderer, 256);
+    assert!(out_b.iter().all(|&s| s.abs() < 1e-4));
+    let pos_after = audio.position(voice).unwrap();
+    assert!(
+        pos_after > pos_before,
+        "set_voice_bus must not reset position: {pos_after} <= {pos_before}"
+    );
+}
