@@ -14,7 +14,9 @@
 
 use crate::camera::OrbitCamera;
 use crate::snap::{Quantity, Snapping};
-use engine_core::math::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
+use engine_core::math::{
+    Affine3A, Mat4, Quat, Vec2, Vec3, Vec4, vulkan_orthographic, vulkan_perspective,
+};
 use engine_ecs::{Entity, Transform};
 
 /// The handles' length on the screen, in logical pixels.
@@ -130,6 +132,35 @@ impl ViewProj {
             forward: (camera.target - eye).normalize_or_zero(),
             spread: 2.0 * (camera.fov_y * 0.5).tan() / r[3].max(1.0),
             flat: camera.flat.map(|height| height / r[3].max(1.0)),
+        }
+    }
+
+    /// Projection from an arbitrary world camera pose and [`engine_runtime::Camera`]
+    /// (used when Looking Through or Piloting a scene camera in E14.5).
+    pub(crate) fn from_camera(
+        eye: Vec3,
+        rotation: Quat,
+        cam: &engine_runtime::Camera,
+        rect: [u32; 4],
+    ) -> Self {
+        let r = rect.map(|v| v as f32);
+        let aspect = r[2] / r[3].max(1.0);
+        let view = Mat4::from_rotation_translation(rotation, eye).inverse();
+        let clip = if cam.is_orthographic() {
+            let half_h = cam.height.max(1e-3) * 0.5;
+            let half_w = half_h * aspect;
+            vulkan_orthographic(-half_w, half_w, -half_h, half_h, cam.near, cam.far) * view
+        } else {
+            vulkan_perspective(cam.fov_y, aspect, cam.near, cam.far) * view
+        };
+        Self {
+            clip,
+            world: clip.inverse(),
+            rect: r,
+            eye,
+            forward: (rotation * (-Vec3::Z)).normalize_or_zero(),
+            spread: 2.0 * (cam.fov_y * 0.5).tan() / r[3].max(1.0),
+            flat: cam.is_orthographic().then(|| cam.height / r[3].max(1.0)),
         }
     }
 

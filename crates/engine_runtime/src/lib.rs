@@ -49,6 +49,7 @@ mod animator;
 mod camera;
 mod extract;
 mod lights;
+mod post_process;
 mod probes;
 mod runtime;
 mod skinned;
@@ -63,6 +64,10 @@ pub use camera::{Camera, CameraView, MainCamera, look_rotation};
 pub use engine_physics::ecs::FixedStep;
 pub use extract::{Derived, ExtractStats, MeshRenderer, RenderExtract, SceneSink};
 pub use lights::{LightExtract, PointLight, SceneEnvironment, SceneFog, SceneSky, SpotLight, Sun};
+pub use post_process::{
+    AutoExposureOverride, PostAutoExposure, PostBloom, PostDof, PostGrading, PostOverride,
+    PostProcess, PostViewportOverrides, ToneCurveOverride,
+};
 pub use probes::{GiExtract, GiVolume, ProbeExtract, ProbeSink, ReflectionProbe};
 pub use runtime::{Driven, FrameStages, Runtime};
 pub use skinned::SkinnedMesh;

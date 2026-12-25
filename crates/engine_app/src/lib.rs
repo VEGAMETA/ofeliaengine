@@ -110,9 +110,15 @@ pub use blockout::{
 pub use engine_net as netcode;
 pub use engine_physics2d::Physics2dStats;
 pub use engine_platform::display::DisplayInfo;
+pub use engine_render::color_vision::{ColorVision, ColorVisionMode, Deficiency};
 pub use engine_render::lighting_debug::LightingDebugMode;
-pub use engine_render::post::OutputLevels;
+pub use engine_render::post::{OutputLevels, ToneCurve};
+pub use engine_render::postfx::BloomSettings;
 pub use engine_rhi::OutputColor;
+pub use engine_runtime::{
+    AutoExposureOverride, PostAutoExposure, PostBloom, PostDof, PostGrading, PostOverride,
+    PostProcess, PostViewportOverrides, ToneCurveOverride,
+};
 /// Saves (ADR 0104): everything a game's own saves need (`capture`, `write_save`,
 /// `read_save`, `apply_with`).
 pub use engine_save as save;

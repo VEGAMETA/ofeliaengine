@@ -101,3 +101,12 @@ The owner asked for both, as a light addition that costs nothing while off.
 - **Not done:**
   - a luminance-preserving correction (patented, above);
   - achromatopsia (monochromacy), easy to add as a fourth kind if wanted.
+
+## Addendum (2026-12-24, E14.5): Editor simulation vs player accessibility separation
+
+- `ColorVision::Simulate` is stored exclusively in editor session state (`.ofelia/session`,
+  never saved into `.scene` files) and applied via `PostViewportOverrides.color_vision`
+  (`View → Color Vision: Normal / Simulate Protanopia / Deuteranopia / Tritanopia`,
+  `50% / 100% Severity`).
+- `ColorVision::Correct` remains an independent runtime player accessibility setting via
+  `Player::set_color_vision`, unaffected when editor simulation is toggled off.

@@ -1060,7 +1060,7 @@ fn settings() -> ViewSettings {
             post: PostAntialiasing::Off,
         },
         exposure: Exposure::Fixed(1.0),
-        bloom: false,
+        bloom: None,
         clear: Some([0.0, 0.0, 0.0, 0.0]),
         occlusion_culling: false,
         cached_shadows: false,

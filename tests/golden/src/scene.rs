@@ -1797,7 +1797,7 @@ pub fn render(shot: &Shot, options: RenderOptions) -> Result<Rendered, Skip> {
         color_vision: shot.color_vision,
         depth_of_field: shot.depth_of_field,
         kind: shot.kind,
-        bloom: shot.bloom,
+        bloom: shot.bloom.then(engine_frame::BloomSettings::default),
         clear: Some([0.02, 0.02, 0.05, 1.0]),
         screen_space_reflections: shot.ssr.filter(|_| shot.sky),
         frame_generation: if shot.frame_generation {

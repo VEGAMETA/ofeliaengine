@@ -101,3 +101,15 @@
   - artists' `.cube` LUTs (display-referred, SDR outputs), folded into the same LUT;
   - hue rotation;
   - curves.
+
+## Addendum (2026-12-24, E14.5): Scene `PostProcess.grading` & editor controls
+
+- `PostProcess.grading` (`PostGrading`, `PostOverride::Inherit | Disabled | Override`) exposes
+  white balance, basic grading (contrast, vibrance, saturation), tonal wheels and ranges
+  (shadows, midtones, highlights), ASC CDL (slope, offset, power), and the 3×3 channel mixer
+  in `.scene` files and the editor inspector with inheritance from global to per-camera
+  `PostProcess` layers and per-sub-section Undo/Redo reset controls.
+- Orthographic cameras with `post_effects == 0` preserve neutral grading regardless of scene
+  `PostProcess` layers.
+- `View → Post-Processing` toggles edit-mode post-processing preview (enabled by default,
+  persisted only in `.ofelia/session`) without modifying scene components.

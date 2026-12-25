@@ -79,6 +79,8 @@ pub use antialiasing::{
 pub use engine_render::forward::ViewFeatures;
 /// Per-viewport GPU lighting diagnostic modes (E14.4, ADR 0073, ADR 0088).
 pub use engine_render::lighting_debug::LightingDebugMode;
+/// Per-view bloom settings (ADR 0047, E14.5).
+pub use engine_render::postfx::BloomSettings;
 pub use renderer::{
     FrameContext, FrameError, FrameRenderer, GeneratedFrame, GeneratedTarget, PrepareContext,
     SceneDraws, SceneInput, SceneTargets, ViewCamera, ViewFrame, ViewTarget,

@@ -57,7 +57,7 @@ fn a_cut_drops_the_history() {
     let b = camera(Vec3::new(0.5, 2.0, 5.0), Vec3::new(0.0, 0.5, 0.0), false);
     let settings = ViewSettings {
         antialiasing: Antialiasing::TAAU,
-        bloom: false,
+        bloom: None,
         ..ViewSettings::default()
     };
     // TAA has 8 jitter phases: after 16 frames of A, B's frame has a fresh view's jitter.
@@ -108,7 +108,7 @@ fn a_view_draws_into_a_format_of_its_own() {
     let eye = camera(Vec3::new(2.0, 1.5, 3.0), Vec3::ZERO, false);
     let plain = ViewSettings {
         antialiasing: Antialiasing::OFF,
-        bloom: false,
+        bloom: None,
         clear: Some([0.0, 0.0, 0.0, 0.0]),
         ..ViewSettings::default()
     };
@@ -187,7 +187,7 @@ fn the_upscalers_lod_bias_is_applied() {
         let settings = ViewSettings {
             antialiasing,
             quality: Quality::Performance,
-            bloom: false,
+            bloom: None,
             ..ViewSettings::default()
         };
         let mut view = View::new(&bed.device, 4);
@@ -291,7 +291,7 @@ fn the_players_anisotropic_filtering_is_applied() {
         // Black behind the floor: only the floor's pixels count below.
         let settings = ViewSettings {
             antialiasing: Antialiasing::OFF,
-            bloom: false,
+            bloom: None,
             clear: Some([0.0, 0.0, 0.0, 1.0]),
             ..ViewSettings::default()
         };
@@ -351,7 +351,7 @@ fn settings_changes_and_fallbacks() {
     });
     assert_eq!((p.output, p.render), ((64, 64), (42, 42)));
     assert_eq!(p.jitter_phases, 19, "TAAU at 1.5×: ⌈8 · 1.5²⌉");
-    settings.bloom = false;
+    settings.bloom = None;
     bed.render(&mut view, &settings, &draws, &cam, false, |_| {});
     assert_eq!(view.resets().changes, 0, "bloom is not a history change");
 
@@ -532,7 +532,7 @@ fn antialiasing_is_validated_and_modes_switch() {
         let settings = ViewSettings {
             antialiasing,
             quality,
-            bloom: false,
+            bloom: None,
             grading,
             // A tritan's view simulated (ADR 0097), on and off with the grading.
             color_vision: if graded {
@@ -605,7 +605,7 @@ fn a_views_features_change_only_that_view() {
     let eye = camera(Vec3::new(0.5, 2.2, 4.0), Vec3::new(0.0, 0.4, 0.0), false);
     let features = |features| ViewSettings {
         antialiasing: Antialiasing::OFF,
-        bloom: false,
+        bloom: None,
         features,
         ..ViewSettings::default()
     };
@@ -793,7 +793,7 @@ fn a_streamed_level_fades_in_on_screen() {
     let settings = ViewSettings {
         antialiasing: Antialiasing::OFF,
         quality: Quality::Native,
-        bloom: false,
+        bloom: None,
         ..ViewSettings::default()
     };
     let mut view = View::new(&bed.device, 4);
@@ -834,4 +834,91 @@ fn a_streamed_level_fades_in_on_screen() {
     );
     assert!(shares[4] > 0.95 && shares[5] > 0.95, "{shares:?}");
     bed.finish(&mut [&mut view]);
+}
+
+/// E14.5: two viewports rendered in the same frame through one shared [`FrameRenderer`]
+/// with different `BloomSettings` and `ColorGrading` must not interfere with each other.
+#[test]
+fn two_views_with_different_bloom_and_grading_do_not_interfere() {
+    let view_size = (96u32, 64u32);
+    let Some(mut bed) = Bed::new((view_size.0 * 2, view_size.1), true) else {
+        return;
+    };
+    // Bright emissive cube in a dark scene so Bloom halo and ColorGrading are both prominent.
+    let glowing = bed.solid([0.9, 0.35, 0.2], [12.0, 4.0, 1.0]);
+    let draws = vec![bed.cube_at(glowing, Vec3::splat(0.8), Vec3::ZERO)];
+    let eye = camera(Vec3::new(0.0, 0.6, 3.2), Vec3::ZERO, false);
+
+    let settings_a = ViewSettings {
+        antialiasing: Antialiasing::OFF,
+        bloom: Some(engine_frame::BloomSettings {
+            intensity: 0.6,
+            scatter: 0.85,
+            levels: 5,
+            karis_average: true,
+        }),
+        grading: ColorGrading {
+            white_balance: [0.4, 0.0],
+            saturation: 1.5,
+            ..ColorGrading::default()
+        },
+        clear: Some([0.0, 0.0, 0.0, 1.0]),
+        ..ViewSettings::default()
+    };
+    let settings_b = ViewSettings {
+        antialiasing: Antialiasing::OFF,
+        bloom: Some(engine_frame::BloomSettings {
+            intensity: 0.02,
+            scatter: 0.3,
+            levels: 3,
+            karis_average: true,
+        }),
+        grading: ColorGrading {
+            white_balance: [-0.4, 0.0],
+            saturation: 0.1,
+            ..ColorGrading::default()
+        },
+        clear: Some([0.0, 0.0, 0.0, 1.0]),
+        ..ViewSettings::default()
+    };
+
+    let mut view_a = View::new(&bed.device, 8);
+    let mut view_b = View::new(&bed.device, 8);
+    let (both_a, both_b) = bed.render_two(
+        view_size,
+        &mut view_a,
+        &settings_a,
+        &mut view_b,
+        &settings_b,
+        &draws,
+        &eye,
+    );
+
+    // Render in reverse order (B then A) in the same frame to prove neither mutates shared state.
+    let mut view_a2 = View::new(&bed.device, 8);
+    let mut view_b2 = View::new(&bed.device, 8);
+    let (rev_b, rev_a) = bed.render_two(
+        view_size,
+        &mut view_b2,
+        &settings_b,
+        &mut view_a2,
+        &settings_a,
+        &draws,
+        &eye,
+    );
+
+    let ab_diff = differing(&both_a, &both_b);
+    let a_order_diff = differing(&both_a, &rev_a);
+    let b_order_diff = differing(&both_b, &rev_b);
+    println!(
+        "two views: A vs B differ={ab_diff}, order invariance A={a_order_diff}, B={b_order_diff}"
+    );
+    assert!(
+        ab_diff > 500,
+        "distinct bloom + grading settings should produce clearly different images ({ab_diff} px)"
+    );
+    assert_eq!(a_order_diff, 0, "view A must not be affected by view B");
+    assert_eq!(b_order_diff, 0, "view B must not be affected by view A");
+
+    bed.finish(&mut [&mut view_a, &mut view_b, &mut view_a2, &mut view_b2]);
 }
