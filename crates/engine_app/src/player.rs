@@ -1860,6 +1860,7 @@ impl Player {
     /// again ([`crate::Assets::reload`]): after the file was written anew.
     pub fn reload_asset(&mut self, file: engine_scene::AssetId) {
         self.assets.reload(&mut self.runtime.world, file);
+        self.videos.invalidate_asset(file);
     }
 
     /// Asset file `file` at `path` (under the project) was written anew, as a watcher of
@@ -1868,6 +1869,12 @@ impl Player {
     /// the glTF files that use it again.
     pub fn asset_changed(&mut self, file: engine_scene::AssetId, path: &str) {
         self.assets.changed(&mut self.runtime.world, file, path);
+        if Path::new(path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
+        {
+            self.videos.invalidate_asset(file);
+        }
         // The mixer's layout written anew: the mixer follows it, what plays goes on.
         if Path::new(path) == self.settings.audio.layout {
             self.reload_mixer_layout();
@@ -2597,6 +2604,42 @@ impl Player {
             environment: &mut self.environment,
             videos: &mut self.videos,
         }
+    }
+
+    /// Opens a `.webm` video asset asynchronously by [`engine_scene::AssetRef`] (E14.6a),
+    /// resolving its project path through [`Self::assets`] and sharing prepared data/indices
+    /// across players.
+    ///
+    /// Returns `None` if `asset` is empty or has no known path in [`Self::assets`].
+    pub fn open_video_asset(
+        &mut self,
+        asset: engine_scene::AssetRef,
+        desc: engine_video::player::VideoDesc,
+    ) -> Option<crate::VideoId> {
+        if asset.is_none() {
+            return None;
+        }
+        let rel = self.assets.paths().get(asset)?;
+        let rel_path = rel.split('#').next().unwrap_or(rel);
+        let full_path = self.assets.root().join(rel_path);
+        let rev = self.videos.asset_revision(asset.file);
+        Some(self.videos.open_asset(asset.file, full_path, rev, desc))
+    }
+
+    /// Invalidates a cached video asset on hot reload, bumping its generation so stale
+    /// cached data and in-flight preparations are discarded (E14.6a).
+    pub fn invalidate_video_asset(&mut self, id: engine_scene::AssetId) -> u64 {
+        self.videos.invalidate_asset(id)
+    }
+
+    /// Read-only access to the player's video manager (cache stats, decoder status, etc.).
+    pub fn videos(&self) -> &Videos {
+        &self.videos
+    }
+
+    /// Mutable access to the player's video manager.
+    pub fn videos_mut(&mut self) -> &mut Videos {
+        &mut self.videos
     }
 
     /// What the pack's scene holds.

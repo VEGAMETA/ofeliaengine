@@ -146,6 +146,37 @@ loading screen), as its owner chooses.
 - Frames are bit-exact against a software decoder, so the decoding itself needs no golden
   images; the conversion and the texture get one.
 
+## Addendum (2026-12-25, E14.6a): Async preparation, shared cache, CPU budget & decode policy
+
+- **Split preparation and opening (`PreparedVideo` / `VideoPlayer::open_prepared`).**
+  Reading WebM bytes, building `FileIndex`, and parsing the AV1 sequence header & metadata
+  run off the render thread in `PreparedVideo::prepare(Arc<[u8]>)`, while the render thread
+  only creates Vulkan textures/decoders via `VideoPlayer::open_prepared`. Multiple players
+  opening the same clip share the immutable `Arc<PreparedVideo>` (bytes + index) while
+  keeping independent playback state.
+- **Bounded clip cache, cancellation & hot-reload generation (`engine_app::Videos`).**
+  `Videos::open_asset` prepares clips asynchronously on a lazily spawned background worker,
+  caches `Arc<PreparedVideo>` by `(AssetId, revision)` under an LRU byte budget (default
+  256 MiB; only unreferenced clips are evicted), cancels in-flight loads when closed early,
+  and rejects stale results after `invalidate_asset` on hot reload.
+- **Shared CPU software decode budget (MT-2 / MT-10).**
+  Rather than letting each concurrent `rav1d` player spawn up to 8 threads, `Videos`
+  enforces a shared CPU decode budget (`clamp(P / 2, 1, 4)` available physical cores,
+  matching MT-10's background CPU budget) divided across concurrent software decoders, and
+  exposes `VideoDecoderKind::{Gpu, Software}` + `fallback_reason()`.
+- **Hardware decode policy (3A) & build integration.**
+  - Editor: `PlayerSettings::video_decode = true` always.
+  - Built games: `engine_build::plan` discovers `.webm` assets without re-encoding (no new
+    pack format); when `Plan::has_video()` is true, `write_folder` emits `data/build.manifest`
+    (`video_decode = true`) which `engine_app::run` honors automatically.
+  - Manual Rust `Player::new(&settings)` preserves `PlayerSettings::video_decode`.
+  - `ENGINE_VIDEO_DECODE=0` always retains priority and falls back cleanly to `rav1d`.
+- **Left / Future:**
+  - Streaming WebM demuxer for very long videos (reading clusters incrementally without
+    holding the full clip in `Arc<[u8]>`).
+  - HDR video output (`RGBA16F`, PQ/HLG), alpha-channel video, spatial video audio, and
+    subtitles.
+
 ## 8b-1 as built (2026-10-15)
 
 `crates/engine_video`, no GPU yet:

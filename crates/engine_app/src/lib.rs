@@ -171,8 +171,8 @@ pub use tilemap::TileMap;
 pub mod effects {
     pub use engine_audio::dsp::{EFFECTS, EffectInfo, ParamInfo, Unit, effect_info};
 }
-pub use videos::{MaterialSlot, VideoId, Videos};
-// What opening a video takes and tells (ADR 0100).
-pub use engine_video::player::{VideoDesc, VideoEvent};
+pub use videos::{DEFAULT_VIDEO_CACHE_BYTES, MaterialSlot, VideoId, VideoLoadStatus, Videos};
+// What opening a video takes and tells (ADR 0100, E14.6a).
+pub use engine_video::player::{PreparedVideo, VideoDecoderKind, VideoDesc, VideoEvent};
 // What a game formats its text with.
 pub use engine_loc::{Args, Diagnostic, Localizer, MessageId, Value, loc};

@@ -237,6 +237,136 @@ struct Sound {
     gain: f32,
 }
 
+/// Which decoder backend a [`VideoPlayer`] is actively using (ADR 0100, E14.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoDecoderKind {
+    /// Hardware AV1 decoding via Vulkan Video (`VK_KHR_video_decode_av1`).
+    Gpu,
+    /// Software AV1 decoding via `rav1d` on background CPU threads.
+    Software,
+}
+
+/// Immutable WebM clip bytes, pre-built frame index, and parsed AV1 sequence metadata
+/// prepared off the render thread ([`Self::prepare`]) so multiple [`VideoPlayer`] instances
+/// can share data and index with independent playback state (ADR 0100, E14.6a).
+#[derive(Debug, Clone)]
+pub struct PreparedVideo {
+    data: Arc<[u8]>,
+    units: Arc<[Indexed]>,
+    audio_packets: Option<Arc<[Indexed]>>,
+    audio_private: Option<Arc<[u8]>>,
+    audio_start: f64,
+    codec_private: Arc<[u8]>,
+    sequence: SequenceHeader,
+    sequence_serial: u32,
+    size: [u32; 2],
+    duration: f64,
+}
+
+impl PreparedVideo {
+    /// Reads the WebM container, builds the frame/packet index, and parses the AV1
+    /// sequence header & display size completely on the CPU (safe on background threads).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the container is corrupt, lacks an AV1 track, or has an invalid
+    /// AV1 sequence header.
+    pub fn prepare(data: Arc<[u8]>) -> Result<Self, VideoError> {
+        engine_profiler::zone!("video::PreparedVideo::prepare");
+        let index = FileIndex::read(&data)?;
+        let parser = Parser::with_codec_private(&index.video.private)?;
+        // Probe the first temporal unit for the sequence header and display size.
+        let mut probe = parser.clone();
+        let mut unit = TemporalUnit::default();
+        probe.parse(index.units[0].bytes(&data), &mut unit)?;
+        let sequence = *probe
+            .sequence()
+            .ok_or(Av1Error::Unsupported("a stream without a sequence header"))?;
+        let sequence_serial = probe.sequence_serial();
+        let size = unit
+            .frames
+            .iter()
+            .find(|f| !f.header.show_existing_frame)
+            .map(|f| [f.header.render_width, f.header.render_height])
+            .filter(|s| s[0] > 0 && s[1] > 0)
+            .unwrap_or([sequence.max_width(), sequence.max_height()]);
+        let units: Arc<[Indexed]> = index.units.into();
+        let (audio_packets, audio_private, audio_start) = match index.audio {
+            Some(track) if !index.packets.is_empty() => {
+                let start = index.packets[0].time_ns as f64 * 1e-9;
+                let packets: Arc<[Indexed]> = index.packets.into();
+                let private: Arc<[u8]> = track.private.into();
+                (Some(packets), Some(private), start)
+            }
+            _ => (None, None, 0.0),
+        };
+        Ok(Self {
+            data,
+            units,
+            audio_packets,
+            audio_private,
+            audio_start,
+            codec_private: index.video.private.into(),
+            sequence,
+            sequence_serial,
+            size,
+            duration: index.duration_ns as f64 * 1e-9,
+        })
+    }
+
+    /// Display size in pixels (`[width, height]`).
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Clip duration in seconds.
+    pub fn duration(&self) -> f64 {
+        self.duration
+    }
+
+    /// Color bit depth of the AV1 stream (8 or 10).
+    pub fn bit_depth(&self) -> u8 {
+        self.sequence.color.bit_depth
+    }
+
+    /// Whether the clip contains an Opus audio track with packets.
+    pub fn has_audio(&self) -> bool {
+        self.audio_packets.is_some()
+    }
+
+    /// Number of indexed video temporal units.
+    pub fn frame_count(&self) -> usize {
+        self.units.len()
+    }
+
+    /// Approximate heap memory footprint in bytes (raw file bytes + frame/packet indices).
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+            + self.units.len() * core::mem::size_of::<Indexed>()
+            + self
+                .audio_packets
+                .as_ref()
+                .map_or(0, |p| p.len() * core::mem::size_of::<Indexed>())
+            + self.codec_private.len()
+            + self.audio_private.as_ref().map_or(0, |p| p.len())
+    }
+
+    /// Raw shared WebM file bytes (for sharing checks in tests).
+    pub fn data(&self) -> &Arc<[u8]> {
+        &self.data
+    }
+
+    /// Shared indexed video temporal units.
+    pub fn units(&self) -> &Arc<[Indexed]> {
+        &self.units
+    }
+
+    /// Parsed AV1 sequence header.
+    pub fn sequence(&self) -> &SequenceHeader {
+        &self.sequence
+    }
+}
+
 /// A playing video (see the module).
 pub struct VideoPlayer {
     data: Arc<[u8]>,
@@ -246,6 +376,8 @@ pub struct VideoPlayer {
     conversion: Conversion,
     texture: VideoTexture,
     decoding: Decoding,
+    /// Human-readable reason when software fallback is active (`None` while GPU decoding).
+    fallback_reason: Option<String>,
     /// GPU decoders replaced by the software one, destroyed once the frames that read
     /// their pictures (up to the number beside) have finished.
     retired: Vec<(Box<GpuDecoding>, u64)>,
@@ -302,65 +434,83 @@ impl VideoPlayer {
         desc: &VideoDesc,
         in_flight: usize,
     ) -> Result<Self, VideoError> {
-        let index = FileIndex::read(&data)?;
-        let parser = Parser::with_codec_private(&index.video.private)?;
-        // The first unit: the sequence header where the codec private data lacks it,
-        // and the size the pictures are shown at.
-        let mut probe = parser.clone();
-        let mut unit = TemporalUnit::default();
-        probe.parse(index.units[0].bytes(&data), &mut unit)?;
-        let sequence = *probe
-            .sequence()
-            .ok_or(Av1Error::Unsupported("a stream without a sequence header"))?;
-        let size = unit
-            .frames
-            .iter()
-            .find(|f| !f.header.show_existing_frame)
-            .map(|f| [f.header.render_width, f.header.render_height])
-            .filter(|s| s[0] > 0 && s[1] > 0)
-            .unwrap_or([sequence.max_width(), sequence.max_height()]);
+        let prepared = PreparedVideo::prepare(data)?;
+        Self::open_prepared(device, allocator, bindless, &prepared, desc, in_flight)
+    }
+
+    /// Opens a playback instance from an already-prepared [`PreparedVideo`] on the render
+    /// thread without re-reading or re-indexing the WebM file (ADR 0100, E14.6a).
+    ///
+    /// Multiple players may share the same [`PreparedVideo`] while keeping completely
+    /// independent playback clocks, textures, and audio streams.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if neither GPU nor software decoding can accept the stream, or if
+    /// Vulkan resource allocation fails.
+    pub fn open_prepared(
+        device: &Device,
+        allocator: &mut Allocator,
+        bindless: &Bindless,
+        prepared: &PreparedVideo,
+        desc: &VideoDesc,
+        in_flight: usize,
+    ) -> Result<Self, VideoError> {
+        engine_profiler::zone!("video::VideoPlayer::open_prepared");
+        let sequence = prepared.sequence;
+        let size = prepared.size;
         let conversion = Conversion::new(&sequence.color, size[0], size[1]);
         let threads = if desc.threads > 0 {
             desc.threads
         } else {
+            // Standalone fallback cap aligned with MT-10 (<= 4 workers); `engine_app::Videos`
+            // passes an explicit shared budget across concurrent software decoders.
             let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-            (cores / 2).clamp(1, 8) as u32
+            (cores / 2).clamp(1, 4) as u32
         };
-        let units: Arc<[Indexed]> = index.units.into();
-        let sound = match (&index.audio, desc.sound) {
-            (Some(track), true) if !index.packets.is_empty() => {
-                let start = index.packets[0].time_ns as f64 * 1e-9;
-                let packets: Arc<[Indexed]> = index.packets.into();
-                Some(Sound {
-                    track: VideoAudio::new(data.clone(), packets, &track.private)?,
-                    start,
-                    voice: None,
-                    base: 0.0,
-                    done: false,
-                    bus: desc.bus,
-                    gain: desc.gain,
-                })
-            }
+        let data = prepared.data.clone();
+        let units = prepared.units.clone();
+        let sound = match (&prepared.audio_packets, &prepared.audio_private, desc.sound) {
+            (Some(packets), Some(private), true) => Some(Sound {
+                track: VideoAudio::new(data.clone(), packets.clone(), private)?,
+                start: prepared.audio_start,
+                voice: None,
+                base: 0.0,
+                done: false,
+                bus: desc.bus,
+                gain: desc.gain,
+            }),
             _ => None,
         };
-        let gpu = if desc.gpu && device.video_decode.is_some() {
+        let gpu_attempt = if !desc.gpu {
+            Err(String::from("GPU decoding disabled by VideoDesc"))
+        } else if device.video_decode.is_none() {
+            let env_off = std::env::var("ENGINE_VIDEO_DECODE").is_ok_and(|v| v.trim() == "0");
+            Err(String::from(if env_off {
+                "disabled via ENGINE_VIDEO_DECODE=0"
+            } else {
+                "Vulkan Video AV1 decode queue unavailable on device"
+            }))
+        } else {
+            let parser = Parser::with_codec_private(&prepared.codec_private)?;
             start_gpu(
                 device,
                 allocator,
                 bindless,
                 &sequence,
-                probe.sequence_serial(),
+                prepared.sequence_serial,
                 parser,
             )?
-        } else {
-            None
         };
-        let decoding = match gpu {
-            Some(gpu) => Decoding::Gpu(gpu),
-            None => start_software(
-                device, allocator, bindless, &sequence, &data, &units, 0, in_flight, threads,
-                desc.ahead,
-            )?,
+        let (decoding, fallback_reason) = match gpu_attempt {
+            Ok(gpu) => (Decoding::Gpu(gpu), None),
+            Err(reason) => (
+                start_software(
+                    device, allocator, bindless, &sequence, &data, &units, 0, in_flight, threads,
+                    desc.ahead,
+                )?,
+                Some(reason),
+            ),
         };
         let texture = match VideoTexture::new(device, allocator, bindless, size[0], size[1]) {
             Ok(texture) => texture,
@@ -374,11 +524,12 @@ impl VideoPlayer {
         Ok(Self {
             data,
             units,
-            duration: index.duration_ns as f64 * 1e-9,
+            duration: prepared.duration,
             sequence,
             conversion,
             texture,
             decoding,
+            fallback_reason,
             retired: Vec::new(),
             ahead: VecDeque::with_capacity(ahead_limit + 1),
             due: None,
@@ -457,6 +608,25 @@ impl VideoPlayer {
     /// The pictures are decoded on the GPU's video engine (rather than by rav1d).
     pub fn decodes_on_gpu(&self) -> bool {
         matches!(self.decoding, Decoding::Gpu(_))
+    }
+
+    /// Which decoder backend is currently decoding this stream (GPU or software `rav1d`).
+    pub fn decoder_kind(&self) -> VideoDecoderKind {
+        match self.decoding {
+            Decoding::Gpu(_) => VideoDecoderKind::Gpu,
+            #[cfg(feature = "software")]
+            Decoding::Software(_) => VideoDecoderKind::Software,
+        }
+    }
+
+    /// Why software fallback is active, if known (`None` while GPU decoding).
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
+    }
+
+    /// Number of `rav1d` worker threads configured for software decoding on this player.
+    pub fn software_threads(&self) -> u32 {
+        self.threads
     }
 
     /// The texture the pictures are shown in ([`VideoTexture::sampled_index`] for
@@ -673,7 +843,7 @@ impl VideoPlayer {
         let clock = self.clock;
         let refused = match &mut self.decoding {
             Decoding::Gpu(gpu) => {
-                let mut refused = false;
+                let mut refused: Option<String> = None;
                 let mut budget = UNITS_PER_UPDATE;
                 while self.ahead.len() < self.ahead_limit
                     && budget > 0
@@ -696,8 +866,8 @@ impl VideoPlayer {
                         &mut gpu.out,
                     ) {
                         Ok(()) => {}
-                        Err(GpuError::Unsupported(_)) => {
-                            refused = true;
+                        Err(e @ GpuError::Unsupported(_)) => {
+                            refused = Some(e.to_string());
                             break;
                         }
                         Err(e) => return Err(e.into()),
@@ -720,11 +890,11 @@ impl VideoPlayer {
             #[cfg(feature = "software")]
             Decoding::Software(software) => {
                 software.receive(&mut self.ahead, self.ahead_limit, clock, &mut self.drained)?;
-                false
+                None
             }
         };
-        if refused {
-            self.fall_back(device, allocator, bindless, frame)?;
+        if let Some(reason) = refused {
+            self.fall_back(device, allocator, bindless, frame, reason)?;
         }
         Ok(())
     }
@@ -736,6 +906,7 @@ impl VideoPlayer {
         allocator: &mut Allocator,
         bindless: &Bindless,
         frame: u64,
+        reason: String,
     ) -> Result<(), VideoError> {
         let key = keyframe_before(&self.units, nanoseconds(self.clock));
         let software = start_software(
@@ -750,6 +921,7 @@ impl VideoPlayer {
             self.threads,
             self.ahead_limit,
         )?;
+        self.fallback_reason = Some(reason);
         let old = core::mem::replace(&mut self.decoding, software);
         if let Decoding::Gpu(gpu) = old {
             // Its pictures not shown go with it; those converted are read until their
@@ -895,7 +1067,7 @@ fn discard(decoding: &mut Decoding, picture: Picture) {
     }
 }
 
-/// The GPU's decoder for the stream, or `None` when it does not take it.
+/// The GPU's decoder for the stream, or `Err(reason)` when the GPU cannot take it.
 fn start_gpu(
     device: &Device,
     allocator: &mut Allocator,
@@ -903,7 +1075,7 @@ fn start_gpu(
     sequence: &SequenceHeader,
     serial: u32,
     parser: Parser,
-) -> Result<Option<Box<GpuDecoding>>, VideoError> {
+) -> Result<Result<Box<GpuDecoding>, String>, VideoError> {
     let decoder = match GpuDecoder::new(
         device,
         allocator,
@@ -912,7 +1084,9 @@ fn start_gpu(
         &GpuDecoderDesc::default(),
     ) {
         Ok(decoder) => decoder,
-        Err(GpuError::Unsupported(_) | GpuError::NoDecodeQueue) => return Ok(None),
+        Err(e @ (GpuError::Unsupported(_) | GpuError::NoDecodeQueue)) => {
+            return Ok(Err(e.to_string()));
+        }
         Err(e) => return Err(e.into()),
     };
     let planes = match DecoderPlanes::new(&decoder, bindless) {
@@ -921,12 +1095,12 @@ fn start_gpu(
             // SAFETY: nothing decoded yet.
             unsafe { decoder.destroy(device, allocator) };
             return match e {
-                GpuError::Unsupported(_) => Ok(None),
+                e @ GpuError::Unsupported(_) => Ok(Err(e.to_string())),
                 e => Err(e.into()),
             };
         }
     };
-    Ok(Some(Box::new(GpuDecoding {
+    Ok(Ok(Box::new(GpuDecoding {
         decoder,
         planes,
         parser,

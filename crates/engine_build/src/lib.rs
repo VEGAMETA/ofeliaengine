@@ -44,6 +44,11 @@ use engine_assets::material_pack::MATERIAL_PACK;
 /// The build file's name in a game's folder.
 pub const BUILD_FILE: &str = "game.build";
 
+/// Build-time runtime flags written into `data/build.manifest` when needed (E14.6a):
+/// currently records `video_decode = true` when the final build plan includes `.webm` clips,
+/// so built games enable Vulkan Video automatically while games without video pay nothing.
+pub const BUILD_MANIFEST: &str = "build.manifest";
+
 /// The game's PSO record (ADR 0092, ADR 0126's G5a), beside its build file and committed
 /// with it: the material types' entry points the editor's Play drew, merged at each Stop;
 /// the build compiles only those of the types it names.
@@ -123,7 +128,7 @@ impl BuildFile {
     pub const VERSION: u32 = 1;
 
     /// A build file for game `name` starting in scene `start`, with the folders of
-    /// [`ALWAYS_FOLDERS`] the game at `root` has, and its `.mixer` files at its root (the
+    /// `ALWAYS_FOLDERS` the game at `root` has, and its `.mixer` files at its root (the
     /// player's settings name them by path).
     pub fn for_game(root: &Path, name: &str, start: &str) -> Self {
         let mut always: Vec<String> = ALWAYS_FOLDERS
@@ -276,6 +281,13 @@ pub struct Plan {
     pub missing: Vec<Missing>,
 }
 
+impl Plan {
+    /// Whether the final build plan includes at least one `.webm` video file (E14.6a).
+    pub fn has_video(&self) -> bool {
+        self.files.iter().any(|p| extension(p) == "webm")
+    }
+}
+
 /// What goes into the build of the game at `root` by `file` (see the module): its scenes,
 /// the folders always in, and every file they reach.
 pub fn plan(root: &Path, file: &BuildFile) -> Plan {
@@ -356,6 +368,9 @@ pub fn plan(root: &Path, file: &BuildFile) -> Plan {
                 queue.push_back((normal(&joined), path.clone()));
             }
         }
+    }
+    if plan.has_video() {
+        plan.made.insert(String::from(BUILD_MANIFEST));
     }
     plan
 }
@@ -816,6 +831,18 @@ pub fn write_folder(
             written.copied += 1;
         }
         tell(Step::Writing { done: k + 1, of });
+    }
+    // Build runtime flags (E14.6a): write `data/build.manifest` when the plan includes video
+    // so the built game enables Vulkan Video automatically; stale-file cleanup below removes
+    // it if all videos are later removed from the project.
+    if plan.has_video() {
+        let manifest_path = data.join(BUILD_MANIFEST);
+        let manifest_text = "video_decode = true\n";
+        if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest_text) {
+            std::fs::write(&manifest_path, manifest_text).map_err(|e| io(&manifest_path, e))?;
+            written.copied += 1;
+        }
+        written.bytes += manifest_text.len() as u64;
     }
     // What the last build had and this one has not.
     let mut there = Vec::new();
@@ -1293,5 +1320,60 @@ mod tests {
             asset_paths("x = asset(\"a/b.gltf#p\", 1) y = asset(\"builtin#cube\", 2)"),
             ["a/b.gltf"]
         );
+    }
+
+    #[test]
+    fn plan_discovers_webm_and_write_folder_manages_build_manifest() {
+        let root = project("video-manifest");
+        write(&root, "fake.exe", "program");
+        write(
+            &root,
+            "scenes/main.scene",
+            "[scene version=2]\nVideoSource.video = asset(\"videos/intro.webm\", 1)\n",
+        );
+        write(&root, "videos/intro.webm", "raw-webm-bytes");
+        let file = BuildFile::for_game(&root, "VideoGame", "scenes/main.scene");
+        let with_video = plan(&root, &file);
+        assert!(with_video.has_video());
+        assert!(with_video.files.contains("videos/intro.webm"));
+        assert!(with_video.made.contains(BUILD_MANIFEST));
+        assert!(with_video.missing.is_empty(), "{:?}", with_video.missing);
+
+        let out = root.join("out");
+        let mut tell = |_: Step<'_>| {};
+        write_folder(
+            &root,
+            &with_video,
+            &root.join("fake.exe"),
+            &file.name,
+            &out,
+            &mut tell,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(out.join("data/videos/intro.webm")).unwrap(),
+            b"raw-webm-bytes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("data").join(BUILD_MANIFEST)).unwrap(),
+            "video_decode = true\n"
+        );
+
+        // Removing the video reference removes `data/build.manifest` on rebuild.
+        write(&root, "scenes/main.scene", "[scene version=2]\n");
+        let without_video = plan(&root, &file);
+        assert!(!without_video.has_video());
+        assert!(!without_video.made.contains(BUILD_MANIFEST));
+        write_folder(
+            &root,
+            &without_video,
+            &root.join("fake.exe"),
+            &file.name,
+            &out,
+            &mut tell,
+        )
+        .unwrap();
+        assert!(!out.join("data").join(BUILD_MANIFEST).exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

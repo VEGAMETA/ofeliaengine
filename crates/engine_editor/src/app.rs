@@ -333,6 +333,9 @@ fn run_inner<G: Game>(
     settings.process_setup = false;
     // Materials' costs (E10-4c): the driver's statistics of the pipelines made.
     settings.pipeline_statistics = true;
+    // Hardware AV1 decoding in the editor (ADR 0100, E14.6a 3A; ENGINE_VIDEO_DECODE=0 still
+    // overrides and forces software rav1d fallback).
+    settings.video_decode = true;
     if !matches!(
         settings.window,
         Window::Windowed { .. } | Window::Offscreen { .. }
