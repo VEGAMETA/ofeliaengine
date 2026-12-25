@@ -294,6 +294,17 @@ struct FocusPick {
     target: Entity,
     /// Scene camera entity defining the focus plane (`None` falls back to editor camera).
     camera: Option<Entity>,
+    readback: FocusReadback,
+}
+
+/// Only a click issues a focus request. A delayed hover or a previous tool's
+/// readback must never supply the point, even when it used the same pixel.
+#[derive(Debug, Clone, Copy)]
+enum FocusReadback {
+    Idle,
+    Request(SurfaceRequest),
+    Waiting(u64, SurfaceRequest),
+    Ready(Option<Vec3>),
 }
 
 /// Target aspect ratio of a scene camera: its explicit reference resolution when set, else 16:9.
@@ -340,11 +351,21 @@ fn world_pose_of(world: &World, e: Entity) -> (Vec3, Quat) {
     (Vec3::from(a.translation), affine_rotation(&a))
 }
 
-/// Writes desired world `(world_pos, world_rot)` into `e`'s local [`Transform`], preserving
-/// local `scale` and respecting any parent hierarchy.
-fn write_world_pose_to_local(world: &mut World, e: Entity, world_pos: Vec3, world_rot: Quat) {
+/// Compute the local pose before opening an Undo step. A parent scaled to
+/// zero has no inverse, so there is no safe edit to apply in that case.
+fn camera_local_pose(
+    world: &World,
+    e: Entity,
+    world_pos: Vec3,
+    world_rot: Quat,
+) -> Option<Transform> {
+    let mut local = *world.get::<Transform>(e)?;
     let (local_pos, local_rot) = if let Some(parent) = world.parent(e) {
         let parent_affine = world_affine(world, parent);
+        let det = parent_affine.matrix3.determinant();
+        if !det.is_finite() || det == 0.0 {
+            return None;
+        }
         let parent_rot = affine_rotation(&parent_affine);
         (
             parent_affine.inverse().transform_point3(world_pos),
@@ -353,10 +374,9 @@ fn write_world_pose_to_local(world: &mut World, e: Entity, world_pos: Vec3, worl
     } else {
         (world_pos, world_rot.normalize())
     };
-    if let Some(t) = world.get_mut::<Transform>(e) {
-        t.translation = local_pos;
-        t.rotation = local_rot;
-    }
+    local.translation = local_pos;
+    local.rotation = local_rot;
+    (local_pos.is_finite() && local_rot.is_finite()).then_some(local)
 }
 
 /// Builds an [`OrbitCamera`] positioned at `eye` looking along `rot * -Z`.
@@ -10351,17 +10371,26 @@ impl Editor {
                     } else {
                         look_rotation(eye, self.orbit.target, Vec3::Y)
                     };
-                    self.history.begin("Pilot Camera", Some(merge));
-                    self.history.touch(world, preview.target);
-                    write_world_pose_to_local(world, preview.target, eye, rot);
-                    if let Some(flat_h) = self.orbit.flat
-                        && let Some(c) = world.get_mut::<Camera>(preview.target)
-                        && c.is_orthographic()
-                    {
-                        c.height = flat_h;
+                    if let Some(local) = camera_local_pose(world, preview.target, eye, rot) {
+                        self.history.begin("Pilot Camera", Some(merge));
+                        self.history.touch(world, preview.target);
+                        if let Some(t) = world.get_mut::<Transform>(preview.target) {
+                            *t = local;
+                        }
+                        if let Some(flat_h) = self.orbit.flat
+                            && let Some(c) = world.get_mut::<Camera>(preview.target)
+                            && c.is_orthographic()
+                        {
+                            c.height = flat_h;
+                        }
+                        self.history.commit(world);
+                        preview.last_pose = Some(world_pose_of(world, preview.target));
+                    } else {
+                        self.orbit = orbit_before_pilot;
+                        self.say(String::from(
+                            "Cannot pilot camera. Check its Transform and parent scale.",
+                        ));
                     }
-                    self.history.commit(world);
-                    preview.last_pose = Some(world_pose_of(world, preview.target));
                 } else if !self.camera_drag {
                     preview.pilot_merge = None;
                     // If the target camera moved externally (Undo/Redo/Inspector), resync orbit.
@@ -11058,6 +11087,7 @@ impl Editor {
         let Some(preview) = self.camera_preview.take() else {
             return;
         };
+        self.focus_pick = None;
         self.orbit = preview.saved_orbit;
         self.camera_drag = false;
         self.camera_move = None;
@@ -11093,9 +11123,17 @@ impl Editor {
             };
             (eye, rot, self.orbit.flat)
         };
+        let Some(local) = camera_local_pose(world, target, eye, rot) else {
+            self.say(String::from(
+                "Cannot align camera. Check its Transform and parent scale.",
+            ));
+            return;
+        };
         self.history.begin("Align Camera to View", None);
         self.history.touch(world, target);
-        write_world_pose_to_local(world, target, eye, rot);
+        if let Some(t) = world.get_mut::<Transform>(target) {
+            *t = local;
+        }
         if let Some(height) = flat
             && let Some(cam) = world.get_mut::<Camera>(target)
             && cam.is_orthographic()
@@ -11126,16 +11164,19 @@ impl Editor {
             FocusPick {
                 target: e,
                 camera: Some(e),
+                readback: FocusReadback::Idle,
             }
         } else if let Some(preview) = self.camera_preview {
             FocusPick {
                 target: preview.target,
                 camera: Some(preview.target),
+                readback: FocusReadback::Idle,
             }
         } else if let Some(e) = active.filter(|&e| world.get::<PostProcess>(e).is_some()) {
             FocusPick {
                 target: e,
                 camera: None,
+                readback: FocusReadback::Idle,
             }
         } else {
             self.say(String::from(
@@ -11201,7 +11242,10 @@ impl Editor {
         let Some(pick) = self.focus_pick else {
             return;
         };
-        if !world.contains(pick.target) {
+        if !world.contains(pick.target)
+            || pick.camera.is_some_and(|e| !world.has::<Camera>(e))
+            || (pick.camera.is_none() && !world.has::<PostProcess>(pick.target))
+        {
             self.focus_pick = None;
             return;
         }
@@ -11211,31 +11255,38 @@ impl Editor {
             self.say(String::from("Focus distance picker cancelled"));
             return;
         }
+        if let FocusReadback::Ready(hit) = pick.readback {
+            self.focus_pick = Some(FocusPick {
+                readback: FocusReadback::Idle,
+                ..pick
+            });
+            if let Some(point) = hit {
+                self.apply_focus_distance(world, pick, point);
+            } else {
+                self.say(String::from("No surface under pointer to focus on"));
+            }
+            return;
+        }
         let Some(rect) = self.view_rect else {
             return;
         };
         let view = self.active_view(world, rect);
-        let cursor = self.input.cursor().map(|[x, y]| Vec2::new(x, y));
-        let over = cursor.is_some_and(|at| view.contains(at));
-        if over && let Some(at) = cursor {
-            let local = (at - Vec2::new(rect[0] as f32, rect[1] as f32)).max(Vec2::ZERO);
-            self.surface_request = Some(SurfaceRequest {
-                x: (local.x * self.view_scale[0]) as u32,
-                y: (local.y * self.view_scale[1]) as u32,
-                transparent: self.pick_transparent,
+        if let Some([x, y]) = self.input.cursor()
+            && view.contains(Vec2::new(x, y))
+            && !self.camera_drag
+            && !self.input.held(Button::Right)
+            && !self.input.held(Button::Middle)
+            && self.input.pressed(Button::Left)
+        {
+            self.input.consume_press(Button::Left);
+            self.focus_pick = Some(FocusPick {
+                readback: FocusReadback::Request(SurfaceRequest {
+                    x: ((x - rect[0] as f32) * self.view_scale[0]) as u32,
+                    y: ((y - rect[1] as f32) * self.view_scale[1]) as u32,
+                    transparent: self.pick_transparent,
+                }),
+                ..pick
             });
-            if !self.camera_drag
-                && !self.input.held(Button::Right)
-                && !self.input.held(Button::Middle)
-                && self.input.pressed(Button::Left)
-            {
-                self.input.consume_press(Button::Left);
-                if let Some(hit) = self.surfaced.and_then(|r| r.hit) {
-                    self.apply_focus_distance(world, pick, hit.point);
-                } else {
-                    self.say(String::from("No surface under pointer to focus on"));
-                }
-            }
         }
     }
 
@@ -16002,6 +16053,7 @@ impl Editor {
     /// (the game's cameras show the world), and the world is kept as it is: its scene
     /// entities, its resources, the history's place and the selection.
     fn prepare_play(&mut self, world: &mut World, from_here: bool) -> Playing {
+        self.focus_pick = None;
         let started = Instant::now();
         // Hearing and playing in place end: the game's own sound and animation begin.
         self.stop_hearing();
@@ -16580,6 +16632,8 @@ impl Editor {
     /// The editor's hold on the scene in the world let go, before it leaves: the gestures,
     /// the selection, the picks under way and what was found of its entities.
     fn forget_scene(&mut self, world: &mut World) {
+        self.focus_pick = None;
+        self.exit_camera_preview();
         if let Some(mut drag) = self.asset_drag.take() {
             self.take_back_placed(world, &mut drag);
             drag.take_back_tried(world);
@@ -32711,12 +32765,15 @@ impl Editor {
         let mut collapsed: Vec<SceneId> = self.collapsed.iter().filter_map(|&e| id(e)).collect();
         // A set has no order of its own: sorted, the text stays the same while it does.
         collapsed.sort_unstable();
+        let orbit = self
+            .camera_preview
+            .map_or(self.orbit, |preview| preview.saved_orbit);
         View {
             camera: Some((
-                self.orbit.target.to_array(),
-                self.orbit.yaw,
-                self.orbit.pitch,
-                self.orbit.distance,
+                orbit.target.to_array(),
+                orbit.yaw,
+                orbit.pitch,
+                orbit.distance,
             )),
             selection: self.selection.iter().filter_map(|&e| id(e)).collect(),
             anchor: self.anchor.and_then(id),
@@ -38461,12 +38518,42 @@ impl Overlay for EditorOverlay {
                         .reduce(|(a, b), (lo, hi)| (a.min(lo), b.max(hi)));
                     if let Some(result) = self.picker.poll_surface(view.frame_number) {
                         let result = *result;
-                        match editor.dropping.as_mut().and_then(|d| d.current.as_mut()) {
-                            Some(one) if one.asked.is_some_and(|(f, _)| f == result.frame) => {
-                                one.found = Some(result.hit);
+                        if let Some(focus) = &mut editor.focus_pick
+                            && let FocusReadback::Waiting(frame, request) = focus.readback
+                            && (frame, request) == (result.frame, result.request)
+                        {
+                            focus.readback = FocusReadback::Ready(result.hit.map(|hit| hit.point));
+                        } else {
+                            match editor.dropping.as_mut().and_then(|d| d.current.as_mut()) {
+                                Some(one) if one.asked.is_some_and(|(f, _)| f == result.frame) => {
+                                    one.found = Some(result.hit);
+                                }
+                                _ => editor.surfaced = Some(result),
                             }
-                            _ => editor.surfaced = Some(result),
                         }
+                    }
+                    // Focus can land on selected geometry too. Retry a busy readback slot
+                    // at the original pixel and accept only the frame actually submitted.
+                    if let Some(focus) = &mut editor.focus_pick
+                        && let FocusReadback::Request(request) = focus.readback
+                    {
+                        let frame = view.frame_number;
+                        focus.readback = match self.picker.add_surface_pass(
+                            pass.fg,
+                            pass.ring,
+                            pass.bindless,
+                            view.geometry,
+                            view.materials,
+                            scene,
+                            &pick_view,
+                            request,
+                            &[],
+                            frame,
+                        ) {
+                            PickPass::Declared => FocusReadback::Waiting(frame, request),
+                            PickPass::Empty => FocusReadback::Ready(None),
+                            PickPass::Busy => FocusReadback::Request(request),
+                        };
                     }
                     // Under the pointer, through the view's camera.
                     if let Some(request) = editor.surface_request.take() {
@@ -38535,6 +38622,13 @@ impl Overlay for EditorOverlay {
                             PickPass::Busy => {}
                         }
                     }
+                } else if let Some(focus) = &mut editor.focus_pick
+                    && matches!(
+                        focus.readback,
+                        FocusReadback::Request(_) | FocusReadback::Waiting(..)
+                    )
+                {
+                    focus.readback = FocusReadback::Ready(None);
                 }
                 editor.selected_slots = selected;
                 // Framing (F): the selection's world boxes (its outline's items but the
@@ -53959,6 +54053,29 @@ return Coin
             "viewport preview & color vision simulation must never dirty scene undo history"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn camera_alignment_skips_a_singular_parent_without_dirtying_the_scene() {
+        let dir = project("camera-singular-parent");
+        let (mut world, mut ed) = start(&dir);
+        let mut rig = Transform::default();
+        rig.scale.y = 0.0;
+        let parent = world.spawn((SceneId::new(), rig, GlobalTransform::default()));
+        let local = Transform::from_xyz(1.0, 2.0, 3.0);
+        let cam = world.spawn((
+            SceneId::new(),
+            local,
+            GlobalTransform::default(),
+            Camera::perspective(1.0, 0.1, 100.0),
+        ));
+        world.set_parent(cam, Some(parent)).unwrap();
+        ed.select_only(cam);
+        let before = ed.history.head_of(ed.doc_key);
+        ed.align_camera_to_view(&mut world);
+        assert_eq!(*world.get::<Transform>(cam).unwrap(), local);
+        assert_eq!(ed.history.head_of(ed.doc_key), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

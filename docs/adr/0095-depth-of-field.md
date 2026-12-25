@@ -215,7 +215,10 @@ Not done, and why:
 ## Addendum (2026-12-24, E14.5): Scene `PostProcess.depth_of_field`
 
 - `PostProcess.depth_of_field` (`PostDof`, `PostOverride::Inherit | Disabled | Override`)
-  exposes `focus_distance` (m), `f_number`, `sensor_height` (m), `max_radius` (px), and
+  exposes `focus_distance` (m), `f_number`, `sensor_height` (m), `max_radius` (fraction of image height), and
   `rings` with partial inheritance (for example, a cinematic camera can override DoF
   while inheriting global bloom and color grading). Orthographic cameras with
   `post_effects == 0` suppress DoF to keep 2D views neutral.
+- The editor submits a surface request for the clicked pixel and matches the result by
+  request and frame. Focus is the signed distance along the camera's forward axis.
+  Cancelling the tool discards pending picks. A miss leaves the previous distance intact.

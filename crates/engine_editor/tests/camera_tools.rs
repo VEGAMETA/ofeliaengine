@@ -165,15 +165,12 @@ fn camera_tools_look_through_pilot_and_surface_focus_pick_gpu() {
     let cy = (rect[1] + rect[3] / 2) as i32;
     assert!(game.run_command(player.world_mut(), "camera.pick_focus"));
     assert!(game.focus_pick_active());
+    // Click immediately, without a previous GPU hover result. Move away during readback.
     game.event(&WindowEvent {
         window: WindowId(0),
         time: std::time::Instant::now(),
         kind: WindowEventKind::CursorMoved { x: cx, y: cy },
     });
-    // Pump several frames so the GPU SurfaceRequest readback lands.
-    for _ in 0..8 {
-        step(&mut player, &mut game, &mut overlay);
-    }
     game.event(&WindowEvent {
         window: WindowId(0),
         time: std::time::Instant::now(),
@@ -192,6 +189,20 @@ fn camera_tools_look_through_pilot_and_surface_focus_pick_gpu() {
         },
     });
     step(&mut player, &mut game, &mut overlay);
+    game.event(&WindowEvent {
+        window: WindowId(0),
+        time: std::time::Instant::now(),
+        kind: WindowEventKind::CursorMoved {
+            x: cx + rect[2] as i32 / 3,
+            y: cy,
+        },
+    });
+    for _ in 0..8 {
+        if !game.focus_pick_active() {
+            break;
+        }
+        step(&mut player, &mut game, &mut overlay);
+    }
     assert!(
         !game.focus_pick_active(),
         "focus picker should complete after clicking cube surface"
