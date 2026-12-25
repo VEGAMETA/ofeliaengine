@@ -440,6 +440,26 @@ impl Inspector {
                 }
                 return;
             };
+            // Reflected bounds also clamp scene loads. These are editing
+            // ranges for the current projection and exposure mode only.
+            let mut attrs = attrs;
+            if world.component_id::<engine_runtime::Camera>() == Some(component) {
+                let camera = &*base.cast::<engine_runtime::Camera>();
+                let bounds = match path.as_str() {
+                    "fov_y" => Some((0.087_266_5, 2.617_994)),
+                    "near" if !camera.is_orthographic() => Some((0.001, 10_000.0)),
+                    "far" if !camera.is_orthographic() => Some((0.05, 1_000_000.0)),
+                    "height" => Some((0.001, 1_000_000.0)),
+                    "exposure" if camera.auto_exposure != 0 => Some((-16.0, 16.0)),
+                    "exposure" => Some((0.0, 65536.0)),
+                    "shutter" => Some((0.0, 1.0)),
+                    _ => None,
+                };
+                if let Some((min, max)) = bounds {
+                    attrs.min = Some(min);
+                    attrs.max = Some(max);
+                }
+            }
             let whole = path.is_empty();
             let name = self.push_text(if whole { "value" } else { path });
             let mut values = [(0, 0); 4];
@@ -557,9 +577,19 @@ fn numeric_choices(
             _ => None,
         };
     }
-    if world.component_id::<engine_runtime::Camera>() == Some(component) && path == "light_path_2d"
-    {
-        return Some(&["Direct", "Texture"]);
+    if world.component_id::<engine_runtime::Camera>() == Some(component) {
+        return match path {
+            "projection" => Some(&["Perspective", "Orthographic"]),
+            "quality" => Some(&[
+                "Native",
+                "Quality",
+                "Balanced",
+                "Performance",
+                "Ultra Performance",
+            ]),
+            "light_path_2d" => Some(&["Direct", "Texture"]),
+            _ => None,
+        };
     }
     if world.component_id::<engine_runtime::ReflectionProbe>() == Some(component)
         && path == "manual"
@@ -571,7 +601,14 @@ fn numeric_choices(
 
 /// `u32` fields edited as a checkbox in the inspector.
 fn is_numeric_bool(world: &World, component: ComponentId, path: &str) -> bool {
-    world.component_id::<engine_app::Sprite>() == Some(component) && path == "unlit"
+    if world.component_id::<engine_app::Sprite>() == Some(component) && path == "unlit" {
+        return true;
+    }
+    world.component_id::<engine_runtime::Camera>() == Some(component)
+        && matches!(
+            path,
+            "auto_exposure" | "cinematic" | "active" | "post_effects"
+        )
 }
 
 /// `Joint.min_limit` / `max_limit` are stored in radians when `JointKind::Hinge` and shown
@@ -683,10 +720,33 @@ unsafe fn field_visible(
                 engine_app::OccluderShape2d::Polygon => path != "half_extents",
             };
         }
-        if world.component_id::<engine_runtime::Camera>() == Some(component)
-            && path == "light_path_2d"
-        {
-            return (&*base.cast::<engine_runtime::Camera>()).is_orthographic();
+        if world.component_id::<engine_runtime::Camera>() == Some(component) {
+            let cam = &*base.cast::<engine_runtime::Camera>();
+            return match path {
+                "fov_y" => !cam.is_orthographic(),
+                "height" | "reference" | "post_effects" | "light_path_2d" => cam.is_orthographic(),
+                "shutter" => !cam.is_orthographic() && cam.is_cinematic(),
+                "antialiasing" | "cut_generation" => false,
+                _ => true,
+            };
+        }
+        if world.component_id::<engine_runtime::PostProcess>() == Some(component) {
+            let post = &*base.cast::<engine_runtime::PostProcess>();
+            if let Some(sub) = path.strip_prefix("bloom.") {
+                return sub == "mode" || post.bloom.mode == engine_runtime::PostOverride::Override;
+            }
+            if let Some(sub) = path.strip_prefix("auto_exposure.") {
+                return sub == "mode"
+                    || post.auto_exposure.mode == engine_runtime::AutoExposureOverride::Override;
+            }
+            if let Some(sub) = path.strip_prefix("grading.") {
+                return sub == "mode"
+                    || post.grading.mode == engine_runtime::PostOverride::Override;
+            }
+            if let Some(sub) = path.strip_prefix("depth_of_field.") {
+                return sub == "mode"
+                    || post.depth_of_field.mode == engine_runtime::PostOverride::Override;
+            }
         }
         true
     }
@@ -1683,5 +1743,112 @@ mod tests {
             Kind::Numbers { degrees: false, .. }
         ));
         assert_eq!(inspector.values(&pris_max).next(), Some("2.5"));
+    }
+
+    #[test]
+    fn camera_and_post_process_inspector_visibility_and_degrees() {
+        use engine_runtime::{
+            AutoExposureOverride, Camera, PostAutoExposure, PostBloom, PostDof, PostGrading,
+            PostOverride, PostProcess,
+        };
+
+        let mut world = World::new();
+        let paths = AssetPaths::new();
+        let mut defaults = Defaults::default();
+        let mut inspector = Inspector::new();
+        let field_names = |ins: &Inspector, title: &str| -> Vec<String> {
+            let s = ins.sections().iter().find(|s| s.title == title).unwrap();
+            ins.properties()[s.properties.clone()]
+                .iter()
+                .map(|p| ins.name(p).to_owned())
+                .collect()
+        };
+
+        // Perspective gameplay camera: fov_y shown in degrees, shutter hidden (ADR 0067),
+        // antialiasing and cut_generation hidden, ortho fields hidden.
+        let cam = world.spawn((Camera::perspective(60f32.to_radians(), 0.1, 500.0),));
+        inspector.build(&world, cam, &paths, &mut defaults, None);
+        let names = field_names(&inspector, "Camera");
+        assert!(names.iter().any(|f| f == "fov_y"), "{names:?}");
+        assert!(
+            !names.iter().any(|f| f == "shutter"),
+            "shutter hidden when cinematic == 0: {names:?}"
+        );
+        assert!(!names.iter().any(|f| f == "antialiasing"), "{names:?}");
+        assert!(!names.iter().any(|f| f == "cut_generation"), "{names:?}");
+        assert!(!names.iter().any(|f| f == "height"), "{names:?}");
+
+        let fov_p = *inspector
+            .properties()
+            .iter()
+            .find(|p| inspector.name(p) == "fov_y")
+            .unwrap();
+        assert_eq!(inspector.values(&fov_p).next(), Some("60"));
+
+        // Turning cinematic on reveals shutter.
+        world.get_mut::<Camera>(cam).unwrap().cinematic = 1;
+        inspector.build(&world, cam, &paths, &mut defaults, None);
+        let names = field_names(&inspector, "Camera");
+        assert!(
+            names.iter().any(|f| f == "shutter"),
+            "shutter shown when cinematic != 0: {names:?}"
+        );
+
+        // PostProcess: default Inherit hides sub-fields; Override reveals only that section's sub-fields.
+        let post = world.spawn((PostProcess::default(),));
+        inspector.build(&world, post, &paths, &mut defaults, None);
+        assert_eq!(
+            field_names(&inspector, "PostProcess"),
+            [
+                "tone_curve",
+                "bloom.mode",
+                "auto_exposure.mode",
+                "grading.mode",
+                "depth_of_field.mode",
+            ]
+        );
+
+        world.insert(
+            post,
+            PostProcess {
+                bloom: PostBloom {
+                    mode: PostOverride::Override,
+                    ..PostBloom::default()
+                },
+                auto_exposure: PostAutoExposure {
+                    mode: AutoExposureOverride::Override,
+                    ..PostAutoExposure::default()
+                },
+                grading: PostGrading {
+                    mode: PostOverride::Disabled,
+                    ..PostGrading::default()
+                },
+                depth_of_field: PostDof {
+                    mode: PostOverride::Override,
+                    ..PostDof::default()
+                },
+                ..PostProcess::default()
+            },
+        );
+        inspector.build(&world, post, &paths, &mut defaults, None);
+        let post_names = field_names(&inspector, "PostProcess");
+        assert!(
+            post_names.iter().any(|f| f == "bloom.intensity"),
+            "{post_names:?}"
+        );
+        assert!(
+            post_names.iter().any(|f| f == "auto_exposure.speed_up"),
+            "{post_names:?}"
+        );
+        assert!(
+            post_names
+                .iter()
+                .any(|f| f == "depth_of_field.focus_distance"),
+            "{post_names:?}"
+        );
+        assert!(
+            !post_names.iter().any(|f| f == "grading.temperature"),
+            "Disabled grading must keep sub-fields hidden: {post_names:?}"
+        );
     }
 }

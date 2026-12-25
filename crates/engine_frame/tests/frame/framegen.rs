@@ -103,7 +103,7 @@ fn generated_frames_get_the_ui_drawn_with_their_own_camera() {
     let targets = bed.generation_targets();
     let settings = ViewSettings {
         antialiasing: Antialiasing::TAAU,
-        bloom: false,
+        bloom: None,
         frame_generation: FrameGeneration::Fsr,
         ..ViewSettings::default()
     };

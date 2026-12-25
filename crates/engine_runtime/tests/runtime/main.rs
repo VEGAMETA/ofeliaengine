@@ -3,3 +3,4 @@
 
 mod camera;
 mod extract;
+mod post_process;

@@ -320,6 +320,235 @@ impl Bed {
         (prepared, pixels)
     }
 
+    /// Prepares and renders two independent views into two separate output textures within
+    /// the SAME render graph frame through the shared [`FrameRenderer`], returning both
+    /// RGBA8 images (each `view_size.0 × view_size.1`). Requires `view_size.0 * view_size.1 * 2 <= size.0 * size.1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_two(
+        &mut self,
+        view_size: (u32, u32),
+        view_a: &mut View,
+        settings_a: &ViewSettings,
+        view_b: &mut View,
+        settings_b: &ViewSettings,
+        draws: &[DrawItem],
+        camera: &ViewCamera,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let one_bytes = u64::from(view_size.0 * view_size.1 * 4);
+        assert!(
+            one_bytes * 2 <= u64::from(self.size.0 * self.size.1 * 4),
+            "Bed readback buffer too small for two {view_size:?} views"
+        );
+        self.frame_number += 1;
+        let frame_number = self.frame_number;
+        let _ = self
+            .frame
+            .prepare(
+                view_a,
+                settings_a,
+                view_size,
+                PrepareContext {
+                    device: &self.device,
+                    allocator: &mut self.allocator,
+                    bindless: &self.bindless,
+                    materials: &mut self.materials,
+                    frame_number,
+                    skinning: None,
+                },
+            )
+            .unwrap();
+        let _ = self
+            .frame
+            .prepare(
+                view_b,
+                settings_b,
+                view_size,
+                PrepareContext {
+                    device: &self.device,
+                    allocator: &mut self.allocator,
+                    bindless: &self.bindless,
+                    materials: &mut self.materials,
+                    frame_number,
+                    skinning: None,
+                },
+            )
+            .unwrap();
+        let d = self.device.raw().clone();
+        let cmd = self.cmd;
+        // SAFETY: the previous frame finished (waited below).
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .unwrap();
+        }
+        self.ring.begin_slot(0);
+        let readback = self.readback;
+        let (vw, vh) = view_size;
+        {
+            // SAFETY: nothing is in flight.
+            let mut fg = unsafe { self.graph.begin_slot(0, cmd) };
+            self.textures
+                .begin_frame(&mut fg, &mut self.allocator, &self.bindless, frame_number)
+                .unwrap();
+            let mats = self
+                .materials
+                .begin_frame(
+                    &mut fg,
+                    &self.device,
+                    &mut self.allocator,
+                    &self.textures,
+                    frame_number,
+                )
+                .unwrap();
+            let geo = self
+                .geometry
+                .begin_frame(&mut fg, &self.device, &mut self.allocator, frame_number)
+                .unwrap();
+            let fmt_a = settings_a.target_format.unwrap_or(OUTPUT);
+            let fmt_b = settings_b.target_format.unwrap_or(OUTPUT);
+            let out_a = fg.create_texture("out_a", TextureDesc::new_2d(fmt_a, vw, vh));
+            let out_b = fg.create_texture("out_b", TextureDesc::new_2d(fmt_b, vw, vh));
+            let scene = SceneInput {
+                geometry: &geo,
+                materials: &mats,
+                draws: SceneDraws::List(draws),
+                skinning: None,
+                light: DirectionalLight {
+                    direction: Vec3::new(-0.3, -1.0, -0.2),
+                    color: Vec3::splat(2.0),
+                    ambient: Vec3::splat(0.3),
+                },
+                lights: &[],
+                decals: &[],
+                environment: None,
+                reflection_probes: None,
+                gi: None,
+            };
+            self.frame
+                .add_view_with(
+                    &mut fg,
+                    &mut FrameContext {
+                        device: &self.device,
+                        allocator: &mut self.allocator,
+                        bindless: &self.bindless,
+                        ring: &mut self.ring,
+                        frame_number,
+                        dt: 1.0 / 60.0,
+                    },
+                    view_a,
+                    &scene,
+                    camera,
+                    ViewTarget {
+                        texture: out_a,
+                        rect: None,
+                        load: LoadOp::DontCare,
+                    },
+                    |_, _| {},
+                )
+                .unwrap();
+            self.frame
+                .add_view_with(
+                    &mut fg,
+                    &mut FrameContext {
+                        device: &self.device,
+                        allocator: &mut self.allocator,
+                        bindless: &self.bindless,
+                        ring: &mut self.ring,
+                        frame_number,
+                        dt: 1.0 / 60.0,
+                    },
+                    view_b,
+                    &scene,
+                    camera,
+                    ViewTarget {
+                        texture: out_b,
+                        rect: None,
+                        load: LoadOp::DontCare,
+                    },
+                    |_, _| {},
+                )
+                .unwrap();
+            let buffer = fg.import_buffer(
+                "readback_two",
+                ImportedBuffer {
+                    buffer: readback,
+                    size: one_bytes * 2,
+                    address: 0,
+                    initial: BufferState::idle(),
+                    final_state: Some(BufferState::host_read()),
+                },
+            );
+            fg.add_pass("read back two")
+                .read(out_a, Access::TransferRead)
+                .read(out_b, Access::TransferRead)
+                .write(buffer, Access::TransferWrite)
+                .execute(move |ctx| {
+                    let region_a = vk::BufferImageCopy {
+                        buffer_offset: 0,
+                        image_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                        image_extent: vk::Extent3D {
+                            width: vw,
+                            height: vh,
+                            depth: 1,
+                        },
+                        ..Default::default()
+                    };
+                    let region_b = vk::BufferImageCopy {
+                        buffer_offset: one_bytes,
+                        ..region_a
+                    };
+                    // SAFETY: recording; layouts arranged by the graph.
+                    unsafe {
+                        ctx.device.cmd_copy_image_to_buffer(
+                            ctx.cmd,
+                            ctx.image(out_a),
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            ctx.buffer(buffer),
+                            &[region_a],
+                        );
+                        ctx.device.cmd_copy_image_to_buffer(
+                            ctx.cmd,
+                            ctx.image(out_b),
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            ctx.buffer(buffer),
+                            &[region_b],
+                        );
+                    }
+                });
+            fg.execute_with_bindless(&mut self.allocator, Some(&self.bindless))
+                .unwrap();
+        }
+        // SAFETY: as above.
+        unsafe {
+            d.end_command_buffer(cmd).unwrap();
+            let infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            d.queue_submit2(
+                self.device.graphics.raw,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&infos)],
+                vk::Fence::null(),
+            )
+            .unwrap();
+            self.device.wait_idle().unwrap();
+        }
+        let ptr = self.readback_memory.as_ref().unwrap().mapped_ptr().unwrap();
+        // SAFETY: the GPU is idle; the mapping covers both images.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), (one_bytes * 2) as usize) };
+        (
+            bytes[..one_bytes as usize].to_vec(),
+            bytes[one_bytes as usize..].to_vec(),
+        )
+    }
+
     /// Frame generation's images, as a paced presenter's (ADR 0091): the real frame and the
     /// generated one, the output's size and format, and a read back of both.
     pub fn generation_targets(&mut self) -> GenerationTargets {

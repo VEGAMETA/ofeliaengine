@@ -3,9 +3,12 @@
 //! orthographic camera's view is a 2D view (ADR 0125): the frame renderer draws the 2D
 //! world in it, its colours as painted unless the camera asks for the post chain.
 
+use crate::activity::Inactive;
+use crate::post_process::{PostProcess, PostViewportOverrides, ResolvedPost};
 use engine_core::math::Quat;
 use engine_ecs::{
-    Entity, GlobalTransform, Parent, QueryState, Transform, World, bytemuck, reflect_component,
+    Entity, GlobalTransform, Parent, QueryState, Transform, Without, World, bytemuck,
+    reflect_component,
 };
 use engine_frame::{
     Antialiasing, Exposure, Msaa, PostAntialiasing, Quality, SmaaQuality, Upscale, UpscalerKind,
@@ -15,7 +18,6 @@ use engine_reflect::Reflect;
 use engine_render::grading::ColorGrading;
 use engine_render::motion_blur::MotionBlurSettings;
 use engine_render::post::ToneCurve;
-use engine_render::postfx::ExposureSettings;
 
 /// A camera that renders: its projection, exposure and antialiasing. Put it on an entity
 /// with a [`Transform`] (it looks down its −Z axis, +Y up). The active camera with the
@@ -31,14 +33,18 @@ use engine_render::postfx::ExposureSettings;
 #[derive(Debug, Clone, Copy, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable, Reflect)]
 #[repr(C)]
 pub struct Camera {
-    /// Vertical field of view, radians.
+    /// Vertical field of view, radians (shown in degrees in the editor).
+    #[reflect(hint = "degrees", step = 0.017_453_3)]
     pub fov_y: f32,
-    /// Near plane distance.
+    /// Near plane distance (meters).
+    #[reflect(step = 0.05)]
     pub near: f32,
-    /// Far plane distance.
+    /// Far plane distance (meters).
+    #[reflect(step = 1.0)]
     pub far: f32,
-    /// The exposure: a linear multiplier, or with `auto_exposure` a compensation in EV
-    /// (+1 twice as bright).
+    /// The exposure: a linear multiplier (neutral 1.0), or with `auto_exposure` a
+    /// compensation in EV (neutral 0.0, +1 twice as bright).
+    #[reflect(step = 0.05)]
     pub exposure: f32,
     /// Nonzero: the exposure adapts to the image (ADR 0047).
     pub auto_exposure: u32,
@@ -58,9 +64,11 @@ pub struct Camera {
     pub active: u32,
     /// Cut generation: [`Self::cut`] bumps it, and the next frame drops the view's
     /// history (teleports, edits of the camera that are not motion).
+    #[reflect(hidden)]
     pub cut_generation: u32,
     /// A cinematic camera's motion blur (ADR 0096): the share of the frame its shutter is
     /// open (0.5: film's 180°); 0 none. A gameplay camera has none, whatever this holds.
+    #[reflect(step = 0.05)]
     pub shutter: f32,
     /// The projection (ADR 0125): [`Self::PERSPECTIVE`] (0, through `fov_y`) or
     /// [`Self::ORTHOGRAPHIC`] (1, through `height`): a 2D view.
@@ -170,9 +178,19 @@ impl Camera {
 
     /// This camera with `antialiasing` at `quality`.
     pub fn with_antialiasing(mut self, antialiasing: Antialiasing, quality: Quality) -> Self {
-        self.antialiasing = encode_antialiasing(antialiasing);
-        self.quality = Quality::ALL.iter().position(|&q| q == quality).unwrap_or(0) as u32;
+        self.set_antialiasing(antialiasing);
+        self.set_quality(quality);
         self
+    }
+
+    /// Sets the packed [`Self::antialiasing`] bitfield.
+    pub fn set_antialiasing(&mut self, antialiasing: Antialiasing) {
+        self.antialiasing = encode_antialiasing(antialiasing);
+    }
+
+    /// Sets [`Self::quality`] from a [`Quality`] value.
+    pub fn set_quality(&mut self, quality: Quality) {
+        self.quality = Quality::ALL.iter().position(|&q| q == quality).unwrap_or(0) as u32;
     }
 
     /// The antialiasing (an unknown upscale reads as TAAU, unknown parts as off).
@@ -279,6 +297,10 @@ pub struct MainCamera {
     pub settings: ViewSettings,
     /// Its [`Camera::light_path_2d`] (`LIGHT_PATH_DIRECT` or `LIGHT_PATH_TEXTURE`).
     pub light_path_2d: u32,
+    /// Active global [`PostProcess`] entity chosen for this frame (lowest index on ties).
+    pub global_post_process: Option<Entity>,
+    /// Number of active global [`PostProcess`] entities in the world (for duplicate warnings).
+    pub global_post_process_count: u32,
 }
 
 type Cameras = QueryState<(
@@ -287,6 +309,9 @@ type Cameras = QueryState<(
     &'static Transform,
     Option<&'static Parent>,
 )>;
+
+type GlobalPosts =
+    QueryState<(Entity, &'static PostProcess, Option<&'static Inactive>), Without<Camera>>;
 
 /// Finds the main camera of a world every frame and turns it into what the frame
 /// renderer takes (ADR 0072). Keep one per rendered view next to its `engine_frame::View`.
@@ -304,6 +329,7 @@ type Cameras = QueryState<(
 /// ```
 pub struct CameraView {
     cameras: Cameras,
+    global_posts: GlobalPosts,
     /// The other settings (bloom, tone curve, occlusion culling, ...).
     base: ViewSettings,
     /// The camera rendered last, and its cut generation.
@@ -324,6 +350,7 @@ impl CameraView {
     pub fn new(world: &mut World, base: ViewSettings) -> Self {
         Self {
             cameras: QueryState::new(world),
+            global_posts: QueryState::new(world),
             base,
             current: None,
         }
@@ -334,11 +361,27 @@ impl CameraView {
         &mut self.base
     }
 
+    /// The settings cameras do not carry (read-only).
+    pub fn base(&self) -> &ViewSettings {
+        &self.base
+    }
+
     /// The main camera as it is now: the active [`Camera`] with the highest priority (the
     /// lowest entity index among equals), at its `Transform` (under its parent's
-    /// `GlobalTransform` when it has a parent). A different camera than last time, or a
-    /// bumped cut generation, is a cut. `None` without an active camera.
+    /// `GlobalTransform` when it has a parent), with scene and per-camera [`PostProcess`]
+    /// resolved. A different camera than last time, or a bumped cut generation, is a cut.
+    /// `None` without an active camera.
     pub fn resolve(&mut self, world: &World) -> Option<MainCamera> {
+        self.resolve_with_overrides(world, PostViewportOverrides::default())
+    }
+
+    /// Like [`Self::resolve`], applying editor-only [`PostViewportOverrides`] at the end
+    /// of the post-processing inheritance chain without mutating scene components.
+    pub fn resolve_with_overrides(
+        &mut self,
+        world: &World,
+        overrides: PostViewportOverrides,
+    ) -> Option<MainCamera> {
         engine_profiler::zone!("runtime::CameraView::resolve");
         let mut best: Option<(Entity, Camera, Transform, Option<Entity>)> = None;
         self.cameras
@@ -371,30 +414,69 @@ impl CameraView {
             ViewCamera::from_rigid(rotation, position, camera.fov_y, camera.near, camera.far)
         };
         view.cut = cut;
+
+        // Deterministic global PostProcess lookup (active entities without Camera, lowest index wins).
+        let mut global_post: Option<(Entity, PostProcess)> = None;
+        let mut global_post_count = 0u32;
+        self.global_posts
+            .for_each_readonly(world, |(post_entity, post, inactive)| {
+                if inactive.is_some() {
+                    return;
+                }
+                global_post_count = global_post_count.saturating_add(1);
+                let better = global_post
+                    .as_ref()
+                    .is_none_or(|(e, _)| post_entity.index() < e.index());
+                if better {
+                    global_post = Some((post_entity, *post));
+                }
+            });
+
+        // Inheritance chain:
+        // Engine/Project defaults -> Global PostProcess -> [future volumes] -> Camera PostProcess
+        // -> Editor viewport overrides -> Resolved ViewSettings.
+        let mut resolved = ResolvedPost::from_base(&self.base);
+        if overrides.post_processing_enabled {
+            if let Some((_, global)) = &global_post {
+                resolved.apply(global);
+            }
+            if let Some(camera_post) = world.get::<PostProcess>(entity) {
+                resolved.apply(camera_post);
+            }
+        } else {
+            resolved.bloom = None;
+            resolved.grading = ColorGrading::default();
+            resolved.depth_of_field = None;
+        }
         let exposure = if camera.auto_exposure != 0 {
-            Exposure::Auto(ExposureSettings {
-                compensation: camera.exposure,
-                ..ExposureSettings::default()
-            })
+            Exposure::Auto(resolved.auto_exposure.to_settings(camera.exposure))
         } else {
             Exposure::Fixed(camera.exposure)
         };
-        let settings = ViewSettings {
+        let mut settings = ViewSettings {
             antialiasing: camera.antialiasing(),
             quality: camera.quality(),
             exposure,
+            curve: resolved.curve,
+            bloom: resolved.bloom,
+            grading: resolved.grading,
+            depth_of_field: resolved.depth_of_field,
             kind: camera.view_kind(),
             ..self.base
         };
+        if camera.is_orthographic() {
+            settings = settings_2d(&camera, settings);
+        }
+        if let Some(color_vision) = overrides.color_vision {
+            settings.color_vision = color_vision;
+        }
         Some(MainCamera {
             entity,
             camera: view,
-            settings: if camera.is_orthographic() {
-                settings_2d(&camera, settings)
-            } else {
-                settings
-            },
+            settings,
             light_path_2d: camera.light_path_2d,
+            global_post_process: global_post.map(|(e, _)| e),
+            global_post_process_count: global_post_count,
         })
     }
 }
@@ -420,12 +502,13 @@ fn settings_2d(camera: &Camera, settings: ViewSettings) -> ViewSettings {
         } else {
             settings.curve
         },
-        bloom: settings.bloom && !neutral,
+        bloom: settings.bloom.filter(|_| !neutral),
         grading: if neutral {
             ColorGrading::default()
         } else {
             settings.grading
         },
+        depth_of_field: settings.depth_of_field.filter(|_| !neutral),
         ..settings
     }
 }

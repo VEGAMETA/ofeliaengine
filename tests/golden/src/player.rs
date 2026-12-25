@@ -287,7 +287,7 @@ fn render_pack(shot: &Shot, options: RenderOptions, pack: &Path) -> Result<Rende
         base.color_vision = shot.color_vision;
         base.depth_of_field = shot.depth_of_field;
         base.kind = shot.kind;
-        base.bloom = shot.bloom;
+        base.bloom = shot.bloom.then(engine_frame::BloomSettings::default);
         base.clear = Some([0.02, 0.02, 0.05, 1.0]);
     }
 

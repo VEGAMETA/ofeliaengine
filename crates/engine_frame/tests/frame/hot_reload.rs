@@ -94,7 +94,7 @@ fn a_material_type_reloads_when_its_module_changes() {
     let eye = camera(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, -3.0), false);
     let settings = ViewSettings {
         antialiasing: Antialiasing::OFF,
-        bloom: false,
+        bloom: None,
         ..ViewSettings::default()
     };
     let mut view = View::new(&bed.device, 16);
@@ -232,7 +232,7 @@ fn a_type_broken_from_the_start_is_reflected_again_when_fixed() {
     });
     let settings = ViewSettings {
         antialiasing: Antialiasing::OFF,
-        bloom: false,
+        bloom: None,
         ..ViewSettings::default()
     };
     let eye = camera(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, -3.0), false);
@@ -358,7 +358,7 @@ fn a_material_file_reloads_when_it_changes() {
     let eye = camera(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, -3.0), false);
     let settings = ViewSettings {
         antialiasing: Antialiasing::OFF,
-        bloom: false,
+        bloom: None,
         ..ViewSettings::default()
     };
     let mut view = View::new(&bed.device, 16);

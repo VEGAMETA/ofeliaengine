@@ -153,15 +153,28 @@ impl Bloom {
         self.settings.get()
     }
 
-    /// Declares the bloom of `hdr`. The frame must execute with `bindless`.
+    /// Declares the bloom of `hdr` using this renderer's stored settings. The frame must
+    /// execute with `bindless`.
     pub fn add_passes<'g>(
         &'g self,
         fg: &mut FrameGraph<'g>,
         bindless: &'g Bindless,
         hdr: Texture,
     ) -> BloomOutput {
+        self.add_passes_with(fg, bindless, hdr, self.settings.get())
+    }
+
+    /// Declares the bloom of `hdr` using explicit per-view `settings` (ADR 0047, E14.5),
+    /// without mutating shared renderer state between views. The frame must execute with
+    /// `bindless`.
+    pub fn add_passes_with<'g>(
+        &'g self,
+        fg: &mut FrameGraph<'g>,
+        bindless: &'g Bindless,
+        hdr: Texture,
+        settings: BloomSettings,
+    ) -> BloomOutput {
         engine_profiler::zone!("render::Bloom::add_passes");
-        let settings = self.settings.get();
         let shared = self.shared.get();
         let desc = fg.texture_desc(hdr);
         let sampler = Bindless::sampler(SamplerKind::LinearClamp);

@@ -144,7 +144,7 @@ fn the_camera_carries_its_settings() {
         },
     ));
     let base = ViewSettings {
-        bloom: false,
+        bloom: None,
         ..ViewSettings::default()
     };
     let mut cameras = CameraView::new(&mut world, base);
@@ -155,7 +155,7 @@ fn the_camera_carries_its_settings() {
         main.settings.kind,
         ViewKind::Cinematic { motion_blur: Some(m) } if m.shutter == 0.5
     ));
-    assert!(!main.settings.bloom, "the base settings are kept");
+    assert!(main.settings.bloom.is_none(), "the base settings are kept");
     assert!(matches!(main.settings.exposure, Exposure::Auto(s) if s.compensation == 1.5));
     assert_eq!(
         (main.camera.fov_y, main.camera.near, main.camera.far),
@@ -175,7 +175,7 @@ fn an_orthographic_camera_is_a_neutral_2d_view() {
         Camera::pixel_art([320, 180], 16.0),
     ));
     let base = ViewSettings {
-        bloom: true,
+        bloom: Some(engine_frame::BloomSettings::default()),
         curve: ToneCurve::Agx,
         ..ViewSettings::default()
     };
@@ -191,13 +191,13 @@ fn an_orthographic_camera_is_a_neutral_2d_view() {
     assert_eq!(main.settings.antialiasing.upscale, Upscale::Integer);
     assert!(!main.settings.antialiasing.is_temporal());
     assert_eq!(main.settings.curve, ToneCurve::None);
-    assert!(!main.settings.bloom && main.settings.grading.is_neutral());
+    assert!(main.settings.bloom.is_none() && main.settings.grading.is_neutral());
     assert_eq!(main.settings.exposure, Exposure::Fixed(1.0));
     // Asked for, the player's post chain: glows.
     world.get_mut::<Camera>(camera).unwrap().post_effects = 1;
     let main = cameras.resolve(&world).unwrap();
     assert_eq!(main.settings.curve, ToneCurve::Agx);
-    assert!(main.settings.bloom);
+    assert!(main.settings.bloom.is_some());
     // Without a reference: the output's size, its antialiasing (none).
     *world.get_mut::<Camera>(camera).unwrap() = Camera::orthographic(10.0);
     let main = cameras.resolve(&world).unwrap();
