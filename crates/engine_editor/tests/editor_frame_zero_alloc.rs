@@ -191,6 +191,67 @@ fn the_editors_frames_do_not_allocate() {
     assert_eq!(game.selection(), [crate_3], "still selected");
     let base = ALLOCATIONS.load(Ordering::Relaxed);
     println!("{base} allocations in 240 frames of the editor");
+    // A selected 3D Hinge joint with limits: gizmo, Anchor A/B handles, filtered inspector.
+    let other = engine_scene::find_named(player.world_mut(), "Crate 1").unwrap();
+    let joint_entity = player.world_mut().spawn((
+        SceneId::new(),
+        Name::new("DoorHinge"),
+        Transform::from_xyz(2.0, 0.0, 0.0),
+        engine_app::Joint {
+            kind: engine_app::JointKind::Hinge,
+            body_a: crate_3,
+            target: engine_app::JointTarget::Body,
+            body_b: other,
+            limits_enabled: true,
+            min_limit: -core::f32::consts::FRAC_PI_4,
+            max_limit: core::f32::consts::FRAC_PI_2,
+            ..engine_app::Joint::default()
+        },
+    ));
+    game.select(Some(joint_entity));
+    for n in 0..240 {
+        if n == 120 {
+            COUNTING.with(|c| c.set(true));
+        }
+        frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    let after_joint = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 frames with a selected 3D Joint",
+        after_joint - base
+    );
+    // A selected 2D Revolute joint with limits: 2D gizmo, Anchor A/B handles, filtered inspector.
+    let joint2d_entity = player.world_mut().spawn((
+        SceneId::new(),
+        Name::new("Hinge2D"),
+        Transform::from_xyz(2.0, 0.0, 0.0),
+        engine_app::Joint2d {
+            kind: engine_app::JointKind2d::Revolute,
+            body_a: crate_3,
+            target: engine_app::JointTarget::Body,
+            body_b: other,
+            limits_enabled: true,
+            min_limit: -core::f32::consts::FRAC_PI_4,
+            max_limit: core::f32::consts::FRAC_PI_2,
+            ..engine_app::Joint2d::default()
+        },
+    ));
+    game.select(Some(joint2d_entity));
+    for n in 0..240 {
+        if n == 120 {
+            COUNTING.with(|c| c.set(true));
+        }
+        frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    let after_joint2d = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 frames with a selected 2D Joint2d",
+        after_joint2d - after_joint
+    );
+    // Deselect back to crate_3 for the 2D collider tool checks.
+    game.select(Some(crate_3));
     // The selected polygon in point editing and a capsule in the full overlay.
     use engine_app::{Collider2d, ColliderShape2d};
     use engine_core::math::Vec2;
@@ -202,7 +263,6 @@ fn the_editors_frames_do_not_allocate() {
             ..Default::default()
         },
     );
-    let other = engine_scene::find_named(player.world_mut(), "Crate 1").unwrap();
     player.world_mut().insert(
         other,
         Collider2d {
@@ -224,7 +284,7 @@ fn the_editors_frames_do_not_allocate() {
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     println!(
         "{} allocations in 120 frames with 2D collider tools",
-        allocations - base
+        allocations - after_joint2d
     );
     player.world_mut().insert(
         crate_3,
@@ -254,6 +314,63 @@ fn the_editors_frames_do_not_allocate() {
         "{} allocations in 120 frames with the trace preview",
         allocations - previous
     );
+    // Selected ReflectionProbe and GiVolume with overlays, handles, and live Lighting Status.
+    assert!(game.run_command(player.world_mut(), "view.2d"));
+    let gi_entity = player.world_mut().spawn((
+        SceneId::new(),
+        Name::new("GI Volume"),
+        Transform::from_xyz(0.0, 1.5, 0.0),
+        engine_runtime::GiVolume::new(Vec3::new(4.0, 2.0, 4.0), 2.0),
+    ));
+    let probe_entity = player.world_mut().spawn((
+        SceneId::new(),
+        Name::new("Reflection Probe"),
+        Transform::from_xyz(0.0, 1.5, 0.0),
+        engine_runtime::ReflectionProbe::new(Vec3::new(3.0, 2.0, 3.0)),
+    ));
+    assert!(game.run_command(player.world_mut(), "view.gi_probes"));
+    for &(entity, label) in [(gi_entity, "GI Volume"), (probe_entity, "Reflection Probe")].iter() {
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        game.select(Some(entity));
+        for n in 0..240 {
+            if n == 120 {
+                COUNTING.with(|c| c.set(true));
+            }
+            frame(n, &mut player, &mut game, &mut overlay);
+        }
+        COUNTING.with(|c| c.set(false));
+        let prev = ALLOCATIONS.load(Ordering::Relaxed);
+        println!(
+            "{} allocations in 120 frames with selected {label}",
+            prev - before
+        );
+    }
+    // GPU lighting diagnostic modes (Indirect GI, Reflections, Probe Status) must also stay
+    // allocation-free in steady state.
+    for &(cmd, label) in [
+        ("view.indirect_gi", "Indirect GI"),
+        ("view.reflections", "Reflections"),
+        ("view.probe_status", "Probe Status"),
+    ]
+    .iter()
+    {
+        assert!(game.run_command(player.world_mut(), cmd));
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        for n in 0..160 {
+            if n == 40 {
+                COUNTING.with(|c| c.set(true));
+            }
+            frame(n, &mut player, &mut game, &mut overlay);
+        }
+        COUNTING.with(|c| c.set(false));
+        let after = ALLOCATIONS.load(Ordering::Relaxed);
+        println!(
+            "{} allocations in 120 frames in {label} debug mode",
+            after - before
+        );
+    }
+    assert!(game.run_command(player.world_mut(), "view.lit"));
+    let after_lighting = ALLOCATIONS.load(Ordering::Relaxed);
     // Drive real network ticks even on a fast GPU. Warm the history rings
     // and both movement directions before measuring the live counters.
     assert!(game.run_command(player.world_mut(), "multiplayer.toggle"));
@@ -265,7 +382,7 @@ fn the_editors_frames_do_not_allocate() {
         frame(n, &mut player, &mut game, &mut overlay);
     }
     COUNTING.with(|c| c.set(false));
-    let previous = allocations;
+    let previous = after_lighting;
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     println!(
         "{} allocations in 120 multiplayer frames",

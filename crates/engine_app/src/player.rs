@@ -103,6 +103,50 @@ impl SceneLighting {
     }
 }
 
+/// Live status of scene lighting: hardware ray query support, probe GI convergence and
+/// memory usage, and reflection probe slot occupancy (ADR 0073, ADR 0088).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LightingStatus {
+    /// Whether the active GPU supports Vulkan hardware ray queries (required for GI).
+    pub ray_queries: bool,
+    /// Whether probe GI is enabled (ray queries are supported and GI settings are active).
+    pub gi_enabled: bool,
+    /// Whether a probe GI volume is currently active in the scene.
+    pub gi_active: bool,
+    /// Probe grid dimensions along X, Y and Z (`[0, 0, 0]` when GI is inactive).
+    pub gi_grid_counts: [u32; 3],
+    /// Actual number of probes in the active GI volume (`0` when inactive).
+    pub gi_probe_count: u32,
+    /// Convergence updates completed since the GI volume was created or refreshed.
+    pub gi_updates_done: u32,
+    /// Total convergence updates required before steady-state ray-budgeted updates.
+    pub gi_updates_total: u32,
+    /// Whether the active GI volume has finished initial convergence.
+    pub gi_converged: bool,
+    /// Persistent GPU memory held by GI atlases, probe buffer, and acceleration structures
+    /// in bytes (`0` when GI is inactive).
+    pub gi_vram_bytes: u64,
+    /// Number of occupied reflection probe slots on the GPU.
+    pub reflection_probes: u32,
+    /// Maximum reflection probe slots configured (`0` when reflection probes are disabled).
+    pub reflection_probe_limit: u32,
+    /// Number of reflection probes awaiting capture or currently mid-capture.
+    pub reflection_pending: u32,
+    /// Number of `ReflectionProbe` entities waiting for a free slot because the limit is
+    /// reached.
+    pub reflection_waiting: u32,
+}
+
+impl LightingStatus {
+    /// Convergence progress of the active GI volume in `0.0..=1.0`.
+    pub fn gi_progress(&self) -> f32 {
+        if !self.gi_active || self.gi_updates_total == 0 {
+            return 0.0;
+        }
+        (self.gi_updates_done as f32 / self.gi_updates_total as f32).clamp(0.0, 1.0)
+    }
+}
+
 /// Peak luminance assumed for an HDR display that reports none: DisplayHDR 400, the
 /// lowest HDR certification.
 const FALLBACK_PEAK_NITS: f32 = 400.0;
@@ -582,6 +626,8 @@ pub struct Player {
     /// The `ReflectionProbe` entities, counted until the first makes the probe set; then
     /// their mirror in it.
     probe_entities: QueryState<&'static ReflectionProbe>,
+    /// Total `ReflectionProbe` entities seen in the last [`Self::sync_probes`].
+    probe_entity_count: u32,
     probe_extract: Option<ProbeExtract>,
     gi_extract: GiExtract,
     /// The volume's settings: `None` when it is off or the GPU has no ray queries.
@@ -590,6 +636,8 @@ pub struct Player {
     gi_remake: bool,
     /// The volume has converged since it was made: the probes were captured again.
     gi_converged: bool,
+    /// Per-viewport GPU lighting diagnostic mode for the main view (default: `Lit`).
+    lighting_debug: engine_render::lighting_debug::LightingDebugMode,
     /// The pack's textures hold their tails: from now on probes capture and the volume's
     /// rays trace the scene's materials (before, unloaded textures would read as white).
     scene_ready: bool,
@@ -1297,11 +1345,13 @@ impl Player {
             settings: settings.clone(),
             defaults,
             probe_entities,
+            probe_entity_count: 0,
             probe_extract: None,
             gi_extract,
             gi_settings,
             gi_remake: false,
             gi_converged: false,
+            lighting_debug: engine_render::lighting_debug::LightingDebugMode::Lit,
             scene_ready: false,
             scene_settled: false,
             present_format: present,
@@ -2880,6 +2930,123 @@ impl Player {
         }
     }
 
+    /// Requests a recapture of the reflection probe owned by `entity`.
+    ///
+    /// Returns `true` when `entity` currently holds an active [`ReflectionProbe`] slot
+    /// in the renderer, and `false` if `entity` was deleted, its slot index was reused,
+    /// it has no [`ReflectionProbe`] component, or it has not been placed into a slot.
+    pub fn refresh_reflection_probe(&mut self, entity: Entity) -> bool {
+        if self.runtime.world.get::<ReflectionProbe>(entity).is_none() {
+            return false;
+        }
+        let (Some(probes), Some(extract)) = (&self.probes, &self.probe_extract) else {
+            return false;
+        };
+        let Some(id) = extract.probe(entity) else {
+            return false;
+        };
+        probes.refresh(id);
+        true
+    }
+
+    /// Requests a recapture of every active reflection probe in the scene.
+    pub fn refresh_reflection_probes(&mut self) {
+        if let Some(probes) = &self.probes {
+            probes.refresh_all();
+        }
+    }
+
+    /// Restarts convergence of the active probe GI volume without recreating its GPU
+    /// resources, and resets the convergence flag so reflection probes recapture once GI
+    /// finishes converging again. Returns `false` when no GI volume is active.
+    pub fn refresh_gi(&mut self) -> bool {
+        let Some(gi) = &self.gi else {
+            return false;
+        };
+        gi.refresh();
+        self.gi_converged = false;
+        true
+    }
+
+    /// Sets the GPU lighting diagnostic mode for the main viewport (default:
+    /// [`engine_render::lighting_debug::LightingDebugMode::Lit`]).
+    pub fn set_lighting_debug(&mut self, mode: engine_render::lighting_debug::LightingDebugMode) {
+        self.lighting_debug = mode;
+    }
+
+    /// Current GPU lighting diagnostic mode of the main viewport.
+    pub fn lighting_debug(&self) -> engine_render::lighting_debug::LightingDebugMode {
+        self.lighting_debug
+    }
+
+    /// Live read-only lighting status (allocation-free): ray query capability, GI grid,
+    /// convergence and VRAM usage, and reflection probe slot occupancy.
+    pub fn lighting_status(&self) -> LightingStatus {
+        let ray_queries = self.device.ray_query().is_some();
+        let gi_enabled = self.gi_settings.is_some();
+        let (
+            gi_active,
+            gi_grid_counts,
+            gi_probe_count,
+            gi_updates_done,
+            gi_updates_total,
+            gi_converged,
+            gi_vram_bytes,
+        ) = match &self.gi {
+            Some(gi) => {
+                let grid = gi.grid();
+                let rays_bytes = self.gi_rays.as_ref().map_or(0, |r| {
+                    let s = r.stats();
+                    s.blas_bytes.saturating_add(s.tlas_bytes)
+                });
+                (
+                    true,
+                    grid.counts,
+                    grid.probe_count(),
+                    gi.updates_done(),
+                    gi.updates_total(),
+                    gi.is_converged(),
+                    gi.memory_bytes().saturating_add(rays_bytes),
+                )
+            }
+            None => (false, [0, 0, 0], 0, 0, 0, false, 0),
+        };
+        let reflection_probe_limit = self
+            .probes
+            .as_ref()
+            .map(|p| p.settings().capacity)
+            .or_else(|| {
+                self.settings
+                    .reflection_probes
+                    .map(|s| s.capacity.clamp(1, 256))
+            })
+            .unwrap_or(0);
+        let (reflection_probes, reflection_pending) = self.probes.as_ref().map_or((0, 0), |p| {
+            let (occupied, _, pending) = p.live_counts();
+            (occupied, pending)
+        });
+        let reflection_waiting = if self.probes.is_some() {
+            self.probe_entity_count.saturating_sub(reflection_probes)
+        } else {
+            0
+        };
+        LightingStatus {
+            ray_queries,
+            gi_enabled,
+            gi_active,
+            gi_grid_counts,
+            gi_probe_count,
+            gi_updates_done,
+            gi_updates_total,
+            gi_converged,
+            gi_vram_bytes,
+            reflection_probes,
+            reflection_probe_limit,
+            reflection_pending,
+            reflection_waiting,
+        }
+    }
+
     /// The pack's textures hold their tails: probes capture and the GI volume's rays trace
     /// the scene's materials from now on.
     pub fn scene_ready(&self) -> bool {
@@ -3972,6 +4139,9 @@ impl Player {
                         game_cell.borrow_mut().tick(world, dt);
                         if let Some(own) = own_physics.borrow_mut().as_mut() {
                             let t_p3d = Instant::now();
+                            if let Err(e) = own.sync_joints(world) {
+                                say_once(physics_error, &e.to_string());
+                            }
                             if let Err(e) = own.step(world, dt) {
                                 say_once(physics_error, &e.to_string());
                             }
@@ -4172,6 +4342,7 @@ impl Player {
         if self.dlss.is_some() {
             view_settings.frame_generation = FrameGeneration::Dlss;
         }
+        view_settings.lighting_debug = self.lighting_debug;
         marker(
             &mut self.latency,
             &self.swapchain,
@@ -4959,8 +5130,10 @@ impl Player {
     /// scene for its rays) is made with the world's `GiVolume`, made anew when its grid
     /// changes (the GPU waits for the frames that use the old one) and goes with it.
     fn sync_probes(&mut self) -> Result<(), AppError> {
+        let count = self.probe_entities.entity_count(&self.runtime.world);
+        self.probe_entity_count = count.min(u32::MAX as usize) as u32;
         if let Some(settings) = self.settings.reflection_probes {
-            if self.probes.is_none() && self.probe_entities.entity_count(&self.runtime.world) > 0 {
+            if self.probes.is_none() && count > 0 {
                 self.renderer
                     .forward_mut()
                     .set_reflections(&self.device, &self.bindless, true)
@@ -5495,6 +5668,14 @@ impl Player {
                 play_ms: self.saves.play_ms,
             },
         );
+        if game.physics().is_none()
+            && let Some(own) = self.own_physics.as_mut()
+        {
+            own.save(world, &mut image);
+        }
+        if let Some(p2d) = self.physics2d.as_ref() {
+            p2d.save(world, &mut image);
+        }
         game.before_save(world, &mut image);
         let header = engine_save::SaveHeader {
             slot: slot.to_owned(),
@@ -5563,6 +5744,16 @@ impl Player {
         // Scripts' timers set again, their `on_load` at the next tick (ADR 0114 §8).
         if let Some(scripts) = self.scripts.as_deref_mut() {
             scripts.after_load(world);
+        }
+        if game.physics().is_none()
+            && let Some(own) = self.own_physics.as_mut()
+            && let Err(e) = own.restore(world, &save)
+        {
+            say_once(&mut self.physics_error, &e.to_string());
+        }
+        crate::physics2d::prepare(&mut self.physics2d, world, self.runtime.clock.dt());
+        if let Some(p2d) = self.physics2d.as_mut() {
+            p2d.restore(world, &save);
         }
         game.after_load(world, &save, &report);
         Ok(report)

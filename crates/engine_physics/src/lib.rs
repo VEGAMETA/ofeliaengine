@@ -310,68 +310,275 @@ impl BodyDesc {
     }
 }
 
-/// A constraint between two bodies (`b` may be `None`: attached to the world). Anchors and
-/// axes are in world space at creation.
+/// Where a constraint's anchors and axes are expressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstraintSpace {
+    /// Anchors and axes are in world space at creation time; the backend converts them
+    /// into each body's local frame using the bodies' current poses.
+    #[default]
+    World,
+    /// Anchors and axes are in each body's local (shape-origin) space (or world space
+    /// when `b` is `None`). Backends subtract their own center-of-mass offset internally.
+    ///
+    /// Creation does not depend on the bodies' current poses, so restoring a constraint
+    /// while bodies are rotated or displaced preserves the exact zero-angle / zero-offset
+    /// reference frame.
+    Local,
+}
+
+/// Soft-limit spring settings (`frequency == 0.0` disables the spring for a hard limit).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SpringSettings {
+    /// Oscillation frequency in Hz (`0.0` = hard limit, must be `>= 0.0`).
+    pub frequency: f32,
+    /// Damping ratio (`0.0` = undamped, `1.0` = critically damped, must be `>= 0.0`).
+    pub damping: f32,
+}
+
+impl SpringSettings {
+    /// Hard limit (no spring).
+    pub const HARD: Self = Self {
+        frequency: 0.0,
+        damping: 0.0,
+    };
+
+    /// Soft limit with `frequency` (Hz) and `damping` ratio.
+    pub const fn new(frequency: f32, damping: f32) -> Self {
+        Self { frequency, damping }
+    }
+}
+
+/// Geometry, limits and spring settings of a [`ConstraintDesc`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ConstraintDesc {
-    /// Removes all relative motion.
+pub enum ConstraintKind {
+    /// Removes all relative motion (6 DOF locked).
     Fixed {
-        /// First body.
-        a: BodyId,
-        /// Second body, or the world.
-        b: Option<BodyId>,
-    },
-    /// Ball joint at `anchor`.
-    Point {
-        /// First body.
-        a: BodyId,
-        /// Second body, or the world.
-        b: Option<BodyId>,
-        /// Joint position.
-        anchor: Vec3,
-    },
-    /// Rotation about `axis` through `anchor`, optionally limited to `limits` radians.
-    Hinge {
-        /// First body.
-        a: BodyId,
-        /// Second body, or the world.
-        b: Option<BodyId>,
-        /// Joint position.
-        anchor: Vec3,
-        /// Rotation axis (unit).
-        axis: Vec3,
-        /// Minimum and maximum angle, if limited.
-        limits: Option<(f32, f32)>,
-    },
-    /// Keeps `anchor_a` and `anchor_b` between `min` and `max` apart (a rope when
-    /// `min = 0`, a rod when equal).
-    Distance {
-        /// First body.
-        a: BodyId,
-        /// Second body, or the world.
-        b: Option<BodyId>,
-        /// Point on `a`.
+        /// Attachment point on `a`. Ignored in [`ConstraintSpace::World`] when
+        /// `auto_detect` is `true`.
         anchor_a: Vec3,
-        /// Point on `b`.
+        /// Attachment point on `b` (or world space if `b` is `None`).
         anchor_b: Vec3,
-        /// Minimum distance.
-        min: f32,
-        /// Maximum distance.
-        max: f32,
+        /// Reference X axis on `a` (unit).
+        axis_x_a: Vec3,
+        /// Reference Y axis on `a` (unit, perpendicular to `axis_x_a`).
+        axis_y_a: Vec3,
+        /// Reference X axis on `b` (unit).
+        axis_x_b: Vec3,
+        /// Reference Y axis on `b` (unit, perpendicular to `axis_x_b`).
+        axis_y_b: Vec3,
+        /// In [`ConstraintSpace::World`], derive the anchor and relative orientation from
+        /// the bodies' current poses. Ignored in [`ConstraintSpace::Local`].
+        auto_detect: bool,
     },
-    /// Translation along `axis` only, optionally limited.
-    Slider {
-        /// First body.
-        a: BodyId,
-        /// Second body, or the world.
-        b: Option<BodyId>,
-        /// Joint position.
-        anchor: Vec3,
-        /// Slide axis (unit).
-        axis: Vec3,
-        /// Minimum and maximum offset, if limited.
+    /// Ball-and-socket joint (3 translational DOF locked, 3 rotational DOF free).
+    Point {
+        /// Attachment point on `a`.
+        anchor_a: Vec3,
+        /// Attachment point on `b` (or world space if `b` is `None`).
+        anchor_b: Vec3,
+    },
+    /// Revolute joint about a single axis (5 DOF locked, 1 rotational DOF free).
+    Hinge {
+        /// Attachment point on `a`.
+        anchor_a: Vec3,
+        /// Attachment point on `b` (or world space if `b` is `None`).
+        anchor_b: Vec3,
+        /// Rotation axis on `a` (unit).
+        axis_a: Vec3,
+        /// Zero-angle reference axis on `a` (unit, perpendicular to `axis_a`).
+        normal_a: Vec3,
+        /// Rotation axis on `b` (unit).
+        axis_b: Vec3,
+        /// Zero-angle reference axis on `b` (unit, perpendicular to `axis_b`).
+        normal_b: Vec3,
+        /// Minimum and maximum angle in radians (`min <= max`, within `[-PI, PI]`), if
+        /// limited.
         limits: Option<(f32, f32)>,
+        /// Soft-limit spring settings.
+        spring: SpringSettings,
     },
+    /// Keeps `anchor_a` and `anchor_b` between `min` and `max` metres apart (a rope when
+    /// `min = 0`, a rod when `min == max`). A negative `min` or `max` derives that bound
+    /// from the initial separation between the anchors.
+    Distance {
+        /// Attachment point on `a`.
+        anchor_a: Vec3,
+        /// Attachment point on `b` (or world space if `b` is `None`).
+        anchor_b: Vec3,
+        /// Minimum distance in metres (`< 0.0` = auto from initial separation).
+        min: f32,
+        /// Maximum distance in metres (`< 0.0` = auto from initial separation).
+        max: f32,
+        /// Soft-limit spring settings.
+        spring: SpringSettings,
+    },
+    /// Prismatic joint allowing translation along one axis only (5 DOF locked, 1
+    /// translational DOF free).
+    Slider {
+        /// Attachment point on `a`.
+        anchor_a: Vec3,
+        /// Attachment point on `b` (or world space if `b` is `None`).
+        anchor_b: Vec3,
+        /// Slide axis on `a` (unit).
+        axis_a: Vec3,
+        /// Reference normal on `a` (unit, perpendicular to `axis_a`).
+        normal_a: Vec3,
+        /// Slide axis on `b` (unit).
+        axis_b: Vec3,
+        /// Reference normal on `b` (unit, perpendicular to `axis_b`).
+        normal_b: Vec3,
+        /// Minimum and maximum offset along the slide axis in metres (`min <= max`), if
+        /// limited.
+        limits: Option<(f32, f32)>,
+        /// Soft-limit spring settings.
+        spring: SpringSettings,
+    },
+}
+
+/// A constraint between two bodies (`b` may be `None`: attached to the static world).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstraintDesc {
+    /// First body.
+    pub a: BodyId,
+    /// Second body, or the static world.
+    pub b: Option<BodyId>,
+    /// Whether `a` and `b` may still collide with each other (default `false`). Ignored
+    /// when `b` is `None`.
+    pub collide_connected: bool,
+    /// Coordinate space of the anchors and axes.
+    pub space: ConstraintSpace,
+    /// Kind-specific geometry, limits and spring settings.
+    pub kind: ConstraintKind,
+}
+
+impl ConstraintDesc {
+    /// A fixed constraint between `a` and `b` locking their current relative pose.
+    pub fn fixed_world(a: BodyId, b: Option<BodyId>) -> Self {
+        Self {
+            a,
+            b,
+            collide_connected: false,
+            space: ConstraintSpace::World,
+            kind: ConstraintKind::Fixed {
+                anchor_a: Vec3::ZERO,
+                anchor_b: Vec3::ZERO,
+                axis_x_a: Vec3::X,
+                axis_y_a: Vec3::Y,
+                axis_x_b: Vec3::X,
+                axis_y_b: Vec3::Y,
+                auto_detect: true,
+            },
+        }
+    }
+
+    /// A ball-and-socket constraint at world-space `anchor`.
+    pub fn point_world(a: BodyId, b: Option<BodyId>, anchor: Vec3) -> Self {
+        Self {
+            a,
+            b,
+            collide_connected: false,
+            space: ConstraintSpace::World,
+            kind: ConstraintKind::Point {
+                anchor_a: anchor,
+                anchor_b: anchor,
+            },
+        }
+    }
+
+    /// A hinge constraint at world-space `anchor` rotating around world-space `axis`.
+    pub fn hinge_world(
+        a: BodyId,
+        b: Option<BodyId>,
+        anchor: Vec3,
+        axis: Vec3,
+        limits: Option<(f32, f32)>,
+    ) -> Self {
+        let normal = axis.normalize_or_zero().any_orthonormal_vector();
+        Self {
+            a,
+            b,
+            collide_connected: false,
+            space: ConstraintSpace::World,
+            kind: ConstraintKind::Hinge {
+                anchor_a: anchor,
+                anchor_b: anchor,
+                axis_a: axis,
+                normal_a: normal,
+                axis_b: axis,
+                normal_b: normal,
+                limits,
+                spring: SpringSettings::HARD,
+            },
+        }
+    }
+
+    /// A distance constraint between world-space `anchor_a` and `anchor_b`.
+    pub fn distance_world(
+        a: BodyId,
+        b: Option<BodyId>,
+        anchor_a: Vec3,
+        anchor_b: Vec3,
+        min: f32,
+        max: f32,
+    ) -> Self {
+        Self {
+            a,
+            b,
+            collide_connected: false,
+            space: ConstraintSpace::World,
+            kind: ConstraintKind::Distance {
+                anchor_a,
+                anchor_b,
+                min,
+                max,
+                spring: SpringSettings::HARD,
+            },
+        }
+    }
+
+    /// A slider constraint at world-space `anchor` sliding along world-space `axis`.
+    pub fn slider_world(
+        a: BodyId,
+        b: Option<BodyId>,
+        anchor: Vec3,
+        axis: Vec3,
+        limits: Option<(f32, f32)>,
+    ) -> Self {
+        let normal = axis.normalize_or_zero().any_orthonormal_vector();
+        Self {
+            a,
+            b,
+            collide_connected: false,
+            space: ConstraintSpace::World,
+            kind: ConstraintKind::Slider {
+                anchor_a: anchor,
+                anchor_b: anchor,
+                axis_a: axis,
+                normal_a: normal,
+                axis_b: axis,
+                normal_b: normal,
+                limits,
+                spring: SpringSettings::HARD,
+            },
+        }
+    }
+
+    /// Sets whether the two connected bodies collide with each other.
+    pub const fn with_collide_connected(mut self, collide_connected: bool) -> Self {
+        self.collide_connected = collide_connected;
+        self
+    }
+
+    /// Sets soft-limit spring settings on `Hinge`, `Distance` or `Slider` constraints.
+    pub const fn with_spring(mut self, spring: SpringSettings) -> Self {
+        match &mut self.kind {
+            ConstraintKind::Hinge { spring: s, .. }
+            | ConstraintKind::Distance { spring: s, .. }
+            | ConstraintKind::Slider { spring: s, .. } => *s = spring,
+            ConstraintKind::Fixed { .. } | ConstraintKind::Point { .. } => {}
+        }
+        self
+    }
 }
 
 /// A ray: `origin + direction × t` for `t` in `0..=1` (the direction's length is the
@@ -598,6 +805,8 @@ pub enum PhysicsError {
     Full(&'static str),
     /// A shape could not be built (degenerate hull, empty mesh...).
     InvalidShape(String),
+    /// A constraint description is invalid (degenerate axis, self-link, inverted limits...).
+    InvalidConstraint(String),
     /// A handle does not refer to a live object.
     InvalidHandle,
     /// The step could not complete (too many pairs or contacts for the settings).
@@ -612,6 +821,7 @@ impl core::fmt::Display for PhysicsError {
         match self {
             Self::Full(what) => write!(f, "physics world is full ({what})"),
             Self::InvalidShape(why) => write!(f, "invalid shape: {why}"),
+            Self::InvalidConstraint(why) => write!(f, "invalid constraint: {why}"),
             Self::InvalidHandle => write!(f, "invalid physics handle"),
             Self::StepFailed(why) => write!(f, "physics step failed: {why}"),
             Self::SnapshotMismatch(why) => write!(f, "snapshot does not fit the world: {why}"),

@@ -4,7 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 
 use engine_core::math::Vec2;
-use engine_physics2d::{BodyKind, Material, Mover2d, QueryFilter2d, Shape, World2d};
+use engine_physics2d::{
+    BodyKind, Joint2dDesc, Joint2dKind, Material, Mover2d, QueryFilter2d, Shape, Spring2d, World2d,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -52,6 +54,71 @@ fn steady_state_2d_queries_and_moves_do_not_allocate() {
         w.add_shape(b, Shape::Circle { radius: 0.5 }, Material::default())
             .unwrap();
     }
+    // Active 2D joints (Revolute, Distance, Weld, Prismatic) stepping alongside queries.
+    let pend = w.create_body(BodyKind::Dynamic, Vec2::new(10.0, 8.0), 0.0);
+    w.add_shape(pend, Shape::Circle { radius: 0.3 }, Material::default())
+        .unwrap();
+    w.create_joint(&Joint2dDesc {
+        body_a: pend,
+        body_b: None,
+        local_anchor_a: Vec2::new(-1.0, 0.0),
+        local_angle_a: 0.0,
+        local_anchor_b: Vec2::new(9.0, 8.0),
+        local_angle_b: 0.0,
+        collide_connected: false,
+        kind: Joint2dKind::Revolute {
+            limits: Some((-1.0, 1.0)),
+            spring: Spring2d {
+                hertz: 2.0,
+                damping_ratio: 0.5,
+            },
+        },
+    })
+    .unwrap();
+    let bob = w.create_body(BodyKind::Dynamic, Vec2::new(10.0, 6.0), 0.0);
+    w.add_shape(bob, Shape::Circle { radius: 0.25 }, Material::default())
+        .unwrap();
+    w.create_joint(&Joint2dDesc {
+        body_a: pend,
+        body_b: Some(bob),
+        local_anchor_a: Vec2::ZERO,
+        local_angle_a: 0.0,
+        local_anchor_b: Vec2::ZERO,
+        local_angle_b: 0.0,
+        collide_connected: false,
+        kind: Joint2dKind::Distance {
+            rest_length: 2.0,
+            limits: Some((0.5, 2.0)),
+            spring: Spring2d::default(),
+        },
+    })
+    .unwrap();
+    let piston = w.create_body(BodyKind::Dynamic, Vec2::new(-10.0, 8.0), 0.0);
+    w.add_shape(
+        piston,
+        Shape::Box {
+            half_extents: Vec2::splat(0.3),
+        },
+        Material::default(),
+    )
+    .unwrap();
+    w.create_joint(&Joint2dDesc {
+        body_a: piston,
+        body_b: None,
+        local_anchor_a: Vec2::ZERO,
+        local_angle_a: 0.0,
+        local_anchor_b: Vec2::new(-10.0, 8.0),
+        local_angle_b: 0.0,
+        collide_connected: false,
+        kind: Joint2dKind::Prismatic {
+            limits: Some((-1.5, 1.5)),
+            spring: Spring2d {
+                hertz: 3.0,
+                damping_ratio: 0.4,
+            },
+        },
+    })
+    .unwrap();
     let all = QueryFilter2d::default();
     let mut hits = Vec::new();
     let mut bodies = Vec::new();

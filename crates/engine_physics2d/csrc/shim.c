@@ -465,3 +465,150 @@ void e2d_mover_move(uint32_t world, const float* in, uint64_t layers, float* out
 	out[10] = (float)grounded;
 	*ground_body = grounded ? m.ground_body : 0;
 }
+
+// ---------------------------------------------------------------------------------------
+// Joints (E14.3 Stage 2): Revolute, Distance, Weld, Prismatic.
+
+static void fill_joint_base(
+	b2JointDef* base,
+	uint64_t body_a,
+	uint64_t body_b,
+	float ax,
+	float ay,
+	float angle_a,
+	float bx,
+	float by,
+	float angle_b,
+	int collide_connected)
+{
+	base->bodyIdA = body_from_u64(body_a);
+	base->bodyIdB = body_from_u64(body_b);
+	base->localFrameA = (b2Transform){{ax, ay}, b2MakeRot(angle_a)};
+	base->localFrameB = (b2Transform){{bx, by}, b2MakeRot(angle_b)};
+	base->collideConnected = collide_connected != 0;
+}
+
+uint64_t e2d_joint_create_revolute(
+	uint32_t world,
+	uint64_t body_a,
+	uint64_t body_b,
+	float ax,
+	float ay,
+	float angle_a,
+	float bx,
+	float by,
+	float angle_b,
+	int collide_connected,
+	int enable_limit,
+	float lower_angle,
+	float upper_angle,
+	float spring_hertz,
+	float spring_damping)
+{
+	_Static_assert(sizeof(b2JointId) == 8, "b2JointId is 8 bytes");
+	b2RevoluteJointDef def = b2DefaultRevoluteJointDef();
+	fill_joint_base(&def.base, body_a, body_b, ax, ay, angle_a, bx, by, angle_b, collide_connected);
+	def.enableLimit = enable_limit != 0;
+	def.lowerAngle = lower_angle;
+	def.upperAngle = upper_angle;
+	def.enableSpring = spring_hertz > 0.0f;
+	def.hertz = spring_hertz;
+	def.dampingRatio = spring_damping;
+	def.targetAngle = 0.0f;
+	return b2StoreJointId(b2CreateRevoluteJoint(world_from_u32(world), &def));
+}
+
+uint64_t e2d_joint_create_distance(
+	uint32_t world,
+	uint64_t body_a,
+	uint64_t body_b,
+	float ax,
+	float ay,
+	float bx,
+	float by,
+	int collide_connected,
+	float rest_length,
+	int enable_limit,
+	float min_length,
+	float max_length,
+	float spring_hertz,
+	float spring_damping)
+{
+	b2DistanceJointDef def = b2DefaultDistanceJointDef();
+	fill_joint_base(&def.base, body_a, body_b, ax, ay, 0.0f, bx, by, 0.0f, collide_connected);
+	def.length = rest_length;
+	// Box2D v3.2.0 only evaluates distance limits when enableSpring is true and
+	// minLength < maxLength (hertz == 0 gives a slack rope with no spring force).
+	bool has_range = enable_limit != 0 && min_length < max_length;
+	def.enableSpring = spring_hertz > 0.0f || has_range;
+	def.hertz = spring_hertz;
+	def.dampingRatio = spring_damping;
+	def.enableLimit = enable_limit != 0;
+	def.minLength = min_length;
+	def.maxLength = max_length;
+	return b2StoreJointId(b2CreateDistanceJoint(world_from_u32(world), &def));
+}
+
+uint64_t e2d_joint_create_weld(
+	uint32_t world,
+	uint64_t body_a,
+	uint64_t body_b,
+	float ax,
+	float ay,
+	float angle_a,
+	float bx,
+	float by,
+	float angle_b,
+	int collide_connected,
+	float spring_hertz,
+	float spring_damping)
+{
+	b2WeldJointDef def = b2DefaultWeldJointDef();
+	fill_joint_base(&def.base, body_a, body_b, ax, ay, angle_a, bx, by, angle_b, collide_connected);
+	def.linearHertz = spring_hertz;
+	def.linearDampingRatio = spring_damping;
+	def.angularHertz = spring_hertz;
+	def.angularDampingRatio = spring_damping;
+	return b2StoreJointId(b2CreateWeldJoint(world_from_u32(world), &def));
+}
+
+uint64_t e2d_joint_create_prismatic(
+	uint32_t world,
+	uint64_t body_a,
+	uint64_t body_b,
+	float ax,
+	float ay,
+	float angle_a,
+	float bx,
+	float by,
+	float angle_b,
+	int collide_connected,
+	int enable_limit,
+	float lower_translation,
+	float upper_translation,
+	float spring_hertz,
+	float spring_damping)
+{
+	b2PrismaticJointDef def = b2DefaultPrismaticJointDef();
+	fill_joint_base(&def.base, body_a, body_b, ax, ay, angle_a, bx, by, angle_b, collide_connected);
+	def.enableLimit = enable_limit != 0;
+	def.lowerTranslation = lower_translation;
+	def.upperTranslation = upper_translation;
+	def.enableSpring = spring_hertz > 0.0f;
+	def.hertz = spring_hertz;
+	def.dampingRatio = spring_damping;
+	def.targetTranslation = 0.0f;
+	return b2StoreJointId(b2CreatePrismaticJoint(world_from_u32(world), &def));
+}
+
+void e2d_joint_destroy(uint64_t joint)
+{
+	b2JointId id = b2LoadJointId(joint);
+	if (b2Joint_IsValid(id))
+		b2DestroyJoint(id);
+}
+
+int e2d_joint_valid(uint64_t joint)
+{
+	return b2Joint_IsValid(b2LoadJointId(joint)) ? 1 : 0;
+}

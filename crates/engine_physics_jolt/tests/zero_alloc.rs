@@ -200,4 +200,34 @@ fn steady_state_physics_does_not_allocate() {
     assert_eq!(rust_mt, 0, "multithreaded set_jobs steps allocate in Rust");
     drop(mt);
     pool.unregister_current_thread();
+
+    // Constrained chain with collision filtering: zero Rust allocations in steady-state
+    // steps, and zero additional Jolt allocations compared to an unconstrained step.
+    let (_, jolt_unconstrained) = allocations(|| {
+        for _ in 0..60 {
+            w.step(DT, 1).unwrap();
+        }
+    });
+    let mut cw = JoltBackend::new(&PhysicsSettings {
+        threads: 0,
+        ..PhysicsSettings::default()
+    })
+    .unwrap();
+    scenes::chain(&mut cw, 16).unwrap();
+    for _ in 0..30 {
+        cw.step(DT, 1).unwrap();
+    }
+    let (rust_c, jolt_c) = allocations(|| {
+        for _ in 0..60 {
+            cw.step(DT, 1).unwrap();
+        }
+    });
+    println!(
+        "60 constrained chain steps (16 links): {rust_c} Rust and {jolt_c} Jolt allocations (unconstrained baseline: {jolt_unconstrained})"
+    );
+    assert_eq!(rust_c, 0, "steady-state constrained steps allocate in Rust");
+    assert!(
+        jolt_c <= jolt_unconstrained,
+        "constraints added Jolt allocations per step: {jolt_c} > {jolt_unconstrained}"
+    );
 }

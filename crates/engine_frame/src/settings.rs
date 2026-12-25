@@ -6,6 +6,7 @@ use engine_render::color_vision::ColorVision;
 use engine_render::dof::DofSettings;
 use engine_render::forward::ViewFeatures;
 use engine_render::grading::ColorGrading;
+use engine_render::lighting_debug::LightingDebugMode;
 use engine_render::motion_blur::MotionBlurSettings;
 use engine_render::post::{OutputEncoding, ToneCurve};
 use engine_render::postfx::ExposureSettings;
@@ -149,6 +150,10 @@ pub struct ViewSettings {
     /// output's), no grading and no bloom, and leaves the texture LOD bias, which the
     /// samplers share, to the frame's main view.
     pub target_format: Option<vk::Format>,
+    /// Per-viewport GPU lighting diagnostic view (E14.4, ADR 0073, ADR 0088).
+    /// [`LightingDebugMode::Lit`] (the default) adds zero passes, resources, or shader
+    /// registers.
+    pub lighting_debug: LightingDebugMode,
 }
 
 impl Default for ViewSettings {
@@ -178,6 +183,7 @@ impl Default for ViewSettings {
             frame_generation: FrameGeneration::Off,
             features: ViewFeatures::ALL,
             target_format: None,
+            lighting_debug: LightingDebugMode::Lit,
         }
     }
 }

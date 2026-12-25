@@ -703,6 +703,29 @@ impl ReflectionProbes {
         self.state.borrow().stats
     }
 
+    /// Live probe slot counts `(occupied, captured, pending)` computed directly from the
+    /// slot table, including a capture currently in progress and any refresh requested
+    /// since the last rendered view.
+    pub fn live_counts(&self) -> (u32, u32, u32) {
+        let state = self.state.borrow();
+        let capturing_slot = state.capturing.map(|p| p.slot);
+        let (mut occupied, mut captured, mut pending) = (0u32, 0u32, 0u32);
+        for (k, slot) in state.slots.iter().enumerate() {
+            if slot.probe.is_none() {
+                continue;
+            }
+            occupied += 1;
+            if slot.captured {
+                captured += 1;
+            }
+            if slot.dirty || slot.scene_dirty || !slot.captured || capturing_slot == Some(k as u32)
+            {
+                pending += 1;
+            }
+        }
+        (occupied, captured, pending)
+    }
+
     /// Starts a frame's bookkeeping: a changed light or sky (`rebuilt`) asks for new
     /// captures; then picks the faces to draw: the capture in progress, else, of the
     /// probes waiting (those the scene's changes alone asked for once their interval has
@@ -1727,6 +1750,45 @@ impl ReflectionPasses {
                 }
             }
         });
+        ssr
+    }
+
+    /// Declares a view's reflection passes for [`crate::lighting_debug::LightingDebugMode::Reflections`]:
+    /// runs SSR when active, then overwrites `inputs.color` with pure specular reflections
+    /// (`weight * reflection`: SSR over reflection probes over sky environment).
+    pub(crate) fn add_debug_view_passes<'g>(
+        &'g self,
+        fg: &mut FrameGraph<'g>,
+        bindless: &'g Bindless,
+        prepared: &Prepared<'g>,
+        inputs: &ViewInputs,
+        debug: &'g crate::lighting_debug::LightingDebugPipelines,
+    ) -> Option<Texture> {
+        engine_profiler::zone!("render::reflections::add_debug_view_passes");
+        let ssr = prepared
+            .ssr
+            .map(|state| self.add_ssr_passes(fg, bindless, prepared, inputs, state));
+        let probes = inputs.probes.filter(|_| prepared.probes > 0);
+        let mut flags = crate::lighting_debug::REFLECT_FLAG_ENV;
+        if probes.is_some() {
+            flags |= crate::lighting_debug::REFLECT_FLAG_PROBES;
+        }
+        if ssr.is_some() {
+            flags |= crate::lighting_debug::REFLECT_FLAG_SSR;
+        }
+        debug.add_reflections_pass(
+            fg,
+            bindless,
+            prepared.address,
+            inputs.color,
+            inputs.depth,
+            inputs.normal_roughness,
+            inputs.weight,
+            Some(inputs.environment.prefiltered),
+            probes.map(|t| t.array),
+            ssr,
+            flags,
+        );
         ssr
     }
 

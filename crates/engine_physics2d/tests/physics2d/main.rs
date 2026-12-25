@@ -2,4 +2,5 @@
 //! per file. Each module was a test file of its own.
 
 mod box2d;
+mod joints;
 mod queries2d;

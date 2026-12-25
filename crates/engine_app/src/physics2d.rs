@@ -1,5 +1,7 @@
 //! Scene bodies and colliders in the XY plane (ADR 0125, E13-5).
 
+use crate::joints::JointDiagnostic;
+use crate::joints2d::{Joint2d, JointSync2d, SavedJoint2d};
 use engine_core::math::{Affine3A, Mat2, Quat, Vec2, Vec3};
 use engine_ecs::{Entity, QueryState, Transform, Without, World};
 use engine_physics2d::{
@@ -8,6 +10,7 @@ use engine_physics2d::{
 };
 use engine_reflect::Reflect;
 use engine_runtime::{Disabled, Inactive};
+use engine_save::{LoadedSave, SaveImage, SceneId};
 use std::collections::{BTreeMap, HashMap};
 
 /// What drives a 2D body.
@@ -352,6 +355,7 @@ impl Description {
 struct Input {
     entity: Entity,
     description: Description,
+    basis: Mat2,
     local: Transform,
     parent: Affine3A,
     pose: Transform2d,
@@ -427,6 +431,7 @@ impl Input {
         Some(Self {
             entity,
             description,
+            basis: Mat2::from_cols(body_x, body_y),
             local,
             parent,
             pose: Transform2d {
@@ -456,9 +461,26 @@ impl Input {
 struct Placed {
     description: Description,
     body: Option<BodyId>,
+    basis: Mat2,
     local: Transform,
     parent: Affine3A,
     tick: u64,
+}
+
+#[derive(Default, Reflect)]
+struct SavedBody2d {
+    id_high: u64,
+    id_low: u64,
+    position: [f32; 2],
+    angle: f32,
+    linear: [f32; 2],
+    angular: f32,
+}
+
+#[derive(Default, Reflect)]
+struct Physics2dState {
+    bodies: Vec<SavedBody2d>,
+    joints: Vec<SavedJoint2d>,
 }
 
 type Colliders = QueryState<
@@ -471,7 +493,7 @@ type Colliders = QueryState<
     Without<Inactive>,
 >;
 
-/// A Box2D world synchronized with the scene's active 2D colliders.
+/// A Box2D world synchronized with the scene's active 2D colliders and [`Joint2d`] components.
 pub struct ScenePhysics2d {
     backend: World2d,
     colliders: Colliders,
@@ -479,6 +501,8 @@ pub struct ScenePhysics2d {
     bodies: BTreeMap<Entity, Placed>,
     entities: HashMap<BodyId, Entity>,
     sensor_pairs: HashMap<[ShapeId; 2], (Entity, Entity)>,
+    joints: JointSync2d,
+    body_epoch: u64,
     tick: u64,
 }
 
@@ -493,6 +517,8 @@ impl ScenePhysics2d {
             bodies: BTreeMap::new(),
             entities: HashMap::new(),
             sensor_pairs: HashMap::new(),
+            joints: JointSync2d::new(),
+            body_epoch: 0,
             tick: 0,
         }
     }
@@ -522,13 +548,105 @@ impl ScenePhysics2d {
         self.entities.get(&body).copied()
     }
 
-    /// Synchronizes colliders, takes a fixed Box2D step and places the dynamic bodies.
+    /// Live diagnostic state of a 2D [`Joint2d`] entity.
+    pub fn joint_diagnostic(&self, entity: Entity) -> Option<JointDiagnostic> {
+        self.joints.diagnostic(entity)
+    }
+
+    /// Number of active Box2D joints currently bound in this world.
+    pub fn active_joint_count(&self) -> usize {
+        self.joints.active_count()
+    }
+
+    /// Synchronizes all active [`Joint2d`] components against the live Box2D bodies.
+    pub fn sync_joints(&mut self, world: &mut World) {
+        let bodies = &self.bodies;
+        self.joints
+            .sync(world, &mut self.backend, self.body_epoch, |e| {
+                bodies.get(&e).and_then(|p| p.body.map(|id| (id, p.basis)))
+            });
+    }
+
+    /// Writes dynamic body velocities/poses and bound 2D joint reference frames into `image`.
+    pub fn save(&self, world: &World, image: &mut SaveImage) {
+        let mut bodies = Vec::new();
+        for (&entity, placed) in &self.bodies {
+            if placed.description.motion != Motion2d::Dynamic {
+                continue;
+            }
+            if let (Some(&id), Some(body_id)) = (world.get::<SceneId>(entity), placed.body)
+                && let (Ok(t), Ok(v)) = (
+                    self.backend.transform(body_id),
+                    self.backend.velocity(body_id),
+                )
+            {
+                let v_id = id.as_u128();
+                bodies.push(SavedBody2d {
+                    id_high: (v_id >> 64) as u64,
+                    id_low: v_id as u64,
+                    position: t.position.to_array(),
+                    angle: t.angle,
+                    linear: v.linear.to_array(),
+                    angular: v.angular,
+                });
+            }
+        }
+        bodies.sort_unstable_by_key(|b| (b.id_high, b.id_low));
+        let joints = self.joints.save(world);
+        if !bodies.is_empty() || !joints.is_empty() {
+            image.set_state("physics2d", &Physics2dState { bodies, joints });
+        }
+    }
+
+    /// Restores dynamic body poses/velocities and bound 2D joint reference frames from `save`.
+    pub fn restore(&mut self, world: &mut World, save: &LoadedSave) {
+        let Ok(Some(state)) = save.state::<Physics2dState>("physics2d") else {
+            return;
+        };
+        // Detach existing joints and seed saved bound frames before re-syncing colliders & joints.
+        self.joints.restore(&mut self.backend, &state.joints);
+        self.sync_colliders(world, 1.0 / 60.0);
+        if !state.bodies.is_empty() {
+            let mut by_id: HashMap<u128, Entity> = HashMap::with_capacity(self.bodies.len());
+            for &entity in self.bodies.keys() {
+                if let Some(&id) = world.get::<SceneId>(entity) {
+                    by_id.insert(id.as_u128(), entity);
+                }
+            }
+            for saved in &state.bodies {
+                let key = (u128::from(saved.id_high) << 64) | u128::from(saved.id_low);
+                if let Some(&entity) = by_id.get(&key)
+                    && let Some(body_id) = self.body_of(entity)
+                {
+                    let _ = self.backend.set_transform(
+                        body_id,
+                        Transform2d {
+                            position: Vec2::from_array(saved.position),
+                            angle: saved.angle,
+                        },
+                    );
+                    let _ = self.backend.set_velocity(
+                        body_id,
+                        Velocity2d {
+                            linear: Vec2::from_array(saved.linear),
+                            angular: saved.angular,
+                        },
+                    );
+                }
+            }
+        }
+        self.body_epoch = self.body_epoch.wrapping_add(1);
+        self.sync_joints(world);
+    }
+
+    /// Synchronizes colliders and 2D joints, takes a fixed Box2D step and places dynamic bodies.
     pub fn step(&mut self, world: &mut World, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         engine_profiler::zone!("app::ScenePhysics2d::step");
         self.sync_colliders(world, dt);
+        self.sync_joints(world);
         self.backend.step(dt, 4);
         for &input in &self.inputs {
             if input.description.motion != Motion2d::Dynamic {
@@ -562,19 +680,23 @@ impl ScenePhysics2d {
         let tick = self.tick;
         let backend = &mut self.backend;
         let entities = &mut self.entities;
+        let joints = &mut self.joints;
+        let mut bodies_changed = false;
         for &input in &self.inputs {
-            let body = self
-                .bodies
-                .entry(input.entity)
-                .or_insert_with(|| Self::make(backend, entities, input, tick));
+            let body = self.bodies.entry(input.entity).or_insert_with(|| {
+                bodies_changed = true;
+                Self::make(backend, entities, input, tick)
+            });
             if input.description != body.description {
                 let velocity = body.body.and_then(|id| {
                     let velocity = backend.velocity(id).ok();
+                    joints.detach_body(backend, id);
                     let _ = backend.destroy_body(id);
                     entities.remove(&id);
                     velocity
                 });
                 *body = Self::make(backend, entities, input, tick);
+                bodies_changed = true;
                 if input.description.motion == Motion2d::Dynamic
                     && let (Some(id), Some(velocity)) = (body.body, velocity)
                 {
@@ -599,6 +721,7 @@ impl ScenePhysics2d {
                     _ => {}
                 }
             }
+            body.basis = input.basis;
             body.tick = tick;
             body.local = input.local;
             body.parent = input.parent;
@@ -608,11 +731,16 @@ impl ScenePhysics2d {
                 return true;
             }
             if let Some(id) = body.body {
+                joints.detach_body(backend, id);
                 let _ = backend.destroy_body(id);
                 entities.remove(&id);
+                bodies_changed = true;
             }
             false
         });
+        if bodies_changed {
+            self.body_epoch = self.body_epoch.wrapping_add(1);
+        }
     }
 
     fn publish_sensors(&mut self, world: &mut World) {
@@ -679,6 +807,7 @@ impl ScenePhysics2d {
         Placed {
             description: input.description,
             body,
+            basis: input.basis,
             local: input.local,
             parent: input.parent,
             tick,
@@ -687,7 +816,9 @@ impl ScenePhysics2d {
 }
 
 fn from_scene(world: &mut World) -> Option<Box<ScenePhysics2d>> {
-    world.component_id::<Collider2d>()?;
+    if world.component_id::<Collider2d>().is_none() && world.component_id::<Joint2d>().is_none() {
+        return None;
+    }
     Some(Box::new(ScenePhysics2d::new(world, Vec2::new(0.0, -9.81))))
 }
 
@@ -697,6 +828,7 @@ pub(crate) fn prepare(physics: &mut Option<Box<ScenePhysics2d>>, world: &mut Wor
         && let Some(mut initial) = from_scene(world)
     {
         initial.sync_colliders(world, dt);
+        initial.sync_joints(world);
         *physics = Some(initial);
     }
 }

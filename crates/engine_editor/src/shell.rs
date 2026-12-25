@@ -483,6 +483,8 @@ pub enum Widget<'a> {
     /// problem, a condition that does not compile at its place), in the error colour,
     /// wrapped.
     Problem(&'a str),
+    /// A clickable action button in the value column (emits [`FieldAction::Click`]).
+    Button(&'a str),
 }
 
 /// One property in the inspector.
@@ -592,6 +594,8 @@ pub enum FieldAction {
     Key,
     /// The field's lock was clicked: shut or opened.
     Lock,
+    /// A [`Widget::Button`] row was clicked.
+    Click,
     /// The checkbox was clicked.
     Toggle,
     /// The choice was clicked: its list opens or closes.
@@ -1793,7 +1797,7 @@ fn icon(ui: &mut Ui, key: &str, glyph: &str, color: Color) {
 
 /// Builds the shell into `ui` (between `begin_frame` and `end_frame`).
 pub fn build(ui: &mut Ui, model: &ShellModel<'_>, p: &Palette) -> ShellResponse {
-    build_with_project(ui, model, p, None).0
+    build_with_project(ui, model, p, None, "", "").0
 }
 
 pub(crate) fn build_with_project(
@@ -1801,6 +1805,8 @@ pub(crate) fn build_with_project(
     model: &ShellModel<'_>,
     p: &Palette,
     project: Option<&crate::project_input::ProjectSettings>,
+    notice: &str,
+    stats: &str,
 ) -> (ShellResponse, crate::project_input::Edits) {
     engine_profiler::zone!("editor::shell");
     let mut out = ShellResponse::default();
@@ -1861,7 +1867,7 @@ pub(crate) fn build_with_project(
         if let Some(view) = &model.debugger {
             debugger_panel(ui, view, p, &mut out);
         }
-        bottom_bar(ui, model, p, &mut out);
+        bottom_bar(ui, model, p, notice, stats, &mut out);
         if let (Some((entries, open)), Some(at)) = (model.add_menu, model.add_at) {
             let at = menu_place(at, entries, ui.viewport());
             let (popup, beside) = group_menu(
@@ -6093,6 +6099,32 @@ fn inspector_dock(
                                     } => {
                                         choice(ui, current, open, missing, p, &mut action, popups);
                                     }
+                                    Widget::Button(label) => {
+                                        let hovered = ui.is_hovered(ui.id("button"));
+                                        let id = ui.row(
+                                            "button",
+                                            Style {
+                                                size: [Size::Grow(1.0), Size::Fixed(22.0)],
+                                                padding: [8.0, 0.0, 8.0, 0.0],
+                                                radius: 3.0,
+                                                background: Some(if hovered {
+                                                    p.field_hover
+                                                } else {
+                                                    p.field
+                                                }),
+                                                border: Some((p.header, 1.0)),
+                                                align_main: Align::Center,
+                                                align_cross: Align::Center,
+                                                ..Style::default()
+                                            },
+                                            |ui| {
+                                                text(ui, "text", label, TEXT, p.text);
+                                            },
+                                        );
+                                        if ui.sense(id, false).clicked {
+                                            action = Some(FieldAction::Click);
+                                        }
+                                    }
                                 }
                                 // Every row keeps the reset button's place, so fields line
                                 // up and none moves when its value starts to differ.
@@ -8375,10 +8407,25 @@ fn tasks_panel(ui: &mut Ui, rows: &[TaskRow<'_>], p: &Palette) {
 }
 
 /// The thin bar of bottom panel tabs, with the status at its right end.
-fn bottom_bar(ui: &mut Ui, model: &ShellModel<'_>, p: &Palette, out: &mut ShellResponse) {
+fn bottom_bar(
+    ui: &mut Ui,
+    model: &ShellModel<'_>,
+    p: &Palette,
+    notice: &str,
+    stats: &str,
+    out: &mut ShellResponse,
+) {
     ui.row("bottom bar", bar(p, 28.0), |ui| {
         out.bottom_tab = tabs(ui, model.bottom_tabs, model.active_bottom, p);
         ui.spacer("fill");
-        text(ui, "status", model.status, SMALL, p.text_dim);
+        if !model.status.is_empty() {
+            text(ui, "status", model.status, SMALL, p.text_dim);
+        }
+        if !notice.is_empty() {
+            text(ui, "notice", notice, SMALL, p.text_dim);
+        }
+        if !stats.is_empty() {
+            text(ui, "stats", stats, SMALL, p.text_dim);
+        }
     });
 }

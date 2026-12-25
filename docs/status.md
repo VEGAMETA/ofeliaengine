@@ -1923,9 +1923,9 @@ Left in the core: recording on the job system.
 - **Approved roadmap order (owner & Codex, 2026-12-17):**
   - **E14.1** Built-in profiler and Open in Tracy (merged in `#550`–`#553`)
   - **E14.2** Navigation tools (merged in `#554`)
-  - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(integration of PRs `#556`–`#563`, `#565`. `#556` MT-1 baseline, `#557` MT-2 registered main + `P − 1` pool, `#558` MT-3/MT-4 locality & ETW audio audit, `#559` MT-6 Jolt on `Player::jobs`, `#560`+`#561` MT-5 `SharedNavMesh`/`NavQueryPool`/`NavPathQueue` + Luau `path_batch`/`request_path`/`poll_path`/`cancel_path`, `#562` MT-7/8/9 render/audio/ECS audit, `#563` MT-10 unified `clamp(P/2, 1, 4)` background CPU pool, `#565` MT-11 2/4/6/8C scaling simulation & 10-minute soak)*
-  - **E14.3** Physics joints and constraints *(next priority after MT-1…MT-11)*
-  - **E14.4** Lighting and GI
+  - **MT-1…MT-11** Multithreading, frame pacing & audio stability *(merged in `#566`)*
+  - **E14.3** Physics joints and constraints implemented for Jolt and Box2D, including scene bindings, save/load, inspector and viewport handles (#567, #568, #572, #573).
+  - **E14.4** Lighting and GI authoring, probe controls, Player lighting API and per-viewport GPU diagnostics implemented (#574, #576).
   - **E14.5** Camera and post-processing
   - **E14.6** Video
   - **E14.7** [Localization table](dev-guide/localization.md#editing-in-the-editor) implemented with Fluent diagnostics, language creation and undo.

@@ -69,6 +69,8 @@ mod field_clips;
 mod game;
 mod graphs;
 pub mod input_user;
+mod joints;
+mod joints2d;
 mod lights2d;
 mod loading;
 mod nav_debug;
@@ -108,6 +110,7 @@ pub use blockout::{
 pub use engine_net as netcode;
 pub use engine_physics2d::Physics2dStats;
 pub use engine_platform::display::DisplayInfo;
+pub use engine_render::lighting_debug::LightingDebugMode;
 pub use engine_render::post::OutputLevels;
 pub use engine_rhi::OutputColor;
 /// Saves (ADR 0104): everything a game's own saves need (`capture`, `write_save`,
@@ -123,6 +126,8 @@ pub use engine_scene::{AssetDatabase, AssetMeta};
 pub use entry::{Start, run};
 pub use field_clips::{ClipField, ClipFields, KeptField, TrackCurve, euler_near, key_value};
 pub use game::{FrameParts, Game, PlayFrom, SceneParts};
+pub use joints::{Joint, JointDiagnostic, JointKind, JointTarget};
+pub use joints2d::{Joint2d, JointKind2d};
 pub use lights2d::{Light2d, LightKind2d, Occluder2d, OccluderShape2d, ShadowMode2d};
 pub use nav_debug::{
     MAX_NAV_DEBUG_CORNERS, MAX_NAV_DEBUG_ENTRIES, NavDebugEntry, NavDebugKind, NavDebugLog,
@@ -138,8 +143,8 @@ pub use physics2d::{
     SensorEvent2d, SensorEvents2d,
 };
 pub use player::{
-    AppError, MAX_UI_CANVASES, Player, Presentation, SCOPE_GAME_WINDOW, SCOPE_MAIN_VIEW,
-    SCOPE_PREVIEWS, SCOPE_UI_OVERLAY, SceneInfo, Setup, UiLayer,
+    AppError, LightingStatus, MAX_UI_CANVASES, Player, Presentation, SCOPE_GAME_WINDOW,
+    SCOPE_MAIN_VIEW, SCOPE_PREVIEWS, SCOPE_UI_OVERLAY, SceneInfo, Setup, UiLayer,
 };
 /// Previews the player draws (ADR 0112): an asset's parts alone, read back.
 pub use previews::{

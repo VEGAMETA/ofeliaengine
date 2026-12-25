@@ -260,3 +260,68 @@ pyramid and orbit medians rose by 2 µs each. The 4,096-ray batch had all hits
 and averaged 596 → 600.5 µs. Two samples per version are a local comparison,
 especially for small differences and tails. A previous run that overlapped
 compilation was discarded in full.
+
+## Addendum (2026-12-24) — 3D physics joints and constraints (E14.3 Stage 1)
+
+Following Codex's approved E14.3 design (1A + 2A + 3A + 4A), 3D joints are implemented
+in three stacked PRs on top of Jolt 5.7.0 (`#567` backend constraints & collision
+filtering, `#568` scene ECS `Joint` & persistence, PR 3 editor authoring tools; Stage 2
+covers 2D Box2D `Joint2d` in a separate PR):
+
+- **Backend constraints (`engine_physics`, `engine_physics_jolt`, PR `#567`):**
+  - Extended `ConstraintDesc` with `ConstraintSpace::{World, Local}`,
+    `ConstraintKind::{Fixed, Point, Hinge, Distance, Slider}`, soft-limit
+    `SpringSettings { frequency, damping }`, `collide_connected = false` default, and
+    `PhysicsError::InvalidConstraint` validation (degenerate axes, non-finite inputs,
+    `min > max`, self-link).
+  - Replaced `JoltBackend`'s append-only `Vec::push` constraint table with generational
+    reusable `ConstraintSlot` entries packed into `ConstraintId(u64)`, bounding memory
+    over repeated create/destroy churn.
+  - Local-space constraints convert body-origin anchors to Jolt's `LocalToBodyCOM` frame
+    via `engine_jolt_body_com_offset` (`shape->GetCenterOfMass()`), and asymmetric
+    `Hinge` / `Slider` limit ranges shift the reference frame cleanly.
+  - Per-connected-component pair collision filtering (`CollisionFilterGraph`): refcounted
+    disabled pairs, `JPH::GroupFilterTable` for components ≤ 64 bodies and a custom
+    `EngineSparsePairFilter` ($O(E)$ vs $O(N^2)$) for components > 64 bodies, calling
+    `SetCollisionGroup`, `InvalidateContactCache`, and waking dynamic bodies on changes.
+    On a 256-body chain, sparse filtering uses 2,080 B vs 4,128 B for `GroupFilterTable`
+    with bit-identical `state_hash`.
+- **Scene ECS `Joint` and persistence (`engine_app`, PR `#568`):**
+  - Single reflected `Joint` component (`JointKind`, explicit `JointTarget::{Body, World}`,
+    `JointDiagnostic`), authored on standalone entities with explicit `body_a` / `body_b`
+    references decoupled from the `Transform` parent hierarchy (supporting multiple joints
+    on the same body pair). A missing `body_b` in `Body` mode disables the constraint with
+    `JointDiagnostic::MissingBodyB` rather than silently pinning to the static world.
+  - Incremental `ScenePhysics::sync_joints` runs after body sync (`sync_blockout`,
+    `sync_models`, `sync_triggers`) and before `physics.step`, detaching dependent
+    constraints before destroying any body. Scenes without `Joint` components make zero
+    Jolt calls and zero steady-state allocations.
+  - `ScenePhysics::save` / `restore` persists each live joint's `BoundJointFrame` so
+    loading a save captured at a non-zero hinge angle or slider displacement preserves the
+    exact rest frame and limits. Luau accesses fields through existing component reflection.
+- **Editor authoring tools (`engine_editor`, Stage 1 PR 3):**
+  - **Add → Physics → Joint** spawns a standalone unparented `Joint` entity pre-filling
+    `body_a` (and `body_b` when two entities are selected); **Add Component → Joint**
+    auto-fills `body_a` with the selected entity.
+  - Context-filtered inspector hides inapplicable fields per `JointKind` / `JointTarget` /
+    `auto_target_anchor` / `limits_enabled`, displays `Hinge` limits in degrees (storing
+    radians internally), upgrades `Entity` fields to searchable entity pickers, and shows a
+    zero-alloc `Joint Warning` banner for static and live Play diagnostics.
+  - Viewport overlays draw all five joint kinds, motion limit arcs/rails/spans, and error
+    highlights; both Anchor A and Anchor B expose draggable handles (offset apart when
+    coincident so both stay clickable; dragging Anchor B clears `auto_target_anchor`) with
+    view-plane snapping, Escape revert, and single-step Undo/Redo.
+  - Multi-selection `Duplicate` (`duplicate_subtrees`) shares one `SceneId` remap table
+    across sibling roots so duplicating bodies together with a standalone `Joint` remaps
+    `body_a` and `body_b` to the new copies.
+- **Verification (Jolt 5.7.0, ref-1):**
+  - `engine_physics` + `engine_physics_jolt`: 66/66 tests (chain, pendulum, door, piston,
+    rope, closed loop, 10,000 create/destroy cycles bounded slots, determinism, 0 Rust /
+    0 extra Jolt allocs).
+  - `engine_app`: 8/8 `joints` tests (save/load at ~45° hinge and offset slider, body
+    deletion/recreation, Luau reflection, determinism) + `zero_alloc_joints` (0 allocs on
+    RTX 4060 Ti and Radeon 2-CU).
+  - `engine_editor`: unit tests for inspector filtering/degrees, all 5 gizmo kinds, Anchor
+    A/B dragging + Escape + Undo/Redo, cross-root duplication; Play/Stop integration test
+    and `editor_frame_zero_alloc` (0 allocs across 120 steady-state frames with a selected
+    3D `Joint` on both RTX 4060 Ti and Radeon 2-CU).

@@ -230,3 +230,22 @@ frames, Radeon 900):
   Radeon.
 - Golden images are unchanged: their scenes are still, so their probes capture at load
   only.
+
+## Addendum (2026-12-24, E14.4): authoring tools and per-viewport `Reflections` debug view
+
+- **Live probe status & manual recapture (`engine_render::reflections`, `engine_app`,
+  `engine_editor`):** added `ReflectionProbes::live_counts()` (reporting occupied,
+  captured, and pending slots including in-progress captures), `Player::lighting_status()`,
+  generation-safe `Player::refresh_reflection_probe(entity)`, and
+  `Player::refresh_reflection_probes()`, exposed in the editor inspector and Command Palette.
+- **Per-viewport `Reflections` GPU diagnostic view (`LightingDebugMode::Reflections`):**
+  uses a dedicated fullscreen fragment entry point (`debugReflectionsFragment` in
+  `lighting_debug.slang`) and `ReflectionPasses::add_debug_view_passes` to display pure
+  specular reflections (`weight * reflection`, SSR over reflection probes over sky
+  environment, with black sky background and no bloom bleed). Reflection probe captures
+  always force `LightingDebugMode::Lit`. When `Lit` is active, zero extra pipelines,
+  passes, resources, or shader registers are used (verified via `perf_gate --registers` and
+  75/75 golden tests on RTX 4060 Ti and Radeon 2-CU).
+- Sky-only frames skip importing the reflection images. Until the first scene draw
+  or capture, these images keep their initial layout. Lighting API, viewport and
+  Play/Stop tests check the Vulkan validation error count as well as their output.

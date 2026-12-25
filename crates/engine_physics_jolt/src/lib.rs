@@ -41,12 +41,13 @@ use engine_core::math::Mat4;
 use engine_core::math::{Quat, Vec3};
 use engine_physics::{
     BodyDesc, BodyId, CharacterContact, CharacterDesc, CharacterId, CharacterState, ConstraintDesc,
-    ConstraintId, ContactEvent, ContactKind, GravityField, GravityMode, GroundState, HASH_SEED,
-    MotionQuality, MotionType, PhysicsBackend, PhysicsError, PhysicsSettings, PhysicsSnapshot,
-    PhysicsStats, QueryFilter, Ray, RayHit, ShapeCast, ShapeDesc, ShapeHit, ShapeId, hash_words,
+    ConstraintId, ConstraintKind, ConstraintSpace, ContactEvent, ContactKind, GravityField,
+    GravityMode, GroundState, HASH_SEED, MotionQuality, MotionType, PhysicsBackend, PhysicsError,
+    PhysicsSettings, PhysicsSnapshot, PhysicsStats, QueryFilter, Ray, RayHit, ShapeCast, ShapeDesc,
+    ShapeHit, ShapeId, SpringSettings, hash_words,
 };
 use ffi::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Once};
 
 fn v3(v: Vec3) -> JPH_Vec3 {
@@ -458,6 +459,346 @@ struct CharacterInfo {
     handle: *mut EngineJoltCharacter,
 }
 
+/// Reusable constraint slot with generation tag so [`ConstraintId`]s never alias after
+/// destroy/create cycles and the backing array stays bounded by peak live constraints.
+struct ConstraintSlot {
+    ptr: *mut JPH_Constraint,
+    generation: u32,
+    body_a: JPH_BodyID,
+    body_b: Option<JPH_BodyID>,
+    disabled_pair: Option<(JPH_BodyID, JPH_BodyID)>,
+}
+
+fn pack_constraint_id(index: u32, generation: u32) -> ConstraintId {
+    ConstraintId((u64::from(generation) << 32) | u64::from(index))
+}
+
+fn unpack_constraint_id(id: ConstraintId) -> (usize, u32) {
+    ((id.0 & 0xFFFF_FFFF) as usize, (id.0 >> 32) as u32)
+}
+
+fn canonical_pair(a: JPH_BodyID, b: JPH_BodyID) -> (JPH_BodyID, JPH_BodyID) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Tracks reference-counted disabled body pairs (`collide_connected = false`) and
+/// maintains one Jolt collision group per connected component.
+///
+/// Small components (`<= sparse_threshold` bodies) use `JPH::GroupFilterTable`; larger
+/// sparse components switch to `EngineSparsePairFilter` ($O(E)$ instead of $O(N^2)$).
+struct CollisionFilterGraph {
+    disabled_pairs: BTreeMap<(JPH_BodyID, JPH_BodyID), u32>,
+    adjacency: BTreeMap<JPH_BodyID, Vec<JPH_BodyID>>,
+    body_group: BTreeMap<JPH_BodyID, u32>,
+    /// Active `group_id -> (live_member_count, filter_bytes)`.
+    group_info: BTreeMap<u32, (usize, usize)>,
+    next_group_id: u32,
+    sparse_threshold: usize,
+    // Reusable scratch buffers for BFS & component rebuilds.
+    bfs_queue: Vec<JPH_BodyID>,
+    bfs_visited: BTreeSet<JPH_BodyID>,
+    comp_bodies: Vec<JPH_BodyID>,
+    comp_pairs: Vec<EngineJoltSubPair>,
+    clear_bodies: Vec<JPH_BodyID>,
+}
+
+impl CollisionFilterGraph {
+    fn new(sparse_threshold: usize) -> Self {
+        Self {
+            disabled_pairs: BTreeMap::new(),
+            adjacency: BTreeMap::new(),
+            body_group: BTreeMap::new(),
+            group_info: BTreeMap::new(),
+            next_group_id: 1,
+            sparse_threshold,
+            bfs_queue: Vec::new(),
+            bfs_visited: BTreeSet::new(),
+            comp_bodies: Vec::new(),
+            comp_pairs: Vec::new(),
+            clear_bodies: Vec::new(),
+        }
+    }
+
+    fn alloc_group_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_group_id;
+            self.next_group_id = self.next_group_id.wrapping_add(1);
+            if self.next_group_id == 0 || self.next_group_id == u32::MAX {
+                self.next_group_id = 1;
+            }
+            if id != 0 && id != u32::MAX && !self.group_info.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn detach_body_from_group(&mut self, body: JPH_BodyID) {
+        if let Some(old_group) = self.body_group.remove(&body)
+            && let Some((count, _)) = self.group_info.get_mut(&old_group)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.group_info.remove(&old_group);
+            }
+        }
+    }
+
+    fn total_filter_bytes(&self) -> usize {
+        self.group_info.values().map(|&(_, bytes)| bytes).sum()
+    }
+
+    /// Rebuilds the connected component reachable from `seed` (populating `self.bfs_visited`).
+    fn rebuild_component(
+        &mut self,
+        ext: *mut EngineJoltWorld,
+        live_bodies: &BTreeMap<JPH_BodyID, BodyInfo>,
+        seed: JPH_BodyID,
+        reset_visited: bool,
+    ) {
+        if reset_visited {
+            self.bfs_visited.clear();
+        }
+        self.bfs_queue.clear();
+        self.comp_bodies.clear();
+        self.comp_pairs.clear();
+
+        if !self.bfs_visited.insert(seed) {
+            return;
+        }
+        self.bfs_queue.push(seed);
+        let mut head = 0;
+        while head < self.bfs_queue.len() {
+            let cur = self.bfs_queue[head];
+            head += 1;
+            if live_bodies.contains_key(&cur) {
+                self.comp_bodies.push(cur);
+            }
+            if let Some(neighbors) = self.adjacency.get(&cur) {
+                for &n in neighbors {
+                    if self.bfs_visited.insert(n) {
+                        self.bfs_queue.push(n);
+                    }
+                }
+            }
+        }
+
+        if self.comp_bodies.is_empty() {
+            return;
+        }
+        self.comp_bodies.sort_unstable();
+        for (sub_a, &body_a) in self.comp_bodies.iter().enumerate() {
+            if let Some(neighbors) = self.adjacency.get(&body_a) {
+                for &body_b in neighbors {
+                    if body_a < body_b
+                        && let Ok(sub_b) = self.comp_bodies.binary_search(&body_b)
+                    {
+                        self.comp_pairs.push(EngineJoltSubPair {
+                            a: sub_a as u32,
+                            b: sub_b as u32,
+                        });
+                    }
+                }
+            }
+        }
+
+        let group_id = self.alloc_group_id();
+        let use_sparse = u32::from(self.comp_bodies.len() > self.sparse_threshold);
+        // SAFETY: `ext` is live and every body in `comp_bodies` is live in `live_bodies`.
+        let bytes = unsafe {
+            engine_jolt_apply_collision_component(
+                ext,
+                group_id,
+                self.comp_bodies.as_ptr(),
+                self.comp_bodies.len() as u32,
+                self.comp_pairs.as_ptr(),
+                self.comp_pairs.len() as u32,
+                use_sparse,
+            )
+        };
+        let count = self.comp_bodies.len();
+        for i in 0..count {
+            let b = self.comp_bodies[i];
+            self.detach_body_from_group(b);
+            self.body_group.insert(b, group_id);
+        }
+        self.group_info.insert(group_id, (count, bytes));
+    }
+
+    fn disable_pair(
+        &mut self,
+        ext: *mut EngineJoltWorld,
+        live_bodies: &BTreeMap<JPH_BodyID, BodyInfo>,
+        a: JPH_BodyID,
+        b: JPH_BodyID,
+    ) -> (JPH_BodyID, JPH_BodyID) {
+        let pair = canonical_pair(a, b);
+        let count = self.disabled_pairs.entry(pair).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            self.adjacency.entry(pair.0).or_default().push(pair.1);
+            self.adjacency.entry(pair.1).or_default().push(pair.0);
+            self.rebuild_component(ext, live_bodies, pair.0, true);
+        }
+        pair
+    }
+
+    fn enable_pair(
+        &mut self,
+        ext: *mut EngineJoltWorld,
+        live_bodies: &BTreeMap<JPH_BodyID, BodyInfo>,
+        pair: (JPH_BodyID, JPH_BodyID),
+    ) {
+        let Some(count) = self.disabled_pairs.get_mut(&pair) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        self.disabled_pairs.remove(&pair);
+        Self::remove_edge(&mut self.adjacency, pair.0, pair.1);
+        Self::remove_edge(&mut self.adjacency, pair.1, pair.0);
+
+        self.clear_bodies.clear();
+        self.bfs_visited.clear();
+        for endpoint in [pair.0, pair.1] {
+            if !live_bodies.contains_key(&endpoint) {
+                self.detach_body_from_group(endpoint);
+                continue;
+            }
+            if !self.adjacency.contains_key(&endpoint) {
+                self.detach_body_from_group(endpoint);
+                self.clear_bodies.push(endpoint);
+            } else if !self.bfs_visited.contains(&endpoint) {
+                self.rebuild_component(ext, live_bodies, endpoint, false);
+            }
+        }
+        if !self.clear_bodies.is_empty() {
+            // SAFETY: `ext` is live and every body in `clear_bodies` is live.
+            unsafe {
+                engine_jolt_clear_collision_groups(
+                    ext,
+                    self.clear_bodies.as_ptr(),
+                    self.clear_bodies.len() as u32,
+                );
+            }
+        }
+    }
+
+    fn remove_body(
+        &mut self,
+        ext: *mut EngineJoltWorld,
+        live_bodies: &BTreeMap<JPH_BodyID, BodyInfo>,
+        body: JPH_BodyID,
+    ) {
+        self.detach_body_from_group(body);
+        let Some(neighbors) = self.adjacency.remove(&body) else {
+            return;
+        };
+        for &n in &neighbors {
+            self.disabled_pairs.remove(&canonical_pair(body, n));
+            Self::remove_edge(&mut self.adjacency, n, body);
+        }
+        self.clear_bodies.clear();
+        self.bfs_visited.clear();
+        for &n in &neighbors {
+            if !live_bodies.contains_key(&n) {
+                self.detach_body_from_group(n);
+                continue;
+            }
+            if !self.adjacency.contains_key(&n) {
+                self.detach_body_from_group(n);
+                self.clear_bodies.push(n);
+            } else if !self.bfs_visited.contains(&n) {
+                self.rebuild_component(ext, live_bodies, n, false);
+            }
+        }
+        if !self.clear_bodies.is_empty() {
+            // SAFETY: `ext` is live and every body in `clear_bodies` is live.
+            unsafe {
+                engine_jolt_clear_collision_groups(
+                    ext,
+                    self.clear_bodies.as_ptr(),
+                    self.clear_bodies.len() as u32,
+                );
+            }
+        }
+    }
+
+    fn remove_edge(
+        adjacency: &mut BTreeMap<JPH_BodyID, Vec<JPH_BodyID>>,
+        from: JPH_BodyID,
+        to: JPH_BodyID,
+    ) {
+        if let Some(list) = adjacency.get_mut(&from) {
+            if let Some(pos) = list.iter().position(|&x| x == to) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                adjacency.remove(&from);
+            }
+        }
+    }
+}
+
+fn validate_vec3(v: Vec3, label: &str) -> Result<Vec3, PhysicsError> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(PhysicsError::InvalidConstraint(format!(
+            "{label} is not finite: {v}"
+        )))
+    }
+}
+
+fn validate_axis(v: Vec3, label: &str) -> Result<Vec3, PhysicsError> {
+    if !v.is_finite() || v.length_squared() < 1e-10 {
+        return Err(PhysicsError::InvalidConstraint(format!(
+            "{label} is degenerate: {v}"
+        )));
+    }
+    Ok(v.normalize())
+}
+
+fn validate_frame(axis: Vec3, normal: Vec3, label: &str) -> Result<(Vec3, Vec3), PhysicsError> {
+    let a = validate_axis(axis, label)?;
+    validate_vec3(normal, label)?;
+    let ortho = normal - a * normal.dot(a);
+    if ortho.length_squared() < 1e-10 {
+        return Err(PhysicsError::InvalidConstraint(format!(
+            "{label} normal is degenerate or parallel to axis"
+        )));
+    }
+    Ok((a, ortho.normalize()))
+}
+
+fn validate_spring(spring: SpringSettings) -> Result<JPH_SpringSettings, PhysicsError> {
+    if !spring.frequency.is_finite() || spring.frequency < 0.0 {
+        return Err(PhysicsError::InvalidConstraint(format!(
+            "invalid spring frequency: {}",
+            spring.frequency
+        )));
+    }
+    if !spring.damping.is_finite() || spring.damping < 0.0 {
+        return Err(PhysicsError::InvalidConstraint(format!(
+            "invalid spring damping: {}",
+            spring.damping
+        )));
+    }
+    Ok(JPH_SpringSettings {
+        mode: JPH_SPRING_MODE_FREQUENCY_AND_DAMPING,
+        frequencyOrStiffness: spring.frequency,
+        damping: spring.damping,
+    })
+}
+
+fn body_com_offset(body: *const JPH_Body) -> Vec3 {
+    let mut xyz = [0.0f32; 3];
+    // SAFETY: `body` is a live Jolt body pointer or `Body::sFixedToWorld`.
+    unsafe { engine_jolt_body_com_offset(body, xyz.as_mut_ptr()) };
+    Vec3::from_array(xyz)
+}
+
 /// A Jolt physics world.
 pub struct JoltBackend {
     system: *mut JPH_PhysicsSystem,
@@ -495,7 +836,10 @@ pub struct JoltBackend {
     ray_scratch: RefCell<Vec<RawRayHit>>,
     shape_scratch: RefCell<Vec<JPH_ShapeCastResult>>,
     contact_scratch: RefCell<Vec<EngineJoltCharacterContact>>,
-    constraints: Vec<*mut JPH_Constraint>,
+    constraints: Vec<ConstraintSlot>,
+    free_constraints: Vec<u32>,
+    live_constraint_count: usize,
+    collision_filter: CollisionFilterGraph,
     bodies: BTreeMap<JPH_BodyID, BodyInfo>,
     /// World gravity as last set.
     gravity: Vec3,
@@ -515,6 +859,33 @@ impl core::fmt::Debug for JoltBackend {
 }
 
 impl JoltBackend {
+    /// Connected-component size above which per-pair collision filtering switches from
+    /// `JPH::GroupFilterTable` ($O(N^2)$ bits) to `EngineSparsePairFilter` ($O(E)$ sorted
+    /// pairs).
+    pub const SPARSE_FILTER_THRESHOLD: usize = 64;
+
+    /// Overrides the connected-component size threshold for switching from
+    /// `JPH::GroupFilterTable` to `EngineSparsePairFilter` (for tests and benchmarks).
+    pub fn set_sparse_filter_threshold(&mut self, threshold: usize) {
+        self.collision_filter.sparse_threshold = threshold;
+    }
+
+    /// Number of currently live constraints.
+    pub fn live_constraints(&self) -> usize {
+        self.live_constraint_count
+    }
+
+    /// Length of the internal constraint slot table (bounded by peak simultaneous live
+    /// constraints thanks to slot reuse).
+    pub fn constraint_slot_capacity(&self) -> usize {
+        self.constraints.len()
+    }
+
+    /// Approximate heap bytes currently held by active joint collision group filters.
+    pub fn collision_filter_bytes(&self) -> usize {
+        self.collision_filter.total_filter_bytes()
+    }
+
     /// Runs the multithreaded steps' jobs on the engine's pool `jobs` (review 2 §3.10, ADR
     /// 0002 addendum) instead of Jolt's own threads, which then never start: one set of
     /// threads for the frame's work, placed by the engine. `None`: Jolt's own threads
@@ -658,6 +1029,9 @@ impl JoltBackend {
                 shape_scratch: RefCell::new(Vec::new()),
                 contact_scratch: RefCell::new(Vec::new()),
                 constraints: Vec::new(),
+                free_constraints: Vec::new(),
+                live_constraint_count: 0,
+                collision_filter: CollisionFilterGraph::new(Self::SPARSE_FILTER_THRESHOLD),
                 bodies: BTreeMap::new(),
                 gravity: settings.gravity,
                 gravity_dirty: false,
@@ -1150,6 +1524,8 @@ impl PhysicsBackend for JoltBackend {
     fn destroy_body(&mut self, body: BodyId) {
         let raw = body.0 as JPH_BodyID;
         if let Some(info) = self.bodies.remove(&raw) {
+            self.collision_filter
+                .remove_body(self.ext, &self.bodies, raw);
             if matches!(info.gravity, GravityMode::Custom(_) | GravityMode::Fields) {
                 self.gravity_dirty = true;
             }
@@ -1267,121 +1643,316 @@ impl PhysicsBackend for JoltBackend {
     }
 
     fn create_constraint(&mut self, desc: &ConstraintDesc) -> Result<ConstraintId, PhysicsError> {
-        let (a, b) = match *desc {
-            ConstraintDesc::Fixed { a, b }
-            | ConstraintDesc::Point { a, b, .. }
-            | ConstraintDesc::Hinge { a, b, .. }
-            | ConstraintDesc::Distance { a, b, .. }
-            | ConstraintDesc::Slider { a, b, .. } => (a, b),
+        if desc.b == Some(desc.a) {
+            return Err(PhysicsError::InvalidConstraint(String::from(
+                "cannot constrain a body to itself",
+            )));
+        }
+        let body1 = self.body_ptr_for_constraint(Some(desc.a))?;
+        let body2 = self.body_ptr_for_constraint(desc.b)?;
+        let (space_raw, com1, com2) = match desc.space {
+            ConstraintSpace::World => (JPH_CONSTRAINT_SPACE_WORLD, Vec3::ZERO, Vec3::ZERO),
+            ConstraintSpace::Local => (
+                JPH_CONSTRAINT_SPACE_LOCAL_TO_BODY_COM,
+                body_com_offset(body1),
+                body_com_offset(body2),
+            ),
         };
-        let body1 = self.body_ptr_for_constraint(Some(a))?;
-        let body2 = self.body_ptr_for_constraint(b)?;
-        let perpendicular = |axis: Vec3| axis.any_orthonormal_vector();
-        // SAFETY: settings initialized by Jolt's defaults, then filled in world space;
-        // bodies are live (checked above).
-        let constraint = unsafe {
-            match *desc {
-                ConstraintDesc::Fixed { .. } => {
-                    let mut s = MaybeUninit::<JPH_FixedConstraintSettings>::zeroed();
-                    JPH_FixedConstraintSettings_Init(s.as_mut_ptr());
-                    let mut s = s.assume_init();
-                    s.autoDetectPoint = true;
-                    JPH_FixedConstraint_Create(&s, body1, body2)
+        let to_space1 = |p: Vec3| p - com1;
+        let to_space2 = |p: Vec3| p - com2;
+
+        // SAFETY: settings are initialized with Jolt's defaults, validated above, and
+        // passed live body pointers.
+        let constraint = match desc.kind {
+            ConstraintKind::Fixed {
+                anchor_a,
+                anchor_b,
+                axis_x_a,
+                axis_y_a,
+                axis_x_b,
+                axis_y_b,
+                auto_detect,
+            } => {
+                let use_auto = desc.space == ConstraintSpace::World && auto_detect;
+                let mut s = MaybeUninit::<JPH_FixedConstraintSettings>::zeroed();
+                // SAFETY: initializes `s`.
+                unsafe { JPH_FixedConstraintSettings_Init(s.as_mut_ptr()) };
+                // SAFETY: initialized by `Init`.
+                let mut s = unsafe { s.assume_init() };
+                s.space = space_raw;
+                s.autoDetectPoint = use_auto;
+                if !use_auto {
+                    let p1 = to_space1(validate_vec3(anchor_a, "fixed anchor_a")?);
+                    let p2 = to_space2(validate_vec3(anchor_b, "fixed anchor_b")?);
+                    let (xa, ya) = validate_frame(axis_x_a, axis_y_a, "fixed frame_a")?;
+                    let (xb, yb) = validate_frame(axis_x_b, axis_y_b, "fixed frame_b")?;
+                    s.point1 = v3(p1);
+                    s.point2 = v3(p2);
+                    s.axisX1 = v3(xa);
+                    s.axisY1 = v3(ya);
+                    s.axisX2 = v3(xb);
+                    s.axisY2 = v3(yb);
                 }
-                ConstraintDesc::Point { anchor, .. } => {
-                    let mut s = MaybeUninit::<JPH_PointConstraintSettings>::zeroed();
-                    JPH_PointConstraintSettings_Init(s.as_mut_ptr());
-                    let mut s = s.assume_init();
-                    s.space = JPH_CONSTRAINT_SPACE_WORLD;
-                    s.point1 = v3(anchor);
-                    s.point2 = v3(anchor);
-                    JPH_PointConstraint_Create(&s, body1, body2)
-                }
-                ConstraintDesc::Hinge {
-                    anchor,
-                    axis,
-                    limits,
-                    ..
-                } => {
-                    let mut s = MaybeUninit::<JPH_HingeConstraintSettings>::zeroed();
-                    JPH_HingeConstraintSettings_Init(s.as_mut_ptr());
-                    let mut s = s.assume_init();
-                    s.space = JPH_CONSTRAINT_SPACE_WORLD;
-                    let axis = axis.normalize_or(Vec3::Y);
-                    s.point1 = v3(anchor);
-                    s.point2 = v3(anchor);
-                    s.hingeAxis1 = v3(axis);
-                    s.hingeAxis2 = v3(axis);
-                    s.normalAxis1 = v3(perpendicular(axis));
-                    s.normalAxis2 = v3(perpendicular(axis));
-                    if let Some((min, max)) = limits {
-                        s.limitsMin = min;
-                        s.limitsMax = max;
+                // SAFETY: valid settings and live bodies.
+                unsafe { JPH_FixedConstraint_Create(&s, body1, body2) }
+            }
+            ConstraintKind::Point { anchor_a, anchor_b } => {
+                let p1 = to_space1(validate_vec3(anchor_a, "point anchor_a")?);
+                let p2 = to_space2(validate_vec3(anchor_b, "point anchor_b")?);
+                let mut s = MaybeUninit::<JPH_PointConstraintSettings>::zeroed();
+                // SAFETY: initializes `s`.
+                unsafe { JPH_PointConstraintSettings_Init(s.as_mut_ptr()) };
+                // SAFETY: initialized by `Init`.
+                let mut s = unsafe { s.assume_init() };
+                s.space = space_raw;
+                s.point1 = v3(p1);
+                s.point2 = v3(p2);
+                // SAFETY: valid settings and live bodies.
+                unsafe { JPH_PointConstraint_Create(&s, body1, body2) }
+            }
+            ConstraintKind::Hinge {
+                anchor_a,
+                anchor_b,
+                axis_a,
+                normal_a,
+                axis_b,
+                normal_b,
+                limits,
+                spring,
+            } => {
+                let p1 = to_space1(validate_vec3(anchor_a, "hinge anchor_a")?);
+                let p2 = to_space2(validate_vec3(anchor_b, "hinge anchor_b")?);
+                let (ha, na) = validate_frame(axis_a, normal_a, "hinge frame_a")?;
+                let (hb, mut nb) = validate_frame(axis_b, normal_b, "hinge frame_b")?;
+                let spring_raw = validate_spring(spring)?;
+                let mut lim_min = -core::f32::consts::PI;
+                let mut lim_max = core::f32::consts::PI;
+                if let Some((min, max)) = limits {
+                    if !min.is_finite() || !max.is_finite() || min > max {
+                        return Err(PhysicsError::InvalidConstraint(format!(
+                            "invalid hinge limits: ({min}, {max})"
+                        )));
                     }
-                    JPH_HingeConstraint_Create(&s, body1, body2)
-                }
-                ConstraintDesc::Distance {
-                    anchor_a,
-                    anchor_b,
-                    min,
-                    max,
-                    ..
-                } => {
-                    let mut s = MaybeUninit::<JPH_DistanceConstraintSettings>::zeroed();
-                    JPH_DistanceConstraintSettings_Init(s.as_mut_ptr());
-                    let mut s = s.assume_init();
-                    s.space = JPH_CONSTRAINT_SPACE_WORLD;
-                    s.point1 = v3(anchor_a);
-                    s.point2 = v3(anchor_b);
-                    s.minDistance = min;
-                    s.maxDistance = max;
-                    JPH_DistanceConstraint_Create(&s, body1, body2)
-                }
-                ConstraintDesc::Slider {
-                    anchor,
-                    axis,
-                    limits,
-                    ..
-                } => {
-                    let mut s = MaybeUninit::<JPH_SliderConstraintSettings>::zeroed();
-                    JPH_SliderConstraintSettings_Init(s.as_mut_ptr());
-                    let mut s = s.assume_init();
-                    s.space = JPH_CONSTRAINT_SPACE_WORLD;
-                    let axis = axis.normalize_or(Vec3::X);
-                    s.autoDetectPoint = false;
-                    s.point1 = v3(anchor);
-                    s.point2 = v3(anchor);
-                    s.sliderAxis1 = v3(axis);
-                    s.sliderAxis2 = v3(axis);
-                    s.normalAxis1 = v3(perpendicular(axis));
-                    s.normalAxis2 = v3(perpendicular(axis));
-                    if let Some((min, max)) = limits {
-                        s.limitsMin = min;
-                        s.limitsMax = max;
+                    let pi = core::f32::consts::PI;
+                    if min < -pi - 1e-4 || max > pi + 1e-4 {
+                        return Err(PhysicsError::InvalidConstraint(format!(
+                            "hinge limits out of [-pi, pi]: ({min}, {max})"
+                        )));
                     }
-                    JPH_SliderConstraint_Create(&s, body1, body2)
+                    let mut lo = min.clamp(-pi, pi);
+                    let mut hi = max.clamp(-pi, pi);
+                    // Jolt requires `limitsMin <= 0 <= limitsMax`. If the range excludes
+                    // 0, shift the body-B reference normal to the midpoint of `[lo, hi]`.
+                    if lo > 0.0 || hi < 0.0 {
+                        let shift = 0.5 * (lo + hi);
+                        nb = (Quat::from_axis_angle(hb, -shift) * nb).normalize();
+                        lo -= shift;
+                        hi -= shift;
+                    }
+                    lim_min = lo;
+                    lim_max = hi;
                 }
+                let mut s = MaybeUninit::<JPH_HingeConstraintSettings>::zeroed();
+                // SAFETY: initializes `s`.
+                unsafe { JPH_HingeConstraintSettings_Init(s.as_mut_ptr()) };
+                // SAFETY: initialized by `Init`.
+                let mut s = unsafe { s.assume_init() };
+                s.space = space_raw;
+                s.point1 = v3(p1);
+                s.point2 = v3(p2);
+                s.hingeAxis1 = v3(ha);
+                s.normalAxis1 = v3(na);
+                s.hingeAxis2 = v3(hb);
+                s.normalAxis2 = v3(nb);
+                s.limitsMin = lim_min;
+                s.limitsMax = lim_max;
+                s.limitsSpringSettings = spring_raw;
+                // SAFETY: valid settings and live bodies.
+                unsafe { JPH_HingeConstraint_Create(&s, body1, body2) }
+            }
+            ConstraintKind::Distance {
+                anchor_a,
+                anchor_b,
+                min,
+                max,
+                spring,
+            } => {
+                let p1 = to_space1(validate_vec3(anchor_a, "distance anchor_a")?);
+                let p2 = to_space2(validate_vec3(anchor_b, "distance anchor_b")?);
+                if !min.is_finite() || !max.is_finite() {
+                    return Err(PhysicsError::InvalidConstraint(format!(
+                        "non-finite distance limits: ({min}, {max})"
+                    )));
+                }
+                if min >= 0.0 && max >= 0.0 && min > max {
+                    return Err(PhysicsError::InvalidConstraint(format!(
+                        "invalid distance limits: min {min} > max {max}"
+                    )));
+                }
+                let spring_raw = validate_spring(spring)?;
+                let mut s = MaybeUninit::<JPH_DistanceConstraintSettings>::zeroed();
+                // SAFETY: initializes `s`.
+                unsafe { JPH_DistanceConstraintSettings_Init(s.as_mut_ptr()) };
+                // SAFETY: initialized by `Init`.
+                let mut s = unsafe { s.assume_init() };
+                s.space = space_raw;
+                s.point1 = v3(p1);
+                s.point2 = v3(p2);
+                s.minDistance = min;
+                s.maxDistance = max;
+                s.limitsSpringSettings = spring_raw;
+                // SAFETY: valid settings and live bodies.
+                unsafe { JPH_DistanceConstraint_Create(&s, body1, body2) }
+            }
+            ConstraintKind::Slider {
+                anchor_a,
+                anchor_b,
+                axis_a,
+                normal_a,
+                axis_b,
+                normal_b,
+                limits,
+                spring,
+            } => {
+                let mut p1 = to_space1(validate_vec3(anchor_a, "slider anchor_a")?);
+                let p2 = to_space2(validate_vec3(anchor_b, "slider anchor_b")?);
+                let (sa, na) = validate_frame(axis_a, normal_a, "slider frame_a")?;
+                let (sb, nb) = validate_frame(axis_b, normal_b, "slider frame_b")?;
+                let spring_raw = validate_spring(spring)?;
+                let mut lim_min = -f32::MAX;
+                let mut lim_max = f32::MAX;
+                if let Some((min, max)) = limits {
+                    if !min.is_finite() || !max.is_finite() || min > max {
+                        return Err(PhysicsError::InvalidConstraint(format!(
+                            "invalid slider limits: ({min}, {max})"
+                        )));
+                    }
+                    let mut lo = min;
+                    let mut hi = max;
+                    // Jolt requires `limitsMin <= 0 <= limitsMax`. If the range excludes
+                    // 0, shift `point1` along `axis_a` by the midpoint so the range straddles 0.
+                    if lo > 0.0 || hi < 0.0 {
+                        let shift = 0.5 * (lo + hi);
+                        p1 += sa * shift;
+                        lo -= shift;
+                        hi -= shift;
+                    }
+                    lim_min = lo;
+                    lim_max = hi;
+                }
+                let mut s = MaybeUninit::<JPH_SliderConstraintSettings>::zeroed();
+                // SAFETY: initializes `s`.
+                unsafe { JPH_SliderConstraintSettings_Init(s.as_mut_ptr()) };
+                // SAFETY: initialized by `Init`.
+                let mut s = unsafe { s.assume_init() };
+                s.space = space_raw;
+                s.autoDetectPoint = false;
+                s.point1 = v3(p1);
+                s.point2 = v3(p2);
+                s.sliderAxis1 = v3(sa);
+                s.normalAxis1 = v3(na);
+                s.sliderAxis2 = v3(sb);
+                s.normalAxis2 = v3(nb);
+                s.limitsMin = lim_min;
+                s.limitsMax = lim_max;
+                s.limitsSpringSettings = spring_raw;
+                // SAFETY: valid settings and live bodies.
+                unsafe { JPH_SliderConstraint_Create(&s, body1, body2) }
             }
         };
         if constraint.is_null() {
             return Err(PhysicsError::Full("constraints"));
         }
-        // SAFETY: a new constraint between live bodies.
-        unsafe { JPH_PhysicsSystem_AddConstraint(self.system, constraint) };
-        self.constraints.push(constraint);
-        Ok(ConstraintId((self.constraints.len() - 1) as u64))
+
+        let body_a = desc.a.0 as JPH_BodyID;
+        let body_b = desc.b.map(|id| id.0 as JPH_BodyID);
+        // SAFETY: a new constraint between live bodies; wake dynamic endpoints so newly
+        // constrained sleeping bodies respond immediately.
+        unsafe {
+            JPH_PhysicsSystem_AddConstraint(self.system, constraint);
+            engine_jolt_activate_body_if_dynamic(self.ext, body_a);
+            if let Some(b) = body_b {
+                engine_jolt_activate_body_if_dynamic(self.ext, b);
+            }
+        }
+
+        let disabled_pair = if !desc.collide_connected
+            && let Some(b) = body_b
+        {
+            Some(
+                self.collision_filter
+                    .disable_pair(self.ext, &self.bodies, body_a, b),
+            )
+        } else {
+            None
+        };
+
+        self.live_constraint_count += 1;
+        if let Some(index) = self.free_constraints.pop() {
+            let slot = &mut self.constraints[index as usize];
+            slot.ptr = constraint;
+            slot.body_a = body_a;
+            slot.body_b = body_b;
+            slot.disabled_pair = disabled_pair;
+            Ok(pack_constraint_id(index, slot.generation))
+        } else {
+            let Ok(index) = u32::try_from(self.constraints.len()) else {
+                // SAFETY: undo the add before returning an error.
+                unsafe {
+                    JPH_PhysicsSystem_RemoveConstraint(self.system, constraint);
+                    JPH_Constraint_Destroy(constraint);
+                }
+                if let Some(pair) = disabled_pair {
+                    self.collision_filter
+                        .enable_pair(self.ext, &self.bodies, pair);
+                }
+                self.live_constraint_count -= 1;
+                return Err(PhysicsError::Full("constraints"));
+            };
+            self.constraints.push(ConstraintSlot {
+                ptr: constraint,
+                generation: 1,
+                body_a,
+                body_b,
+                disabled_pair,
+            });
+            Ok(pack_constraint_id(index, 1))
+        }
     }
 
     fn destroy_constraint(&mut self, constraint: ConstraintId) {
-        if let Some(slot) = self.constraints.get_mut(constraint.0 as usize)
-            && !slot.is_null()
-        {
-            // SAFETY: a constraint added to this system.
-            unsafe {
-                JPH_PhysicsSystem_RemoveConstraint(self.system, *slot);
-                JPH_Constraint_Destroy(*slot);
+        let (index, generation) = unpack_constraint_id(constraint);
+        let Some(slot) = self.constraints.get_mut(index) else {
+            return;
+        };
+        if slot.ptr.is_null() || slot.generation != generation {
+            return;
+        }
+        let ptr = slot.ptr;
+        let body_a = slot.body_a;
+        let body_b = slot.body_b;
+        let disabled_pair = slot.disabled_pair.take();
+        slot.ptr = core::ptr::null_mut();
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free_constraints.push(index as u32);
+        self.live_constraint_count -= 1;
+
+        // SAFETY: a live constraint of this system.
+        unsafe {
+            JPH_PhysicsSystem_RemoveConstraint(self.system, ptr);
+            JPH_Constraint_Destroy(ptr);
+            if self.bodies.contains_key(&body_a) {
+                engine_jolt_activate_body_if_dynamic(self.ext, body_a);
             }
-            *slot = core::ptr::null_mut();
+            if let Some(b) = body_b
+                && self.bodies.contains_key(&b)
+            {
+                engine_jolt_activate_body_if_dynamic(self.ext, b);
+            }
+        }
+        if let Some(pair) = disabled_pair {
+            self.collision_filter
+                .enable_pair(self.ext, &self.bodies, pair);
         }
     }
 
@@ -1854,7 +2425,7 @@ impl PhysicsBackend for JoltBackend {
 
     fn save_state(&self, out: &mut PhysicsSnapshot) -> Result<(), PhysicsError> {
         engine_profiler::zone!("physics::jolt::save_state");
-        let live_constraints = self.constraints.iter().filter(|c| !c.is_null()).count();
+        let live_constraints = self.live_constraint_count;
         let buffer = out.buffer_mut();
         buffer.clear();
         for word in [
@@ -1901,7 +2472,7 @@ impl PhysicsBackend for JoltBackend {
                 "not a Jolt backend snapshot",
             ));
         }
-        let live_constraints = self.constraints.iter().filter(|c| !c.is_null()).count();
+        let live_constraints = self.live_constraint_count;
         if word(1) != Some(self.bodies.len() as u32)
             || word(2) != Some(live_constraints as u32)
             || word(3) != Some(self.characters.len() as u32)
@@ -1992,10 +2563,10 @@ impl Drop for JoltBackend {
             for info in self.characters.values() {
                 engine_jolt_character_destroy(self.ext, info.handle);
             }
-            for &constraint in &self.constraints {
-                if !constraint.is_null() {
-                    JPH_PhysicsSystem_RemoveConstraint(self.system, constraint);
-                    JPH_Constraint_Destroy(constraint);
+            for slot in &self.constraints {
+                if !slot.ptr.is_null() {
+                    JPH_PhysicsSystem_RemoveConstraint(self.system, slot.ptr);
+                    JPH_Constraint_Destroy(slot.ptr);
                 }
             }
             for &id in self.bodies.keys() {

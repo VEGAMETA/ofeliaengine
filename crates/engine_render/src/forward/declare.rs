@@ -25,6 +25,7 @@ impl ForwardRenderer {
         layout: &Layout,
         imported: &Imported<'g>,
         capture_shadow: Option<&CaptureShadow>,
+        debug_mode: LightingDebugMode,
     ) -> Option<ForwardPasses> {
         let names = if setup.capture {
             &CAPTURE_NAMES
@@ -32,7 +33,17 @@ impl ForwardRenderer {
             &VIEW_NAMES
         };
         let (color, depth) = (view.color, view.depth);
-        let load = view.clear.map_or(LoadOp::Load, LoadOp::Clear);
+        let debug_mode = if setup.capture {
+            LightingDebugMode::Lit
+        } else {
+            debug_mode
+        };
+        let direct_only = debug_mode == LightingDebugMode::DirectLighting;
+        let load = if direct_only {
+            LoadOp::Clear([0.0, 0.0, 0.0, 1.0])
+        } else {
+            view.clear.map_or(LoadOp::Load, LoadOp::Clear)
+        };
         let depth_clear = LoadOp::Clear([1.0, 0.0, 0.0, 0.0]);
         let Setup {
             depth_desc,
@@ -53,6 +64,10 @@ impl ForwardRenderer {
         } else {
             Some(self.msaa_pipelines(samples)?)
         };
+        let debug_pipelines = self
+            .lighting_debug
+            .as_deref()
+            .filter(|_| debug_mode.needs_pipelines() && ms.is_none());
         let single = |format| TextureDesc::new_2d(format, depth_desc.width, depth_desc.height);
         let multi = |format| TextureDesc {
             samples,
@@ -127,7 +142,12 @@ impl ForwardRenderer {
         };
         // The environment, imported (and rebuilt if needed) by the caller.
         let world_from_clip = clip_from_world.inverse();
-        let environment = imported.environment;
+        let env_sun_color = imported.environment.and_then(|e| e.sun_color);
+        let environment = if direct_only {
+            None
+        } else {
+            imported.environment
+        };
         let atmosphere = environment.and_then(|e| e.atmosphere);
         // Local lights: culled, sorted and binned on the CPU (ADR 0045).
         let axis = ViewAxis::new(unjittered);
@@ -236,6 +256,12 @@ impl ForwardRenderer {
         // views, never in a probe's capture. Their constants (and visible probes) go to the
         // ring before the shading.
         let reflection_passes = self.reflections.as_ref().filter(|_| {
+            if direct_only || debug_mode == LightingDebugMode::IndirectGi {
+                return false;
+            }
+            if debug_mode == LightingDebugMode::Reflections {
+                return !capture && ms.is_none() && debug_pipelines.is_some();
+            }
             self.reflections_on && view.features.reflections && !capture && view.reflections.any()
         });
         let prepared = match (reflection_passes, environment) {
@@ -252,15 +278,23 @@ impl ForwardRenderer {
             ),
             _ => None,
         };
-        // Whether the view reflects anything: visible probes or screen-space reflections.
-        let reflecting = prepared.is_some_and(|p| p.probes > 0 || p.ssr.is_some());
+        let reflections_debug = debug_mode == LightingDebugMode::Reflections
+            && debug_pipelines.is_some()
+            && prepared.is_some();
+        let skip_shading = debug_mode == LightingDebugMode::IndirectGi
+            || (debug_mode == LightingDebugMode::Reflections && !reflections_debug);
+        // Whether the view reflects anything: visible probes, screen-space reflections,
+        // or the reflections debug pass.
+        let reflecting =
+            reflections_debug || prepared.is_some_and(|p| p.probes > 0 || p.ssr.is_some());
         // Decals (ADR 0082): culled and binned for the view, then drawn into the decal
         // buffer after the depth prepass. Not in probe captures or multisampled views.
         let decals = self
             .decals
             .as_deref()
             .filter(|_| {
-                self.decals_on
+                !skip_shading
+                    && self.decals_on
                     && view.features.decals
                     && !capture
                     && ms.is_none()
@@ -276,7 +310,9 @@ impl ForwardRenderer {
         // reads. Not in multisampled views, nor before the volume's first update, nor a
         // screen GI in probe captures.
         let gi_view = view.gi.filter(|g| {
-            self.gi_on
+            !direct_only
+                && !skip_shading
+                && self.gi_on
                 && view.features.global_illumination
                 && ms.is_none()
                 && self.gi.is_some()
@@ -289,13 +325,15 @@ impl ForwardRenderer {
         // Probe captures draw without it.
         let ao = self
             .ao_settings
-            .filter(|_| view.features.ambient_occlusion && !capture)
+            .filter(|_| {
+                !direct_only && !skip_shading && view.features.ambient_occlusion && !capture
+            })
             .zip(view.camera.view_space())
             .zip(self.ao.as_ref());
         // The sun's contact shadows (ADR 0071) need it too.
         let contact = self
             .contact_settings
-            .filter(|_| view.features.contact_shadows && !capture)
+            .filter(|_| !skip_shading && view.features.contact_shadows && !capture)
             .zip(view.camera.view_space())
             .zip(self.contact.as_ref());
         // As do multisampled targets, subsurface materials (their pass follows the forward
@@ -307,8 +345,9 @@ impl ForwardRenderer {
             .zip(self.vsm_draw())
             .zip(vsm_layout)
             .zip(ViewAxis::new(unjittered))
-            .filter(|_| vsm_on);
+            .filter(|_| !skip_shading && vsm_on);
         let prepass = ms.is_some()
+            || skip_shading
             || (self.depth_prepass && view.features.depth_prepass)
             || ao.is_some()
             || subsurface_draws
@@ -430,12 +469,15 @@ impl ForwardRenderer {
             to_light: (-view.light.direction.normalize_or(Vec3::NEG_Y))
                 .extend(0.0)
                 .to_array(),
-            light_color: environment
-                .and_then(|e| e.sun_color)
+            light_color: env_sun_color
                 .unwrap_or(view.light.color)
                 .extend(0.0)
                 .to_array(),
-            ambient: view.light.ambient.extend(0.0).to_array(),
+            ambient: if direct_only {
+                [0.0; 4]
+            } else {
+                view.light.ambient.extend(0.0).to_array()
+            },
             planes: Frustum::from_clip_from_world(view.camera.clip_from_world)
                 .planes
                 .map(|p| p.to_array()),
@@ -1621,8 +1663,13 @@ impl ForwardRenderer {
                 }
             }
         };
-        // The depth is needed after the frame's passes for motion vectors and upsampling.
-        let depth_store = if velocity.is_some() || environment.is_some() {
+        // The depth is needed after the frame's passes for motion vectors, upsampling,
+        // and probe sphere overlays.
+        let probe_overlay = matches!(
+            debug_mode,
+            LightingDebugMode::GiProbes | LightingDebugMode::ProbeStatus
+        );
+        let depth_store = if velocity.is_some() || environment.is_some() || probe_overlay {
             StoreOp::Store
         } else {
             StoreOp::DontCare
@@ -1732,37 +1779,61 @@ impl ForwardRenderer {
                         Some(d.passes.add_prepared(fg, bindless, read_depth, prepared));
                 }
                 targets.gi = gi_resolve.add(fg, ring, bindless);
-                let ao_texture = targets.ao;
-                let contact_texture = targets.contact;
-                let decal_texture = targets.decals;
-                let gi_texture = targets.gi;
-                shading_pass(
-                    fg,
-                    names.forward,
-                    &geometry,
-                    &materials,
-                    shadow_map,
-                    culled,
-                    visible,
-                    targets,
-                    true,
-                    depth,
-                    depth_use,
-                    scene_instances,
-                )
-                .execute(move |ctx| {
-                    draw_phase(
-                        ctx,
-                        main_pipelines,
+                if skip_shading {
+                    if debug_mode == LightingDebugMode::IndirectGi
+                        && let (Some(debug), Some(ViewGi::Probes { volume, .. })) =
+                            (debug_pipelines, view.gi)
+                        && volume.has_light()
+                    {
+                        debug.add_indirect_gi_pass(
+                            fg,
+                            ring,
+                            bindless,
+                            volume,
+                            color,
+                            read_depth,
+                            [depth_desc.width, depth_desc.height],
+                            clip_from_world,
+                            view.camera.position,
+                        )?;
+                    } else {
+                        fg.add_pass("lighting debug clear")
+                            .color(color, LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), StoreOp::Store)
+                            .execute(|_| {});
+                    }
+                } else {
+                    let ao_texture = targets.ao;
+                    let contact_texture = targets.contact;
+                    let decal_texture = targets.decals;
+                    let gi_texture = targets.gi;
+                    shading_pass(
+                        fg,
+                        names.forward,
+                        &geometry,
+                        &materials,
+                        shadow_map,
+                        culled,
+                        visible,
+                        targets,
                         true,
-                        PHASE_ALL,
-                        PLAIN_STATES,
-                        ao_texture,
-                        contact_texture,
-                        decal_texture,
-                        gi_texture,
+                        depth,
+                        depth_use,
+                        scene_instances,
                     )
-                });
+                    .execute(move |ctx| {
+                        draw_phase(
+                            ctx,
+                            main_pipelines,
+                            true,
+                            PHASE_ALL,
+                            PLAIN_STATES,
+                            ao_texture,
+                            contact_texture,
+                            decal_texture,
+                            gi_texture,
+                        )
+                    });
+                }
                 ForwardPasses {
                     instances: instance_count,
                     batches: batch_count,
@@ -1964,48 +2035,72 @@ impl ForwardRenderer {
                             Some(d.passes.add_prepared(fg, bindless, read_depth, prepared));
                     }
                     targets.gi = gi_resolve.add(fg, ring, bindless);
-                    let ao_texture = targets.ao;
-                    let contact_texture = targets.contact;
-                    let decal_texture = targets.decals;
-                    let gi_texture = targets.gi;
-                    shading_pass(
-                        fg,
-                        names.forward,
-                        &geometry,
-                        &materials,
-                        shadow_map,
-                        culled,
-                        visible,
-                        targets,
-                        true,
-                        depth,
-                        DepthUse::ReadOnly,
-                        scene_instances,
-                    )
-                    .execute(move |ctx| {
-                        draw_phase(
-                            ctx,
-                            main_pipelines,
+                    if skip_shading {
+                        if debug_mode == LightingDebugMode::IndirectGi
+                            && let (Some(debug), Some(ViewGi::Probes { volume, .. })) =
+                                (debug_pipelines, view.gi)
+                            && volume.has_light()
+                        {
+                            debug.add_indirect_gi_pass(
+                                fg,
+                                ring,
+                                bindless,
+                                volume,
+                                color,
+                                read_depth,
+                                [depth_desc.width, depth_desc.height],
+                                clip_from_world,
+                                view.camera.position,
+                            )?;
+                        } else {
+                            fg.add_pass("lighting debug clear")
+                                .color(color, LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), StoreOp::Store)
+                                .execute(|_| {});
+                        }
+                    } else {
+                        let ao_texture = targets.ao;
+                        let contact_texture = targets.contact;
+                        let decal_texture = targets.decals;
+                        let gi_texture = targets.gi;
+                        shading_pass(
+                            fg,
+                            names.forward,
+                            &geometry,
+                            &materials,
+                            shadow_map,
+                            culled,
+                            visible,
+                            targets,
                             true,
-                            PHASE_EARLY,
-                            PLAIN_STATES,
-                            ao_texture,
-                            contact_texture,
-                            decal_texture,
-                            gi_texture,
-                        );
-                        draw_phase(
-                            ctx,
-                            main_pipelines,
-                            true,
-                            PHASE_LATE,
-                            PLAIN_STATES,
-                            ao_texture,
-                            contact_texture,
-                            decal_texture,
-                            gi_texture,
-                        );
-                    });
+                            depth,
+                            DepthUse::ReadOnly,
+                            scene_instances,
+                        )
+                        .execute(move |ctx| {
+                            draw_phase(
+                                ctx,
+                                main_pipelines,
+                                true,
+                                PHASE_EARLY,
+                                PLAIN_STATES,
+                                ao_texture,
+                                contact_texture,
+                                decal_texture,
+                                gi_texture,
+                            );
+                            draw_phase(
+                                ctx,
+                                main_pipelines,
+                                true,
+                                PHASE_LATE,
+                                PLAIN_STATES,
+                                ao_texture,
+                                contact_texture,
+                                decal_texture,
+                                gi_texture,
+                            );
+                        });
+                    }
                 } else {
                     shading_pass(
                         fg,
@@ -2058,7 +2153,9 @@ impl ForwardRenderer {
         };
         // Subsurface materials (ADR 0059): shaded after the others, also writing their
         // diffuse light and albedo, then scattered into the color target.
-        if let Some(pipelines) = subsurface.filter(|_| subsurface_draws) {
+        if let Some(pipelines) =
+            subsurface.filter(|_| subsurface_draws && !skip_shading && !reflections_debug)
+        {
             let variant =
                 usize::from(light_layout.count > 0) | usize::from(environment.is_some()) << 1;
             let irradiance = fg.create_texture("subsurface irradiance", multi(IRRADIANCE_FORMAT));
@@ -2304,21 +2401,39 @@ impl ForwardRenderer {
                         far: [far_depth, far_nr, far_weight],
                     })
                 });
-            let ssr = r.passes.add_view_passes(
-                fg,
-                bindless,
-                &prepared,
-                &ViewInputs {
-                    color,
-                    lit,
-                    depth: read_depth,
-                    normal_roughness,
-                    weight,
-                    environment: env,
-                    probes: imported.probes.map(|(_, t)| t),
-                },
-                composite,
-            );
+            let ssr = if let Some(debug) = debug_pipelines.filter(|_| reflections_debug) {
+                r.passes.add_debug_view_passes(
+                    fg,
+                    bindless,
+                    &prepared,
+                    &ViewInputs {
+                        color,
+                        lit,
+                        depth: read_depth,
+                        normal_roughness,
+                        weight,
+                        environment: env,
+                        probes: imported.probes.map(|(_, t)| t),
+                    },
+                    debug,
+                )
+            } else {
+                r.passes.add_view_passes(
+                    fg,
+                    bindless,
+                    &prepared,
+                    &ViewInputs {
+                        color,
+                        lit,
+                        depth: read_depth,
+                        normal_roughness,
+                        weight,
+                        environment: env,
+                        probes: imported.probes.map(|(_, t)| t),
+                    },
+                    composite,
+                )
+            };
             passes.reflections = Some(crate::reflections::ReflectionOutput {
                 normal_roughness,
                 weight,
@@ -2327,7 +2442,7 @@ impl ForwardRenderer {
         }
         // With an atmosphere or fog: the sky, aerial perspective and fog over the opaque
         // image (ADR 0069). A probe's capture fills its sky in its face copy instead.
-        if capture {
+        if capture || skip_shading || reflections_debug {
         } else if let (Some(env), Some(atmosphere)) = (environment, atmosphere) {
             // With MSAA per sample, from each sample's depth.
             crate::atmosphere::add_composite_pass(
@@ -2378,7 +2493,7 @@ impl ForwardRenderer {
                     .execute(|_| {});
                 mask
             });
-        if blended_commands > 0 {
+        if blended_commands > 0 && !skip_shading && !reflections_debug {
             let reactive_index = usize::from(reactive.is_some());
             // With the pages (ADR 0093 step 3d), the shading that looks them up.
             let pages = passes
@@ -2474,6 +2589,23 @@ impl ForwardRenderer {
                     );
                 }
             });
+        }
+        // GPU probe sphere overlays (E14.4, ADR 0088): read probe offsets, states and live
+        // irradiance atlas directly on the GPU, depth-tested against the lit scene.
+        if probe_overlay
+            && let (Some(debug), Some(ViewGi::Probes { volume, .. })) = (debug_pipelines, view.gi)
+            && volume.has_light()
+        {
+            debug.add_probe_spheres_pass(
+                fg,
+                ring,
+                bindless,
+                volume,
+                color,
+                depth,
+                clip_from_world,
+                debug_mode == LightingDebugMode::ProbeStatus,
+            )?;
         }
         let (Some(temporal), Some(velocity), Some(previous)) = (temporal, velocity, previous)
         else {

@@ -7,7 +7,8 @@
 //! guides.
 
 pub use crate::{
-    AudioListener, AudioSource, AudioSource3D, FrameParts, Game, Light2d, LightKind2d,
+    AudioListener, AudioSource, AudioSource3D, FrameParts, Game, Joint, Joint2d, JointDiagnostic,
+    JointKind, JointKind2d, JointTarget, Light2d, LightKind2d, LightingDebugMode, LightingStatus,
     MaterialFile, MaterialSlots, Mixer, Model, Network, Occluder2d, OccluderShape2d, PlayFrom,
     Player, PlayerSettings, ReverbZone, Room, Saves, Setup, ShadowMode2d, Sprite, Window, builtin,
 };

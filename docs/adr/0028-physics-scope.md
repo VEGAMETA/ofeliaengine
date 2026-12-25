@@ -71,3 +71,45 @@ CLAUDE.md §1 left 2D physics open: our own solver or Box2D v3.
   benchmark suite and determinism tests stay as the acceptance gate if P2 is reopened.
 - The 2D API is a concrete type (`World2d`), not a trait: there is no second 2D backend
   to abstract over.
+
+## Addendum (2026-12-24) — 2D physics joints on Box2D v3.2.0 (E14.3 Stage 2)
+
+Following Codex's approved E14.3 Stage 2 plan (separate `Joint2d` component for Box2D
+with `Revolute`, `Distance`, `Weld`, and `Prismatic`), 2D joint support is wired from the
+Box2D C shim through `ScenePhysics2d` and the editor:
+
+- **Box2D shim & `engine_physics2d` (`csrc/shim.c`, `src/lib.rs`):**
+  - Added `Joint2dId` (wrapping Box2D's generational `b2JointId` via `b2StoreJointId` /
+    `b2LoadJointId`), `Spring2d`, `Joint2dKind::{Revolute, Distance, Weld, Prismatic}`,
+    `Joint2dDesc`, `World2d::create_joint`, `World2d::destroy_joint`, and
+    `World2d::is_joint_valid`.
+  - World-anchored joints (`body_b: None`) attach to a lazily created internal shapeless
+    static ground body at `(0, 0)`, adding zero Box2D bodies to worlds without world joints.
+  - `Distance` sets `enableSpring = true` when `enableLimit` has `minLength < maxLength`
+    (with `hertz = 0.0` for slack ropes without spring force), matching Box2D v3.2.0's
+    solver rules.
+  - Native `collideConnected` filtering (`false` default), strict parameter validation
+    (`Physics2dError::InvalidJoint`), 10,000 create/destroy churn test, determinism check,
+    and zero steady-state allocations (`zero_alloc2d`: 0 allocations across 240 frames).
+- **Scene ECS `Joint2d` & save/load (`engine_app/src/joints2d.rs`, `physics2d.rs`, `player.rs`):**
+  - Reflected `Joint2d` component (`JointKind2d`, shared `JointTarget::{Body, World}` and
+    `JointDiagnostic`), authored on standalone entities decoupled from `Transform`
+    hierarchy (supporting multiple joints between the same pair of bodies). Missing
+    `body_b` in `Body` mode disables with `JointDiagnostic::MissingBodyB` rather than
+    silently pinning to the static world.
+  - Incremental `ScenePhysics2d::sync_joints` runs after `sync_colliders` and before
+    `World2d::step`, detaching dependent joints before any body is destroyed or recreated.
+    Zero extra work in scenes without `Joint2d`; zero steady-state allocations.
+  - `ScenePhysics2d::save` / `restore` (wired into `Player` saves) persists dynamic body
+    poses/velocities and each live joint's `BoundJoint2dFrame`, preserving exact rest
+    frames and limits when loading saves taken at non-zero revolute angles or prismatic
+    offsets. Live edits to limits, springs and collision policy also reuse the bound
+    frame while the bodies, joint kind, anchors and axis stay the same. A moving
+    slider therefore keeps the original zero when the user adjusts a stop.
+- **Editor authoring (`engine_editor`):**
+  - **Add → Physics → Joint 2D** and **Add Component → Joint2d** auto-fill `body_a` /
+    `body_b` unparented; filtered inspector edits `Revolute` limits in degrees and
+    `Prismatic` / `Distance` limits in metres; entity pickers and zero-alloc `Joint 2D
+    Warning` diagnostics; XY-plane viewport gizmos and draggable Anchor A/B handles with
+    Undo/Redo and cross-root duplication remap; Play/Stop parity and zero steady-state
+    editor allocations verified on both RTX 4060 Ti and Radeon 2-CU.
