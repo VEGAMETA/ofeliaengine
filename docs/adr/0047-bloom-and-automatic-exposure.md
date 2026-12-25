@@ -120,6 +120,9 @@ ref-1, release, Sponza at 1920 × 1080, GPU µs (medians):
   component (`PostBloom`, `PostAutoExposure`) resolved in deterministic order:
   `Engine/Project defaults → Global PostProcess (entity without Camera, lowest Entity::index()
   on duplicates) → Camera PostProcess → Editor viewport overrides → ViewSettings`.
+- Numeric edit ranges for Camera belong to the inspector. Reflection bounds also apply
+  during scene loading, which would change a 2D camera's signed near plane and zero
+  field of view, or truncate a fixed exposure above 16×.
 - **Exposure responsibility split.** Fixed vs Auto (`Camera.auto_exposure`), Fixed linear
   multiplier (`Camera.exposure`, neutral `1.0`), and Auto EV compensation (`Camera.exposure`,
   neutral `0.0 EV`) stay on `Camera`. Histogram and adaptation settings (`min_exposure`,

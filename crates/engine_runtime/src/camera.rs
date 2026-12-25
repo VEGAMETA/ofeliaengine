@@ -34,22 +34,17 @@ use engine_render::post::ToneCurve;
 #[repr(C)]
 pub struct Camera {
     /// Vertical field of view, radians (shown in degrees in the editor).
-    #[reflect(
-        hint = "degrees",
-        min = 0.087_266_5,
-        max = 2.617_994,
-        step = 0.017_453_3
-    )]
+    #[reflect(hint = "degrees", step = 0.017_453_3)]
     pub fov_y: f32,
     /// Near plane distance (meters).
-    #[reflect(min = 0.001, max = 10_000.0, step = 0.05)]
+    #[reflect(step = 0.05)]
     pub near: f32,
     /// Far plane distance (meters).
-    #[reflect(min = 0.05, max = 1_000_000.0, step = 1.0)]
+    #[reflect(step = 1.0)]
     pub far: f32,
     /// The exposure: a linear multiplier (neutral 1.0), or with `auto_exposure` a
     /// compensation in EV (neutral 0.0, +1 twice as bright).
-    #[reflect(min = -16.0, max = 16.0, step = 0.05)]
+    #[reflect(step = 0.05)]
     pub exposure: f32,
     /// Nonzero: the exposure adapts to the image (ADR 0047).
     pub auto_exposure: u32,
@@ -73,7 +68,7 @@ pub struct Camera {
     pub cut_generation: u32,
     /// A cinematic camera's motion blur (ADR 0096): the share of the frame its shutter is
     /// open (0.5: film's 180°); 0 none. A gameplay camera has none, whatever this holds.
-    #[reflect(min = 0.0, max = 1.0, step = 0.05)]
+    #[reflect(step = 0.05)]
     pub shutter: f32,
     /// The projection (ADR 0125): [`Self::PERSPECTIVE`] (0, through `fov_y`) or
     /// [`Self::ORTHOGRAPHIC`] (1, through `height`): a 2D view.

@@ -440,6 +440,26 @@ impl Inspector {
                 }
                 return;
             };
+            // Reflected bounds also clamp scene loads. These are editing
+            // ranges for the current projection and exposure mode only.
+            let mut attrs = attrs;
+            if world.component_id::<engine_runtime::Camera>() == Some(component) {
+                let camera = &*base.cast::<engine_runtime::Camera>();
+                let bounds = match path.as_str() {
+                    "fov_y" => Some((0.087_266_5, 2.617_994)),
+                    "near" if !camera.is_orthographic() => Some((0.001, 10_000.0)),
+                    "far" if !camera.is_orthographic() => Some((0.05, 1_000_000.0)),
+                    "height" => Some((0.001, 1_000_000.0)),
+                    "exposure" if camera.auto_exposure != 0 => Some((-16.0, 16.0)),
+                    "exposure" => Some((0.0, 65536.0)),
+                    "shutter" => Some((0.0, 1.0)),
+                    _ => None,
+                };
+                if let Some((min, max)) = bounds {
+                    attrs.min = Some(min);
+                    attrs.max = Some(max);
+                }
+            }
             let whole = path.is_empty();
             let name = self.push_text(if whole { "value" } else { path });
             let mut values = [(0, 0); 4];

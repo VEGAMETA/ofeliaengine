@@ -307,6 +307,51 @@ enum FocusReadback {
     Ready(Option<Vec3>),
 }
 
+/// Switching projection can expose a dormant zero height or FOV. Keep valid
+/// authored dimensions, including the signed clipping planes of a 2D view.
+fn set_camera_projection(camera: &mut Camera, projection: u32) {
+    if camera.projection == projection {
+        return;
+    }
+    camera.projection = projection;
+    if camera.is_orthographic() {
+        if !camera.height.is_finite() || camera.height <= 0.0 {
+            camera.height = 10.0;
+        }
+    } else {
+        if !camera.fov_y.is_finite() || camera.fov_y <= 0.0 || camera.fov_y >= core::f32::consts::PI
+        {
+            camera.fov_y = 60_f32.to_radians();
+        }
+        if !camera.near.is_finite() || camera.near <= 0.0 {
+            camera.near = 0.1;
+        }
+        if !camera.far.is_finite() || camera.far <= camera.near {
+            camera.far = camera.near + 500.0;
+        }
+    }
+    camera.cut();
+}
+
+/// Lens defaults depend on the projection and on the units of exposure.
+/// Return false for fields handled by the ordinary component reset.
+fn reset_camera_lens(cam: &mut Camera, field: &str) -> bool {
+    match field {
+        "projection" => set_camera_projection(cam, Camera::PERSPECTIVE),
+        "exposure" => cam.exposure = if cam.auto_exposure != 0 { 0.0 } else { 1.0 },
+        "auto_exposure" if cam.auto_exposure != 0 => {
+            cam.auto_exposure = 0;
+            cam.exposure = 2.0_f32.powf(cam.exposure.clamp(-16.0, 16.0));
+        }
+        "height" => cam.height = 10.0,
+        "fov_y" => cam.fov_y = 60_f32.to_radians(),
+        "near" => cam.near = if cam.is_orthographic() { -1000.0 } else { 0.1 },
+        "far" => cam.far = if cam.is_orthographic() { 1000.0 } else { 500.0 },
+        _ => return false,
+    }
+    true
+}
+
 /// Target aspect ratio of a scene camera: its explicit reference resolution when set, else 16:9.
 fn camera_aspect(camera: &Camera) -> f32 {
     camera
@@ -10890,6 +10935,23 @@ impl Editor {
                     cp.for_field = Some((event.section, event.field));
                 }
             }
+            FieldAction::Choose(i)
+                if world.component_id::<Camera>() == Some(p.component)
+                    && self.inspector.name(&p) == "projection" =>
+            {
+                self.open_choice = None;
+                if i > 1 {
+                    return;
+                }
+                self.history.begin("Set Camera.projection", None);
+                for &t in &targets {
+                    self.history.touch(world, t);
+                    if let Some(camera) = world.get_mut::<Camera>(t) {
+                        set_camera_projection(camera, i as u32);
+                    }
+                }
+                self.history.commit(world);
+            }
             FieldAction::Choose(i) => {
                 self.open_choice = None;
                 self.history.begin(&format!("Set {title}"), None);
@@ -10920,17 +10982,16 @@ impl Editor {
                     .map(|&t| (t, self.prefab_value(world, t, name.as_deref())))
                     .collect();
                 let default = self.defaults.of(world, p.component);
-                let is_camera_exposure = world.component_id::<Camera>() == Some(p.component)
-                    && self.inspector.name(&p) == "exposure";
+                let camera_field = (world.component_id::<Camera>() == Some(p.component))
+                    .then(|| self.inspector.name(&p));
                 self.history.begin(&format!("Reset {title}"), None);
                 for (t, from) in froms {
                     self.history.touch(world, t);
                     if from.is_none()
-                        && is_camera_exposure
+                        && let Some(field) = camera_field
                         && let Some(cam) = world.get_mut::<Camera>(t)
-                        && cam.auto_exposure != 0
+                        && reset_camera_lens(cam, field)
                     {
-                        cam.exposure = 0.0;
                         continue;
                     }
                     let Some(ptr) = world.get_raw_mut(t, p.component) else {
@@ -54054,6 +54115,24 @@ return Coin
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_projection_initializes_dormant_lens_fields() {
+        let mut camera = Camera::pixel_art([320, 180], 16.0);
+        let height = camera.height;
+        set_camera_projection(&mut camera, Camera::PERSPECTIVE);
+        assert!(camera.fov_y > 0.0 && camera.near > 0.0 && camera.far > camera.near);
+        set_camera_projection(&mut camera, Camera::ORTHOGRAPHIC);
+        assert_eq!(camera.height, height);
+        let mut perspective = Camera::perspective(1.0, 0.2, 400.0);
+        set_camera_projection(&mut perspective, Camera::ORTHOGRAPHIC);
+        assert!(perspective.height > 0.0);
+        set_camera_projection(&mut perspective, Camera::PERSPECTIVE);
+        assert_eq!(
+            (perspective.fov_y, perspective.near, perspective.far),
+            (1.0, 0.2, 400.0)
+        );
     }
 
     #[test]
