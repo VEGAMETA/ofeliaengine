@@ -216,6 +216,9 @@ pub(crate) fn check(parsed: &Parsed<'_>, registry: &SceneRegistry) -> Result<(),
         }
         for &(line, component, path, value) in &b.fields {
             let Some(&entry) = registry.by_name.get(component) else {
+                if registry.projection {
+                    continue;
+                }
                 return Err(err(line, format!("unknown component `{component}`")));
             };
             if path.is_empty() && value != "{}" && !whole_value(registry.entries[entry].info) {

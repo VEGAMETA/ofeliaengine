@@ -2,7 +2,7 @@
 //! Count live Rust bytes and RHI allocations, never allocator reservations or OS working set.
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 
-use engine_app::{Game, Player, PlayerSettings, Sprite, TileMap, Window};
+use engine_app::{Brush, Game, Player, PlayerSettings, Sprite, TileMap, Window};
 use engine_core::alloc::{EngineAllocator, heap_stats};
 use engine_ecs::{Transform, World};
 use engine_editor::{EditorGame, EditorOverlay};
@@ -114,12 +114,17 @@ fn memory_stabilizes_across_entity_churn_and_play_sessions() {
     let initial = player.world().len();
     let graph = AssetId::new();
     let image = AssetRef::file(AssetId::new());
-    let mut ids = Vec::with_capacity(1024);
+    let mut ids = Vec::with_capacity(1024 + 32);
     const WARM_UP: usize = 4;
-    const SAMPLES: usize = 9;
-    let mut churn = [Live::default(); SAMPLES];
-    let mut sessions = [Live::default(); SAMPLES];
-    for cycle in 0..WARM_UP + SAMPLES {
+    // Longer trend check on demand. Keep the same memory bounds after warm-up.
+    let samples = if std::env::var("ENGINE_MEMORY_SOAK").as_deref() == Ok("1") {
+        96
+    } else {
+        9
+    };
+    let mut churn = vec![Live::default(); samples];
+    let mut sessions = vec![Live::default(); samples];
+    for cycle in 0..WARM_UP + samples {
         assert!(game.run_command(player.world_mut(), "play.play"));
         frame(&mut player, &mut game, &mut overlay);
         assert!(game.playing());
@@ -130,7 +135,23 @@ fn memory_stabilizes_across_entity_churn_and_play_sessions() {
             .set_anim_graph(graph, Some(&AnimGraphFile::default()));
         let in_play = player.world().len();
         // Keep the same world alive between waves so Stop cannot hide abandoned entries.
-        for wave in 0..if cycle == 0 { WARM_UP + SAMPLES } else { 1 } {
+        for wave in 0..if cycle == 0 { WARM_UP + samples } else { 1 } {
+            // Fresh tints across waves and Play sessions expose materials retained
+            // after the last mesh that used them was retired.
+            for i in 0..32 {
+                let batch = if cycle == 0 {
+                    wave
+                } else {
+                    WARM_UP + samples + cycle - 1
+                };
+                let serial = batch * 32 + i;
+                let brush = Brush {
+                    collides: false,
+                    tint: [serial as f32 / 8192.0, 0.5, 0.5, 1.0],
+                    ..Brush::default()
+                };
+                ids.push(player.world_mut().spawn((Transform::IDENTITY, brush)));
+            }
             for i in 0..1024 {
                 let e = player.world_mut().spawn((
                     Sprite::new(image),
@@ -147,11 +168,13 @@ fn memory_stabilizes_across_entity_churn_and_play_sessions() {
                 ids.push(e);
             }
             frame(&mut player, &mut game, &mut overlay);
+            assert_eq!(player.blockout().meshes(), 32);
             for e in ids.drain(..) {
                 assert!(player.world_mut().despawn(e));
             }
             frame(&mut player, &mut game, &mut overlay);
             assert_eq!(player.world().len(), in_play);
+            assert_eq!(player.blockout().meshes(), 0);
             if cycle == 0 && wave >= WARM_UP {
                 churn[wave - WARM_UP] = sample(&player);
             }

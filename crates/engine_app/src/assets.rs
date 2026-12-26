@@ -1289,7 +1289,14 @@ impl Assets {
             *epoch = world.resync_epoch();
         }
         let mut remove = |e| {
-            self.sprite_graphs.remove(&e);
+            // Clear on the last removal to reset the table's deleted buckets.
+            // Repeated waves of fresh entity generations otherwise grow it even
+            // when the same number of graphs is live in every wave.
+            if self.sprite_graphs.len() == 1 && self.sprite_graphs.contains_key(&e) {
+                self.sprite_graphs.clear();
+            } else {
+                self.sprite_graphs.remove(&e);
+            }
         };
         world.drain_removed::<crate::Sprite>(&mut remove);
         world.drain_removed::<Animator>(remove);
@@ -2096,6 +2103,10 @@ impl Assets {
     /// Why an asset could not be made, if it could not.
     pub fn problem(&self, asset: AssetRef) -> Option<&str> {
         self.problems.get(&asset).map(String::as_str)
+    }
+
+    pub(crate) fn derived_pack(&self) -> Option<&DerivedDataCache> {
+        self.cache.as_deref().filter(|cache| cache.read_only())
     }
 
     /// Compresses the textures of glTF files through the derived data cache `cache` (ADR
@@ -4902,6 +4913,43 @@ mod tests {
         world.clear();
         assets.prune_graph_holds(&world);
         assert!(assets.held_params.is_empty());
+    }
+
+    #[test]
+    fn waves_of_sprite_graphs_reuse_the_warmed_table() {
+        let mut world = World::new();
+        let mut assets = Assets::new(PathBuf::new());
+        let graph = AssetRef::file(AssetId::from_u128(1));
+        assets.set_anim_graph(graph.file, Some(&engine_scene::AnimGraphFile::default()));
+        let sprite = crate::Sprite::new(AssetRef::file(AssetId::from_u128(2)));
+        let mut entities = Vec::new();
+        let mut warm = 0;
+        for wave in 0..100 {
+            for _ in 0..1024 {
+                entities.push(world.spawn((
+                    sprite,
+                    Animator {
+                        graph,
+                        ..Animator::default()
+                    },
+                )));
+            }
+            assets.animate_sprites(&mut world, 0.01);
+            assert_eq!(assets.sprite_graphs.len(), 1024);
+            if wave == 0 {
+                warm = assets.sprite_graphs.capacity();
+            }
+            assert!(
+                assets.sprite_graphs.capacity() <= warm,
+                "wave {wave}, {} > {warm}",
+                assets.sprite_graphs.capacity()
+            );
+            for e in entities.drain(..) {
+                assert!(world.despawn(e));
+            }
+            assets.prune_sprite_graphs(&mut world);
+            assert!(assets.sprite_graphs.is_empty());
+        }
     }
 
     #[test]

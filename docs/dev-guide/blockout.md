@@ -156,8 +156,22 @@ out of it or pushes a cut into it (`editor.md`, "Editing faces"). The tree shows
 and what it does ("Brush", "Cut", "Intersect"); the inspector edits its fields, every change
 one undo step; the eye turns it off.
 
+## Building a game
+
+Build evaluates brush groups automatically and includes their meshes, collision
+pieces and visible navigation surfaces in `derived.pack`. The console reports the
+number of brush groups. Identical copies share the same record even at different
+locations. You can leave the brushes editable. Use **Bake to Mesh** when you want
+a separate glTF asset.
+
+Moving a group or changing a tint keeps its geometry. Editing its shape, nesting or
+collision settings can switch that group to live evaluation. If a record is missing
+or damaged, the player reconstructs it from the scene.
+
+For pathfinding, save the scene with **Auto Bake** enabled or use **Bake Scene**
+after changing geometry. The build carries the saved `.navmesh` alongside the scene.
+This bake includes static models as well as brushes.
+
 ## Coming
 
-Sides of a room left open (a courtyard), radius handles for cylinders and spheres, and
-the cook's path: a shipped game's blockout evaluated by the cook into meshes, hulls and
-navigation tiles, with the one-button build (ADR 0107 E14).
+Sides of a room left open (a courtyard) and radius handles for cylinders and spheres.

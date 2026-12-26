@@ -24,215 +24,21 @@
 //! combined into it in the tree's order ([`engine_brush::combine`]), and what they make of
 //! it acts in its place with its op. A window cut below a wall cuts that wall only.
 
-use engine_brush::{Group, Plane, Shape, Triangles, triangles};
-use engine_core::math::{Affine3A, DMat3, DVec3, Mat3, Vec3};
+pub use engine_blockout::{Brush, BrushGroup, BrushOp, BrushPlane, BrushShape};
+use engine_blockout::{Cooked, GROW, Input, UNIT, group_of, hosts_of, input, operands, to_brush};
+use engine_brush::{Group, Triangles, triangles};
+use engine_core::math::{Affine3A, Mat3, Vec3};
 use engine_ecs::{
     Changed, Entity, GlobalTransform, Parent, QueryState, Transform, With, Without, World,
 };
-use engine_reflect::Reflect;
+
 use engine_render::material::{MaterialDesc, MaterialId, MaterialTable, TextureRef};
 use engine_render::mesh::{GeometryPool, MeshData, MeshId};
 use engine_render::texture_pool::{TextureFormat, TextureId, TextureLevels, TexturePool};
 use engine_rhi::{Allocator, Device};
 use engine_runtime::MeshRenderer;
-use engine_scene::AssetRef;
+
 use std::collections::{HashMap, HashSet};
-
-/// A grid unit in metres: brushes' planes are held on a 1 mm grid.
-const UNIT: f64 = 0.001;
-
-/// How far each polygon grows in its plane, in grid units, so T-junctions show no cracks.
-const GROW: f64 = 0.05;
-
-/// What a brush does to what the brushes before it in its group made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
-#[repr(u8)]
-pub enum BrushOp {
-    /// Adds itself.
-    #[default]
-    Add,
-    /// Takes itself out.
-    Cut,
-    /// Keeps only what lies inside it.
-    Intersect,
-}
-
-/// What a brush is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
-#[repr(u8)]
-pub enum BrushShape {
-    /// A box.
-    #[default]
-    Box,
-    /// A ramp rising towards +z.
-    Wedge,
-    /// Stairs rising towards +z, [`Brush::segments`] steps.
-    Stairs,
-    /// A prism around y, [`Brush::segments`] sides.
-    Cylinder,
-    /// A polyhedron of [`Brush::segments`] sides around y and half as many rings.
-    Sphere,
-    /// A cone of [`Brush::segments`] sides around y, its top [`Brush::top`] of its base (0:
-    /// pointed).
-    Cone,
-    /// A ring lying on its base of [`Brush::segments`] convex parts, its tube of half as many
-    /// sides: the size's x and z its outer diameters, its y the tube's.
-    Torus,
-    /// The planes in [`Brush::planes`] (a brush whose faces were edited).
-    Planes,
-}
-
-/// A plane of an edited brush: `normal · x = offset` in millimetres of the brush's own
-/// space, the brush behind it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
-pub struct BrushPlane {
-    /// The convex part it bounds.
-    pub part: u32,
-    /// Its normal, whole numbers.
-    pub normal: [i32; 3],
-    /// Its offset.
-    pub offset: i64,
-}
-
-/// A blockout brush (ADR 0110): convex parts that add to, cut out of or intersect what the
-/// brushes before it in its [`BrushGroup`] made. Its origin is its base's middle; its
-/// placement is its entity's transform.
-#[derive(Debug, Clone, PartialEq, Reflect)]
-pub struct Brush {
-    /// What it does.
-    pub op: BrushOp,
-    /// What it is.
-    pub shape: BrushShape,
-    /// Its size along x, y (its height) and z, metres.
-    pub size: Vec3,
-    /// Stairs' steps; the sides of cylinders, cones, spheres and tori.
-    pub segments: u32,
-    /// A cone's top, as a share of its base: 0 a point, between 0 and 1 truncated.
-    #[reflect(min = 0.0, max = 1.0)]
-    pub top: f32,
-    /// A room's walls, metres thick; 0 a solid brush. A room's size is its inside, its
-    /// walls stand around it, and rooms open into each other where one's inside overlaps
-    /// another's walls, whatever their order (team decision, 2026-10-21). Only an adding
-    /// brush is a room.
-    #[reflect(min = 0.0)]
-    pub hollow: f32,
-    /// Its planes when [`BrushShape::Planes`].
-    pub planes: Vec<BrushPlane>,
-    /// Physics collides with it (made with the colliders, a later step).
-    pub collides: bool,
-    /// Its color, linear.
-    #[reflect(hint = "color")]
-    pub tint: [f32; 4],
-}
-engine_ecs::reflect_component!(Brush);
-
-impl Default for Brush {
-    /// A 2 m cube adding itself, light grey.
-    fn default() -> Self {
-        Self::new(BrushShape::Box, Vec3::splat(2.0))
-    }
-}
-
-impl Brush {
-    /// An adding brush of `shape` and `size` (metres): stairs of 8 steps, cylinders and
-    /// cones of 16 sides, spheres of 12, tori of 24; cones pointed.
-    pub fn new(shape: BrushShape, size: Vec3) -> Self {
-        Self {
-            op: BrushOp::Add,
-            shape,
-            size,
-            segments: match shape {
-                BrushShape::Stairs => 8,
-                BrushShape::Cylinder | BrushShape::Cone => 16,
-                BrushShape::Sphere => 12,
-                BrushShape::Torus => 24,
-                _ => 0,
-            },
-            top: 0.0,
-            hollow: 0.0,
-            planes: Vec::new(),
-            collides: true,
-            tint: [0.72, 0.72, 0.72, 1.0],
-        }
-    }
-
-    /// The same doing `op`.
-    pub fn with_op(self, op: BrushOp) -> Self {
-        Self { op, ..self }
-    }
-
-    /// The same with its top `top` of its base (a cone: truncated).
-    pub fn with_top(self, top: f32) -> Self {
-        Self { top, ..self }
-    }
-
-    /// The same as a room with walls `hollow` metres thick (0: solid).
-    pub fn with_hollow(self, hollow: f32) -> Self {
-        Self { hollow, ..self }
-    }
-
-    /// Whether it is a room: adding, with walls.
-    pub fn is_room(&self) -> bool {
-        self.walls().is_some()
-    }
-
-    /// Its convex parts' planes in its own grid (millimetres): a room's walls, its shape's
-    /// planes moved out by their thickness; none when its size is not positive or out of
-    /// bounds.
-    pub fn parts(&self) -> Vec<Vec<Plane>> {
-        let parts = self.shape_parts();
-        match self.walls() {
-            Some(by) => engine_brush::shape::grown(&parts, by).unwrap_or_default(),
-            None => parts,
-        }
-    }
-
-    /// A room's inside in its own grid: its shape at its size; none for a solid brush.
-    pub fn inside(&self) -> Vec<Vec<Plane>> {
-        if self.is_room() {
-            self.shape_parts()
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// A room's walls' thickness in its grid.
-    fn walls(&self) -> Option<i64> {
-        let by = (f64::from(self.hollow) / UNIT).round() as i64;
-        (by > 0 && self.op == BrushOp::Add).then_some(by)
-    }
-
-    /// Its shape's convex parts at its size, in its own grid.
-    fn shape_parts(&self) -> Vec<Vec<Plane>> {
-        let size =
-            [self.size.x, self.size.y, self.size.z].map(|s| (f64::from(s) / UNIT).round() as i64);
-        let shape = match self.shape {
-            BrushShape::Box => Shape::Box,
-            BrushShape::Wedge => Shape::Wedge,
-            BrushShape::Stairs => Shape::Stairs(self.segments),
-            BrushShape::Cylinder => Shape::Cylinder(self.segments),
-            BrushShape::Sphere => Shape::Sphere(self.segments),
-            BrushShape::Cone => Shape::Cone(
-                self.segments,
-                (self.top.clamp(0.0, 1.0) * 1000.0).round() as u32,
-            ),
-            BrushShape::Torus => Shape::Torus(self.segments, (self.segments / 2).max(4)),
-            BrushShape::Planes => {
-                let count = self.planes.iter().map(|p| p.part + 1).max().unwrap_or(0);
-                return (0..count)
-                    .map(|k| {
-                        self.planes
-                            .iter()
-                            .filter(|p| p.part == k)
-                            .filter_map(|p| Plane::new(p.normal.map(i64::from), p.offset))
-                            .collect()
-                    })
-                    .collect();
-            }
-        };
-        engine_brush::shape::parts(shape, size).unwrap_or_default()
-    }
-}
 
 /// One brush's share of a group's surface, for baking it (ADR 0110 E2b-6): its triangles
 /// in the group's space, metres, with the grid's texture coordinates (metres too) and the
@@ -264,40 +70,15 @@ pub fn grid_png() -> Vec<u8> {
     .unwrap_or_default()
 }
 
-/// A group of brushes (ADR 0110, Godot's `CSGCombiner3D`): its descendant brushes act on
-/// each other in the tree's order; brushes of other groups do not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
-pub struct BrushGroup {
-    /// The glTF file the group was baked into (the editor's Blockout: Bake to Mesh, ADR
-    /// 0110 E2b-6), `none` while it is live: models of the file's parts draw it, and its
-    /// brushes, not drawn, still collide and still make its navigation.
-    pub baked: AssetRef,
-}
-
-impl BrushGroup {
-    /// Whether the group was baked into a file.
-    pub fn is_baked(&self) -> bool {
-        !self.baked.is_none()
-    }
-}
-engine_ecs::reflect_component!(BrushGroup);
-
 /// Marks the entities whose `MeshRenderer` the blockout made, so it goes with the brush.
 #[derive(Debug, Clone, Copy, Default)]
 struct FromBrush;
 engine_ecs::component!(FromBrush);
 
-/// What made a brush's planes in its group: its component and its placement there.
-#[derive(Debug, Clone, PartialEq)]
-struct Input {
-    brush: Brush,
-    linear: [f32; 9],
-    offset: [f32; 3],
-}
-
 #[derive(Debug, Default)]
 struct GroupState {
     group: Group,
+    cooked: Option<Cooked>,
     entities: Vec<Entity>,
     inputs: Vec<Input>,
     /// For each brush, the place of the brush it is below, nearest: its host.
@@ -312,6 +93,29 @@ struct GroupState {
     baked: bool,
 }
 
+impl GroupState {
+    fn mesh<'a>(
+        &'a self,
+        index: usize,
+        polygons: &mut Vec<(engine_brush::Owner, engine_brush::Polygon)>,
+        scratch: &'a mut Triangles,
+    ) -> &'a Triangles {
+        if let Some(data) = &self.cooked {
+            return &data.meshes[index];
+        }
+        self.group.polygons_of(index, polygons);
+        scratch.clear();
+        triangles(
+            polygons.iter().map(|(_, p)| p),
+            self.group.planes(),
+            GROW,
+            UNIT,
+            scratch,
+        );
+        scratch
+    }
+}
+
 type Brushes = QueryState<Entity, With<Brush>>;
 type ChangedBrushes = QueryState<Entity, Changed<Brush>>;
 type ChangedGroups = QueryState<Entity, Changed<BrushGroup>>;
@@ -320,17 +124,49 @@ type MovedParents = QueryState<Entity, (With<engine_ecs::Children>, Changed<Tran
 type Reparented = QueryState<Entity, Changed<Parent>>;
 type Orphans = QueryState<Entity, (With<FromBrush>, Without<Brush>)>;
 
+type Tint = [u32; 4];
+
+/// Live meshes and meshes still drawn by the last extraction both own references.
+#[derive(Default)]
+struct BrushMaterials(HashMap<Tint, (MaterialId, usize)>);
+
+impl BrushMaterials {
+    fn acquire(
+        &mut self,
+        table: &mut MaterialTable,
+        tint: Tint,
+        grid: Option<TextureId>,
+    ) -> MaterialId {
+        let (id, users) = self
+            .0
+            .entry(tint)
+            .or_insert_with(|| (table.add(material(tint, grid)), 0));
+        *users += 1;
+        *id
+    }
+
+    fn release(&mut self, table: &mut MaterialTable, tint: Tint) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.0.entry(tint) {
+            let (_, users) = entry.get_mut();
+            *users -= 1;
+            if *users == 0 {
+                table.remove(entry.remove().0);
+            }
+        }
+    }
+}
+
 /// The player's blockout: every group evaluated, every brush's mesh.
 #[derive(Default)]
 pub struct Blockout {
     groups: HashMap<Entity, GroupState>,
     /// Each brush's group and place in it.
     places: HashMap<Entity, (Entity, usize)>,
-    meshes: HashMap<Entity, MeshId>,
+    meshes: HashMap<Entity, (MeshId, Tint)>,
     /// Meshes made again or dropped: the scene's instances draw them until it is next
     /// extracted (a tick), so they are freed in the first [`Self::sync`] after that.
-    retired: Vec<MeshId>,
-    materials: HashMap<[u32; 4], MaterialId>,
+    retired: Vec<(MeshId, Tint)>,
+    materials: BrushMaterials,
     grid: Option<TextureId>,
     /// The grid could not be made: not tried again, the brushes stay plain.
     grid_failed: bool,
@@ -372,6 +208,11 @@ impl Blockout {
         self.groups.iter().map(|(&e, s)| (e, s.epoch))
     }
 
+    /// Number of groups currently served by the build's derived data pack.
+    pub fn cooked_groups(&self) -> usize {
+        self.groups.values().filter(|s| s.cooked.is_some()).count()
+    }
+
     /// Group `group`'s colliders into `out` (cleared first): the pieces of its brushes that
     /// collide (`Brush::collides`), each the points of a convex hull in the group's space,
     /// metres.
@@ -380,18 +221,7 @@ impl Blockout {
         let Some(state) = self.groups.get(&group) else {
             return;
         };
-        for (b, solid) in state.group.pieces() {
-            if !state
-                .inputs
-                .get(b as usize)
-                .is_some_and(|i| i.brush.collides)
-            {
-                continue;
-            }
-            let mut points: Vec<Vec3> = solid
-                .corners()
-                .map(|p| (p.to_f64() * UNIT).as_vec3())
-                .collect();
+        let mut add = |mut points: Vec<Vec3>| {
             points.sort_unstable_by(|a, b| {
                 a.to_array()
                     .partial_cmp(&b.to_array())
@@ -399,6 +229,24 @@ impl Blockout {
             });
             points.dedup();
             out.push(points);
+        };
+        if let Some(data) = &state.cooked {
+            for piece in &data.pieces {
+                add(piece.iter().flatten().copied().collect());
+            }
+            return;
+        }
+        for (b, solid) in state.group.pieces() {
+            if state
+                .inputs
+                .get(b as usize)
+                .is_some_and(|i| i.brush.collides)
+            {
+                add(solid
+                    .corners()
+                    .map(|p| (p.to_f64() * UNIT).as_vec3())
+                    .collect());
+            }
         }
     }
 
@@ -413,15 +261,7 @@ impl Blockout {
         let mut polygons = Vec::new();
         let mut t = Triangles::default();
         for (i, input) in state.inputs.iter().enumerate() {
-            state.group.polygons_of(i, &mut polygons);
-            t.clear();
-            triangles(
-                polygons.iter().map(|(_, p)| p),
-                state.group.planes(),
-                GROW,
-                UNIT,
-                &mut t,
-            );
+            let t = state.mesh(i, &mut polygons, &mut t);
             if t.indices.is_empty() {
                 continue;
             }
@@ -459,6 +299,18 @@ impl Blockout {
             let placed = world
                 .get::<GlobalTransform>(key)
                 .map_or(Affine3A::IDENTITY, |g| g.0);
+            let mut fan = |first: u32, n: usize| {
+                for i in 1..n.saturating_sub(1) as u32 {
+                    triangles.push([first, first + i, first + i + 1]);
+                }
+            };
+            if let Some(data) = &state.cooked {
+                for face in &data.surface {
+                    fan(vertices.len() as u32, face.len());
+                    vertices.extend(face.iter().map(|&v| placed.transform_point3(v)));
+                }
+                continue;
+            }
             state.group.for_each_polygon(|owner, polygon| {
                 if !state
                     .inputs
@@ -474,9 +326,7 @@ impl Blockout {
                         .iter()
                         .map(|c| placed.transform_point3((c.to_f64() * UNIT).as_vec3())),
                 );
-                for i in 1..polygon.corners.len().saturating_sub(1) as u32 {
-                    triangles.push([first, first + i, first + i + 1]);
-                }
+                fan(first, polygon.corners.len());
             });
         }
     }
@@ -494,6 +344,23 @@ impl Blockout {
             let placed = world
                 .get::<GlobalTransform>(key)
                 .map_or(Affine3A::IDENTITY, |g| g.0);
+            let mut edge = |a: Vec3, b: Vec3| {
+                let (x, y) = (bits(a), bits(b));
+                if seen.insert(if x < y { (x, y) } else { (y, x) }) {
+                    out.push([a, b]);
+                }
+            };
+            if let Some(data) = &state.cooked {
+                for face in data.pieces.iter().flatten() {
+                    for i in 0..face.len() {
+                        edge(
+                            placed.transform_point3(face[i]),
+                            placed.transform_point3(face[(i + 1) % face.len()]),
+                        );
+                    }
+                }
+                continue;
+            }
             let at =
                 |p: &engine_brush::Point| placed.transform_point3((p.to_f64() * UNIT).as_vec3());
             for (b, solid) in state.group.pieces() {
@@ -508,10 +375,7 @@ impl Blockout {
                     let c = &face.polygon.corners;
                     for i in 0..c.len() {
                         let (a, b) = (at(&c[i]), at(&c[(i + 1) % c.len()]));
-                        let (x, y) = (bits(a), bits(b));
-                        if seen.insert(if x < y { (x, y) } else { (y, x) }) {
-                            out.push([a, b]);
-                        }
+                        edge(a, b);
                     }
                 }
             }
@@ -531,10 +395,23 @@ impl Blockout {
         frame: u64,
         extracted: bool,
     ) {
+        self.sync_with_pack(world, geometry, materials, frame, extracted, None);
+    }
+
+    pub(crate) fn sync_with_pack(
+        &mut self,
+        world: &mut World,
+        geometry: &mut GeometryPool,
+        materials: &mut MaterialTable,
+        frame: u64,
+        extracted: bool,
+        pack: Option<&engine_assets::DerivedDataCache>,
+    ) {
         engine_profiler::zone!("blockout::sync");
         if extracted {
-            for mesh in self.retired.drain(..) {
+            for (mesh, tint) in self.retired.drain(..) {
                 geometry.remove_mesh(mesh, frame);
+                self.materials.release(materials, tint);
             }
         }
         let q = self.queries.get_or_insert_with(|| Queries {
@@ -580,7 +457,7 @@ impl Blockout {
             .iter_readonly(world)
             .filter(|&e| !engine_runtime::is_inactive(world, e))
             .collect();
-        self.scan(world, &all, geometry, materials);
+        self.scan(world, &all, geometry, materials, pack);
     }
 
     /// Makes the grid texture, once a brush is drawn, and puts it on the brushes'
@@ -592,13 +469,13 @@ impl Blockout {
         textures: &mut TexturePool,
         materials: &mut MaterialTable,
     ) {
-        if self.grid.is_some() || self.grid_failed || self.materials.is_empty() {
+        if self.grid.is_some() || self.grid_failed || self.materials.0.is_empty() {
             return;
         }
         match textures.add(device, allocator, grid_texture()) {
             Ok(id) => {
                 self.grid = Some(id);
-                for (&tint, &m) in &self.materials {
+                for (&tint, &(m, _)) in &self.materials.0 {
                     materials.set(m, material(tint, self.grid));
                 }
             }
@@ -615,6 +492,7 @@ impl Blockout {
         all: &[Entity],
         geometry: &mut GeometryPool,
         materials: &mut MaterialTable,
+        pack: Option<&engine_assets::DerivedDataCache>,
     ) {
         engine_profiler::zone!("blockout::scan");
         // The groups and their brushes in the tree's order.
@@ -626,41 +504,64 @@ impl Blockout {
         for key in keys {
             let mut entities = Vec::new();
             if world.get::<BrushGroup>(key).is_some() {
-                collect(world, key, &mut entities);
+                engine_blockout::collect(world, key, &mut entities, engine_runtime::is_inactive);
             } else {
                 entities.push(key);
             }
             let inputs: Vec<Input> = entities.iter().map(|&e| input(world, key, e)).collect();
             let hosts = hosts_of(world, &entities);
             let state = self.groups.entry(key).or_default();
-            let mut redone = state.entities != entities || state.hosts != hosts;
+            let structure = state.entities != entities || state.hosts != hosts;
+            // Tint does not affect the hulls or surface. Keep the decoded group.
+            if !structure {
+                for (i, (old, new)) in state.inputs.iter_mut().zip(&inputs).enumerate() {
+                    if old.brush.tint != new.brush.tint {
+                        old.brush.tint = new.brush.tint;
+                        changed_entities.push(entities[i]);
+                    }
+                }
+            }
+            let mut redone = structure || (state.cooked.is_some() && state.inputs != inputs);
             if redone {
-                // Brushes came, went or moved in the tree: the group from nothing.
+                // A structural edit or a changed packed group can also make a previously
+                // visible brush empty. A new parent may already have claimed it.
+                changed_entities.extend_from_slice(&state.entities);
+                changed_entities.extend_from_slice(&entities);
                 for e in &state.entities {
-                    if !entities.contains(e) {
-                        changed_entities.push(*e);
+                    if self.places.get(e).is_some_and(|p| p.0 == key) {
                         self.places.remove(e);
                     }
                 }
                 state.group = Group::new();
-                let own: Vec<engine_brush::Brush> = inputs
-                    .iter()
-                    .map(|i| to_brush(i, state.group.planes_mut()))
-                    .collect();
-                let (brushes, made) = operands(&own, &hosts, None, state.group.planes());
-                state.group.rebuild(brushes);
+                state.cooked = pack.and_then(|cache| {
+                    let id = engine_blockout::group_key(&inputs, &hosts);
+                    let bytes = cache.get(id, engine_blockout::KIND)?;
+                    Cooked::decode(&bytes, id, inputs.len())
+                });
+                state.own.clear();
+                state.made.clear();
+                if state.cooked.is_none() {
+                    state.own = inputs
+                        .iter()
+                        .map(|i| to_brush(i, state.group.planes_mut()))
+                        .collect();
+                    let (brushes, made) = operands(&state.own, &hosts, None, state.group.planes());
+                    state.group.rebuild(brushes);
+                    state.made = made;
+                }
                 for (i, &e) in entities.iter().enumerate() {
                     self.places.insert(e, (key, i));
                 }
                 state.entities = entities;
                 state.inputs = inputs;
                 state.hosts = hosts;
-                state.own = own;
-                state.made = made;
-            } else {
+            } else if state.cooked.is_none() {
                 let mut touched = vec![false; inputs.len()];
                 for (i, input) in inputs.into_iter().enumerate() {
                     if input != state.inputs[i] {
+                        // A collision toggle need not change any integer plane.
+                        changed_entities.push(state.entities[i]);
+                        redone |= input.brush.collides != state.inputs[i].brush.collides;
                         state.own[i] = to_brush(&input, state.group.planes_mut());
                         state.inputs[i] = input;
                         touched[i] = true;
@@ -715,7 +616,9 @@ impl Blockout {
         for k in gone {
             if let Some(state) = self.groups.remove(&k) {
                 for e in &state.entities {
-                    self.places.remove(e);
+                    if self.places.get(e).is_some_and(|p| p.0 == k) {
+                        self.places.remove(e);
+                    }
                 }
                 changed_entities.extend(state.entities);
             }
@@ -749,19 +652,11 @@ impl Blockout {
             }
             return;
         };
-        state.group.polygons_of(index, &mut self.polygons);
-        self.triangles.clear();
-        triangles(
-            self.polygons.iter().map(|(_, p)| p),
-            state.group.planes(),
-            GROW,
-            UNIT,
-            &mut self.triangles,
-        );
+        let t = state.mesh(index, &mut self.polygons, &mut self.triangles);
         let input = &state.inputs[index];
         let tint = input.brush.tint;
         let visible = u32::from(!state.baked);
-        if self.triangles.indices.is_empty() {
+        if t.indices.is_empty() {
             if world.remove::<FromBrush>(e).is_some() {
                 world.remove::<MeshRenderer>(e);
             }
@@ -771,7 +666,7 @@ impl Blockout {
         let linear = Mat3::from_cols_array(&input.linear).as_dmat3();
         let offset = Vec3::from_array(input.offset).as_dvec3();
         let inverse = linear.inverse();
-        let t = &self.triangles;
+
         let positions: Vec<[f32; 3]> = t
             .positions
             .iter()
@@ -814,13 +709,9 @@ impl Blockout {
                 return;
             }
         };
-        self.meshes.insert(e, mesh);
         let key = tint.map(f32::to_bits);
-        let grid = self.grid;
-        let material = *self
-            .materials
-            .entry(key)
-            .or_insert_with(|| materials.add(material(key, grid)));
+        self.meshes.insert(e, (mesh, key));
+        let material = self.materials.acquire(materials, key, self.grid);
         world.insert(
             e,
             MeshRenderer {
@@ -835,178 +726,6 @@ impl Blockout {
                 world.insert(e, GlobalTransform::IDENTITY);
             }
         }
-    }
-}
-
-/// The group brush `e` belongs to: its nearest ancestor with a [`BrushGroup`], or itself.
-fn group_of(world: &World, e: Entity) -> Entity {
-    let mut at = world.parent(e);
-    while let Some(p) = at {
-        if world.get::<BrushGroup>(p).is_some() {
-            return p;
-        }
-        at = world.parent(p);
-    }
-    e
-}
-
-/// The brushes below `e` in the tree's order, not those of groups within it.
-fn collect(world: &World, e: Entity, out: &mut Vec<Entity>) {
-    for child in world.children(e) {
-        if world.get::<BrushGroup>(child).is_some() {
-            continue;
-        }
-        if world.get::<Brush>(child).is_some() && !engine_runtime::is_inactive(world, child) {
-            out.push(child);
-        }
-        collect(world, child, out);
-    }
-}
-
-/// For each of a group's brushes `entities` (in the tree's order), the place among them of
-/// the brush it is below, nearest: its children act on that one first.
-fn hosts_of(world: &World, entities: &[Entity]) -> Vec<Option<usize>> {
-    let place: HashMap<Entity, usize> = entities.iter().enumerate().map(|(i, &e)| (e, i)).collect();
-    entities
-        .iter()
-        .map(|&e| {
-            let mut at = world.parent(e);
-            while let Some(p) = at {
-                if world.get::<BrushGroup>(p).is_some() {
-                    return None;
-                }
-                if let Some(&k) = place.get(&p) {
-                    return Some(k);
-                }
-                at = world.parent(p);
-            }
-            None
-        })
-        .collect()
-}
-
-/// What each host's children made of it, as [`operands`] keeps it.
-type Made = Vec<Option<Vec<engine_brush::Solid>>>;
-
-/// A group's brushes as its evaluation takes them (ADR 0110's nesting), and what each
-/// host's children made of it: a brush with child brushes is what they make of it
-/// ([`engine_brush::combine`], its op kept), each child, combined into it, an empty brush
-/// in its own place. `own` are the brushes' own; with `reuse` (the brushes touched, what the
-/// hosts were made of before), a host above none of them keeps what it was made of.
-fn operands(
-    own: &[engine_brush::Brush],
-    hosts: &[Option<usize>],
-    reuse: Option<(&[bool], &Made)>,
-    planes: &engine_brush::Planes,
-) -> (Vec<engine_brush::Brush>, Made) {
-    let n = own.len();
-    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, &h) in hosts.iter().enumerate() {
-        if let Some(h) = h {
-            kids[h].push(i);
-        }
-    }
-    // What changed, up to the hosts it is below.
-    let mut stale = vec![reuse.is_none(); n];
-    if let Some((touched, _)) = reuse {
-        for (i, &t) in touched.iter().enumerate() {
-            let mut at = t.then_some(i);
-            while let Some(k) = at {
-                stale[k] = true;
-                at = hosts[k];
-            }
-        }
-    }
-    let mut made: Made = vec![None; n];
-    // A host's children come after it in the tree's order: from the last, each host's
-    // children are made before it.
-    for i in (0..n).rev() {
-        if kids[i].is_empty() {
-            continue;
-        }
-        if !stale[i]
-            && let Some((_, before)) = reuse
-        {
-            made[i].clone_from(&before[i]);
-            continue;
-        }
-        let mut level = Vec::with_capacity(kids[i].len() + 1);
-        let mut owners = Vec::with_capacity(kids[i].len() + 1);
-        level.push(own[i].clone());
-        owners.push(i as u32);
-        for &k in &kids[i] {
-            level.push(engine_brush::Brush {
-                made: made[k].clone(),
-                ..own[k].clone()
-            });
-            owners.push(k as u32);
-        }
-        made[i] = Some(engine_brush::combine(&level, &owners, planes).0);
-    }
-    let operands = (0..n)
-        .map(|i| match hosts[i] {
-            Some(_) => engine_brush::Brush::default(),
-            None => engine_brush::Brush {
-                made: made[i].clone(),
-                ..own[i].clone()
-            },
-        })
-        .collect();
-    (operands, made)
-}
-
-/// What makes brush `e`'s planes in group `group`: its component, and its transforms up to
-/// the group, in millimetres.
-fn input(world: &World, group: Entity, e: Entity) -> Input {
-    let local = |x: Entity| {
-        world
-            .get::<Transform>(x)
-            .map_or(engine_core::math::Affine3A::IDENTITY, Transform::to_affine)
-    };
-    let mut m = local(e);
-    let mut at = world.parent(e);
-    while let Some(p) = at {
-        if p == group || group == e {
-            break;
-        }
-        m = local(p) * m;
-        at = world.parent(p);
-    }
-    if group == e {
-        m = engine_core::math::Affine3A::IDENTITY;
-    }
-    Input {
-        brush: world.get::<Brush>(e).cloned().unwrap_or_default(),
-        linear: Mat3::from(m.matrix3).to_cols_array(),
-        offset: (Vec3::from(m.translation) / UNIT as f32).to_array(),
-    }
-}
-
-/// The brush as its group's evaluation takes it: its parts' planes in the group's grid.
-fn to_brush(input: &Input, planes: &mut engine_brush::Planes) -> engine_brush::Brush {
-    let linear: DMat3 = Mat3::from_cols_array(&input.linear).as_dmat3();
-    let offset: DVec3 = Vec3::from_array(input.offset).as_dvec3();
-    let mut placed = |parts: Vec<Vec<Plane>>| -> Vec<Vec<engine_brush::PlaneId>> {
-        parts
-            .into_iter()
-            .filter_map(|part| {
-                part.iter()
-                    .map(|p| p.transformed(linear, offset).map(|q| planes.add(q)))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .collect()
-    };
-    let parts = placed(input.brush.parts());
-    let inside = placed(input.brush.inside());
-    engine_brush::Brush {
-        op: match input.brush.op {
-            BrushOp::Add => engine_brush::Op::Add,
-            BrushOp::Cut => engine_brush::Op::Cut,
-            BrushOp::Intersect => engine_brush::Op::Intersect,
-        },
-        parts,
-        inside,
-        made: None,
     }
 }
 
@@ -1082,6 +801,30 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    #[test]
+    fn tint_churn_releases_materials_after_the_last_mesh() {
+        let mut table = MaterialTable::new(3);
+        let baseline = table.len();
+        let mut cache = BrushMaterials::default();
+        let tint = [1.0f32.to_bits(); 4];
+        let first = cache.acquire(&mut table, tint, None);
+        assert_eq!(first, cache.acquire(&mut table, tint, None));
+        cache.release(&mut table, tint);
+        let mut last = tint;
+        for i in 1..=4096 {
+            let next = [(i as f32 / 8192.0).to_bits(); 4];
+            let current = cache.acquire(&mut table, next, None);
+            assert_eq!(table.len(), baseline + 2);
+            cache.release(&mut table, last);
+            assert!(table.get(first).is_none());
+            assert!(table.get(current).is_some());
+            assert_eq!(table.len(), baseline + 1);
+            last = next;
+        }
+        cache.release(&mut table, last);
+        assert_eq!(table.len(), baseline);
+        assert!(cache.0.is_empty());
+    }
 
     #[test]
     fn a_hollow_brush_is_walls_around_its_size_and_a_cut_never_is() {
@@ -1130,7 +873,7 @@ mod tests {
         ));
         world.set_parent(b, Some(group)).unwrap();
         let mut entities = Vec::new();
-        collect(&world, group, &mut entities);
+        engine_blockout::collect(&world, group, &mut entities, engine_runtime::is_inactive);
         let inputs: Vec<Input> = entities.iter().map(|&e| input(&world, group, e)).collect();
         let hosts = hosts_of(&world, &entities);
         let mut g = Group::new();
@@ -1143,6 +886,7 @@ mod tests {
             group,
             GroupState {
                 group: g,
+                cooked: None,
                 entities,
                 inputs,
                 hosts,
@@ -1156,6 +900,23 @@ mod tests {
         blockout.collider_edges(&world, &mut edges);
         // A box's twelve, not each twice (once per face beside it).
         assert_eq!(edges.len(), 12, "{edges:?}");
+        // Compare all consumers of the live group with a packed record. Drop
+        // the live group first so a reader that forgets the record fails.
+        let snapshot = |blockout: &Blockout| {
+            let (mut hulls, mut meshes, mut lines, mut v, mut t) = Default::default();
+            blockout.hulls(group, &mut hulls);
+            blockout.baked(group, &mut meshes);
+            blockout.collider_edges(&world, &mut lines);
+            blockout.surface_triangles(&world, &mut v, &mut t);
+            (hulls, meshes, lines, v, t)
+        };
+        let live = snapshot(&blockout);
+        let state = blockout.groups.get_mut(&group).unwrap();
+        let id = engine_blockout::group_key(&state.inputs, &state.hosts);
+        let data = Cooked::evaluate(&state.inputs, &state.hosts).encode(id);
+        state.cooked = Cooked::decode(&data, id, state.inputs.len());
+        state.group = Group::new();
+        assert_eq!(snapshot(&blockout), live);
         let length: f32 = edges.iter().map(|[a, b]| a.distance(*b)).sum();
         assert!((length - 4.0 * (2.0 + 1.0 + 3.0)).abs() < 1e-4, "{length}");
     }
@@ -1188,7 +949,7 @@ mod tests {
         );
         let evaluate = |world: &World| {
             let mut entities = Vec::new();
-            collect(world, group, &mut entities);
+            engine_blockout::collect(world, group, &mut entities, engine_runtime::is_inactive);
             let inputs: Vec<Input> = entities.iter().map(|&e| input(world, group, e)).collect();
             let hosts = hosts_of(world, &entities);
             let mut g = Group::new();

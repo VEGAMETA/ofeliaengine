@@ -11,6 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+engine_blockout.workspace = true
+engine_ecs.workspace = true
 # Feature unification of shared dependencies for build reuse (ADR 0077).
 engine_workspace_hack.workspace = true
 engine_assets.workspace = true

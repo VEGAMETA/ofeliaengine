@@ -265,6 +265,7 @@ dependencies = [
  "engine_assets",
  "engine_audio",
  "engine_audio_decode",
+ "engine_blockout",
  "engine_brush",
  "engine_build",
  "engine_collision",
@@ -354,6 +355,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_blockout"
+version = "0.0.0"
+dependencies = [
+ "engine_brush",
+ "engine_core",
+ "engine_ecs",
+ "engine_reflect",
+ "engine_scene",
+ "engine_workspace_hack",
+]
+
+[[package]]
 name = "engine_brixelizer"
 version = "0.0.0"
 dependencies = [
@@ -380,7 +393,9 @@ name = "engine_build"
 version = "0.0.0"
 dependencies = [
  "engine_assets",
+ "engine_blockout",
  "engine_core",
+ "engine_ecs",
  "engine_reflect",
  "engine_scene",
  "engine_script",

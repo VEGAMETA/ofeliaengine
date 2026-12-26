@@ -5,6 +5,9 @@ One line per measurement (CLAUDE.md §5). Newest at the top. Hardware refers to 
 
 | Date | Commit | Scene / benchmark | Hardware | Profile | Numbers | Notes |
 |---|---|---|---|---|---|---|
+| 2026-12-26 | `codex/csg-cook` | [100 Play/Stop cycles](../research/blockout-lifetime.md) | ref-1, RTX and Radeon | test | live GPU allocations and bytes unchanged within each phase, largest live Rust range 45,440 B | `ENGINE_MEMORY_SOAK=1`, 96 samples after 4 warmups. |
+| 2026-12-26 | `codex/csg-cook` | [128 walls with nested door cuts](../research/blockout-lifetime.md) | ref-1 | release | 16.455 ms evaluate, 1.148 ms key and decode, 824,376 B | CPU p50 in memory, 51 samples per path, excludes disk and GPU. |
+| 2026-12-26 | `codex/csg-cook` | `tint_churn_releases_materials_after_the_last_mesh` | ref-1 | test | 4,096 changes, at most 2 extra material slots live during a swap, 0 after final release | Counts live material handles, excluding reserved capacity. |
 | 2026-12-24 | `codex/netcode-core` | `editor_frame_zero_alloc`, live multiplayer dock | ref-1, RTX 4060 Ti and Radeon 2-CU | test | 0 allocations on the editor thread for 120 frames on each GPU | 384 warmup steps, two players, one network step and one editor frame per iteration. |
 | 2026-12-24 | `codex/netcode-core` | `presentation_sparse_snapshots_and_outage` | ref-1 | test, virtual clock | 40 → 0 reverse steps in 600 frames, worst step error 317.28 → 0.0702 mm, held-clock drift 15.87 → 0 ticks | 3 m/s, 120 Hz, 64 Hz server, 8 Hz snapshots, clean link before outage. Measures presentation accuracy. |
 | 2026-12-22 | `codex/e14-data-tools` | Save inspector, 10k synthetic entities | ref-1 | test | Inspect 36.72 ms, filter 1.96 ms, compare 5.14 ms | Single local run. Inspection and comparison run off the UI thread. No GPU timing. |

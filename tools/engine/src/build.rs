@@ -109,7 +109,7 @@ pub(crate) fn run_build(args: &BuildArgs) -> Result<ExitCode, String> {
             if args.json {
                 println!(
                     "{{\"ok\":true,\"folder\":{},\"program\":{},\"kind\":{},\"files\":{},\
-                     \"material_types\":{},\"textures\":{},\"derived_bytes\":{},\
+                     \"material_types\":{},\"textures\":{},\"brush_groups\":{},\"derived_bytes\":{},\
                      \"bytes\":{},\"copied\":{},\"removed\":{},\
                      \"compile_seconds\":{:.1},\"seconds\":{:.1},\"report\":{},\"zip\":{}}}",
                     json(&built.folder.to_string_lossy()),
@@ -118,6 +118,7 @@ pub(crate) fn run_build(args: &BuildArgs) -> Result<ExitCode, String> {
                     built.files,
                     built.material_types,
                     built.derived.textures,
+                    built.derived.brush_groups,
                     built.derived.bytes,
                     built.bytes,
                     built.copied,
@@ -133,7 +134,7 @@ pub(crate) fn run_build(args: &BuildArgs) -> Result<ExitCode, String> {
             } else {
                 println!(
                     "built {} ({}): {} files, {:.1} MB ({} copied, {} removed) in {:.1} s, \
-                     {:.1} s of it compiling; {} textures and {} models' colliders in \
+                     {:.1} s of it compiling; {} textures, {} models' colliders and {} brush groups in \
                      derived.pack ({:.1} MB, {:.1} s)",
                     built.program.display(),
                     built.kind.profile(),
@@ -145,6 +146,7 @@ pub(crate) fn run_build(args: &BuildArgs) -> Result<ExitCode, String> {
                     built.compile_seconds,
                     built.derived.textures,
                     built.derived.models,
+                    built.derived.brush_groups,
                     built.derived.bytes as f64 / 1e6,
                     built.derived.seconds
                 );

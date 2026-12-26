@@ -11,6 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+engine_blockout.workspace = true
 engine_core.workspace = true
 engine_ecs.workspace = true
 engine_frame.workspace = true
