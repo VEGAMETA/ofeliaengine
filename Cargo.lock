@@ -625,6 +625,7 @@ version = "0.0.0"
 dependencies = [
  "cc",
  "engine_core",
+ "engine_script",
  "mlua-sys",
 ]
 
@@ -833,6 +834,7 @@ dependencies = [
  "engine_platform",
  "engine_profiler",
  "mlua",
+ "serde_json",
 ]
 
 [[package]]

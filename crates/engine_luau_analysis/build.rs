@@ -91,7 +91,9 @@ fn main() {
 
     // The glue: built apart, so changing it does not rebuild Analysis.
     let mut glue = configure(&luau, msvc);
+    glue.include(manifest.join("csrc"));
     glue.file(manifest.join("csrc/analysis.cpp"));
+    glue.file(manifest.join("csrc/references.cpp"));
     glue.compile("luau_analysis_glue");
 
     let mut sources = Vec::new();

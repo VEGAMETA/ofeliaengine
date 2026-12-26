@@ -500,6 +500,8 @@ const PROFILER_TAB: usize = 5;
 const SAVES_TAB: usize = 6;
 const LOC_TAB: usize = 7;
 const NET_TAB: usize = 8;
+/// The bottom bar's References tab: cross-file Luau symbol references (ADR 0128).
+const REFERENCES_TAB: usize = 9;
 /// The bottom tab of the script debugger's panel (ADR 0119 E9-1b-3).
 const DEBUGGER_TAB: usize = 2;
 /// The bottom bar's Audio tab: the mixer (E11-1).
@@ -1459,6 +1461,7 @@ struct CommandIds {
     undo: CommandId,
     redo: CommandId,
     save: CommandId,
+    save_all_scripts: CommandId,
     project_settings: CommandId,
     /// Scenes in tabs (E5-5a): open, new, close, reopen, the next and previous tab.
     open_scene: CommandId,
@@ -1493,6 +1496,7 @@ struct CommandIds {
     save_inspector: CommandId,
     translations: CommandId,
     multiplayer: CommandId,
+    references: CommandId,
     multiplayer_toggle: CommandId,
     multiplayer_step: CommandId,
     open_tracy: CommandId,
@@ -1760,6 +1764,7 @@ fn commands() -> (Commands, CommandIds) {
         undo: c.register("edit.undo", "Edit", "Undo"),
         redo: c.register("edit.redo", "Edit", "Redo"),
         save: c.register("file.save", "File", "Save Scene"),
+        save_all_scripts: c.register("file.save_all_scripts", "File", "Save All Modified Scripts"),
         project_settings: c.register("project.settings", "Project", "Settings…"),
         open_scene: c.register("file.open", "File", "Open Scene…"),
         open_script: c.register("file.open_script", "File", "Open Script…"),
@@ -1790,6 +1795,7 @@ fn commands() -> (Commands, CommandIds) {
         save_inspector: c.register("view.saves", "View", "Save Games and Cloud"),
         translations: c.register("view.translations", "View", "Localization Table"),
         multiplayer: c.register("view.multiplayer", "View", "Multiplayer"),
+        references: c.register("view.references", "View", "References"),
         multiplayer_toggle: c.register(
             "multiplayer.toggle",
             "Multiplayer",
@@ -2195,6 +2201,7 @@ fn keymap(ids: &CommandIds, preset: KeyPreset) -> (Keymap, HashMap<CommandId, St
         ("Ctrl+Y", ids.redo),
         ("Ctrl+Shift+Z", ids.redo),
         ("Ctrl+S", ids.save),
+        ("Ctrl+Shift+S", ids.save_all_scripts),
         // VS Code's and the browsers' keys for tabs.
         ("Ctrl+O", ids.open_scene),
         ("Ctrl+N", ids.new_scene),
@@ -4576,6 +4583,14 @@ struct Editor {
     save_inspector: crate::data::Saves,
     translations: crate::data::Localization,
     multiplayer: crate::data::Multiplayer,
+    references: crate::references::ReferencesPanel,
+    /// Multi-file Luau `WorkspaceEdit` coordinator: background dirty scripts, atomic group
+    /// saves, and transaction-ID Undo/Redo across `code::Document` and `History` (ADR 0128).
+    workspace: crate::workspace_edit::WorkspaceCoordinator,
+    /// Inline Luau Rename Symbol bar (`F2`) while open.
+    code_rename: Option<crate::workspace_edit::CodeRenameBar>,
+    /// In-flight async `prepare_rename` request `(request_id, module, (line, col))`.
+    code_rename_prepare: Option<(u64, String, (u32, u32))>,
     profiler_text: crate::profile::ProfilerText,
     /// The scene dock shows the History (E6-4) instead of the tree; its rows (name, the
     /// scene when another tab's, done, current), made with the frame.
@@ -5789,6 +5804,10 @@ impl Editor {
             save_inspector: crate::data::Saves::default(),
             translations: crate::data::Localization::default(),
             multiplayer: crate::data::Multiplayer::default(),
+            references: crate::references::ReferencesPanel::default(),
+            workspace: crate::workspace_edit::WorkspaceCoordinator::default(),
+            code_rename: None,
+            code_rename_prepare: None,
             profiler_text: crate::profile::ProfilerText::default(),
             pending_assets: AssetPaths::new(),
             history: {
@@ -8585,6 +8604,18 @@ impl Editor {
                 focus: self.find_focus == Some(false),
                 focus_replace: self.find_focus == Some(true),
             }),
+            rename_bar: self
+                .code_rename
+                .as_ref()
+                .filter(|r| r.module == s.module())
+                .map(|r| crate::shell::RenameBarView {
+                    prompt: &r.prompt,
+                    value: &r.value,
+                    status: &r.status,
+                    error: r.error,
+                    busy: r.busy,
+                    focus: r.focus,
+                }),
             matches: &shown.matches,
             problems: &shown.problems,
             notes: &code_notes,
@@ -9138,6 +9169,7 @@ impl Editor {
                     "Localization"
                 },
                 "Multiplayer",
+                self.references.tab_label.as_str(),
             ],
             active_bottom: self.bottom,
             output: output_view,
@@ -9150,6 +9182,7 @@ impl Editor {
                 Some(NET_TAB) => Some(&self.multiplayer.panel),
                 _ => None,
             },
+            references: (self.bottom == Some(REFERENCES_TAB)).then_some(&self.references),
             mixer: mixer_view,
             animation: animation_view,
             debugger: debugger_view,
@@ -9701,6 +9734,7 @@ impl Editor {
         }
         self.find_focus = None;
         self.find_frame(&response);
+        self.rename_frame(&response);
         // The breakpoints' column's presses and the options line (ADR 0119).
         self.gutter_frame(world);
         self.break_options_frame(world, &response);
@@ -9875,10 +9909,52 @@ impl Editor {
                 SAVES_TAB => self.run(world, self.ids.save_inspector),
                 LOC_TAB => self.run(world, self.ids.translations),
                 NET_TAB => self.run(world, self.ids.multiplayer),
+                REFERENCES_TAB => self.run(world, self.ids.references),
                 _ => self.say(String::from(
                     "Only the Output, the Tasks, the Debugger, the Audio mixer and the Profiler \
                      are there yet (ADR 0107's phases)",
                 )),
+            }
+        }
+        if let Some(action) = response.ref_action {
+            match action {
+                crate::references::RefAction::ToggleGroup(group) => {
+                    self.references.toggle_group(group);
+                }
+                crate::references::RefAction::Jump(row) => {
+                    if let Some((module, line, col)) = self.references.pick(row) {
+                        let path = PathBuf::from(module);
+                        self.open_script(world, &path, Some((line as usize + 1, col as usize + 1)));
+                    }
+                }
+                crate::references::RefAction::Close => {
+                    self.references.clear_rename_preview();
+                    if self.bottom == Some(REFERENCES_TAB) {
+                        self.bottom = None;
+                    }
+                    if let Some(checker) = self.checkers.of(Language::Luau) {
+                        checker.cancel_references();
+                        checker.cancel_rename();
+                    }
+                }
+                crate::references::RefAction::ApplyRename => {
+                    if let Some(plan) = self.references.take_rename_plan() {
+                        if self.bottom == Some(REFERENCES_TAB) {
+                            self.bottom = None;
+                        }
+                        self.apply_rename_plan(plan);
+                    }
+                }
+                crate::references::RefAction::CancelRename => {
+                    self.references.clear_rename_preview();
+                    if self.bottom == Some(REFERENCES_TAB) {
+                        self.bottom = None;
+                    }
+                    if let Some(checker) = self.checkers.of(Language::Luau) {
+                        checker.cancel_rename();
+                    }
+                    self.say(String::from("Rename cancelled"));
+                }
             }
         }
         if self.bottom == Some(NET_TAB) {
@@ -10306,6 +10382,21 @@ impl Editor {
             self.history.revert(world, drag.merge);
             self.put_back_files();
         }
+        // Escape closes the References / Rename Preview panel when no popup, text edit, or drag takes it.
+        if self.bottom == Some(REFERENCES_TAB)
+            && self.ui.input().keys.contains(&UiKey::Escape)
+            && self.command_palette.is_none()
+            && self.ui.editing().is_none()
+            && self.drag.is_none()
+            && !self.code_focus
+        {
+            self.references.clear_rename_preview();
+            self.bottom = None;
+            if let Some(checker) = self.checkers.of(Language::Luau) {
+                checker.cancel_references();
+                checker.cancel_rename();
+            }
+        }
         // The shortcuts; while a field is typed in, only saving and Play's and the steps'
         // function keys (the rest are the field's: the Debugger's Evaluate line keeps the
         // keys between its lines, F10 still steps), and none while the right button flies
@@ -10314,6 +10405,7 @@ impl Editor {
         let ids = &self.ids;
         let through_typing = [
             ids.save,
+            ids.save_all_scripts,
             ids.play,
             ids.stop,
             ids.step_over,
@@ -17028,6 +17120,7 @@ impl Editor {
         let ids = &self.ids;
         [
             ids.save,
+            ids.save_all_scripts,
             ids.project_settings,
             ids.open_scene,
             ids.open_script,
@@ -17061,6 +17154,9 @@ impl Editor {
             ids.find_previous,
             ids.go_to_line,
             ids.go_to_definition,
+            ids.find_references,
+            ids.references,
+            ids.rename,
             ids.find_in_files,
             ids.toggle_breakpoint,
             ids.logpoint,
@@ -17115,6 +17211,7 @@ impl Editor {
         // letter), and a signature (`(`, `,`).
         let mut ask_list = false;
         let mut ask_signature = false;
+        let mut pending_workspace_tx: Option<(bool, u64)> = None;
         if keys {
             let mut bytes = [0u8; 4];
             for i in 0..self.input.strokes().len() {
@@ -17188,6 +17285,48 @@ impl Editor {
                         if chord == Chord::key(Key::Escape) && script.find.is_some() =>
                     {
                         script.find = None;
+                        Effect::Taken
+                    }
+                    // Escape closes the References / Rename Preview bottom panel when the code
+                    // editor has no secondary carets or selection to collapse first.
+                    Stroke::Key(chord)
+                        if chord == Chord::key(Key::Escape)
+                            && self.bottom == Some(REFERENCES_TAB)
+                            && script.doc.carets().len() <= 1
+                            && script.doc.primary().is_empty() =>
+                    {
+                        self.references.clear_rename_preview();
+                        self.bottom = None;
+                        if let Some(checker) = self.checkers.of(Language::Luau) {
+                            checker.cancel_references();
+                            checker.cancel_rename();
+                        }
+                        Effect::Taken
+                    }
+                    // Route Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z on a coordinated WorkspaceEdit step
+                    // through the unified transaction coordinator (ADR 0128 §4, `4A-ii`).
+                    Stroke::Key(Chord {
+                        ctrl: true,
+                        shift: false,
+                        alt: false,
+                        key: Key::KeyZ,
+                    }) if script.doc.peek_undo_tx().is_some() => {
+                        pending_workspace_tx = script.doc.peek_undo_tx().map(|tx| (true, tx));
+                        Effect::Taken
+                    }
+                    Stroke::Key(Chord {
+                        ctrl: true,
+                        shift: true,
+                        alt: false,
+                        key: Key::KeyZ,
+                    })
+                    | Stroke::Key(Chord {
+                        ctrl: true,
+                        shift: false,
+                        alt: false,
+                        key: Key::KeyY,
+                    }) if script.doc.peek_redo_tx().is_some() => {
+                        pending_workspace_tx = script.doc.peek_redo_tx().map(|tx| (false, tx));
                         Effect::Taken
                     }
                     Stroke::Key(chord) => match script::key(&mut script.doc, chord, page) {
@@ -17429,6 +17568,23 @@ impl Editor {
             script.reveal = false;
         }
         script.clamp_scroll();
+        if let Some((is_undo, tx_id)) = pending_workspace_tx {
+            if is_undo {
+                self.undo_workspace_tx(tx_id);
+            } else {
+                self.redo_workspace_tx(tx_id);
+            }
+            if let Some(script) = self.scripts.get_mut(k) {
+                if script.reveal
+                    && let Some(r) = rect
+                {
+                    script.reveal_in(r.size, advance, gutter);
+                    script.reveal = false;
+                }
+                script.clamp_scroll();
+            }
+        }
+        let script = &mut self.scripts[k];
         if touched {
             self.caret_since = Instant::now();
         }
@@ -17953,7 +18109,8 @@ impl Editor {
     /// checker a moment after it changed ([`script::CHECK_AFTER`]), and what came back put
     /// with the text it was of; a checker started with its language's first tab.
     fn tick_checker(&mut self, world: &World) {
-        if self.scripts.is_empty() {
+        if self.scripts.is_empty() && self.checkers.luau.is_none() && self.checkers.slang.is_none()
+        {
             return;
         }
         let now = Instant::now();
@@ -17977,11 +18134,31 @@ impl Editor {
             }
         }
         let mut defined = None;
+        let mut prepared_rename: Option<(
+            u64,
+            Result<engine_luau_analysis::PreparedRename, engine_luau_analysis::RenameBlocked>,
+        )> = None;
+        let mut planned_rename: Option<(
+            u64,
+            Result<engine_luau_analysis::RenamePlan, engine_luau_analysis::RenameBlocked>,
+        )> = None;
         for answer in self.checkers.all().flat_map(Checker::finished) {
             let checked = match answer {
                 crate::checker::Answer::Checked(checked) => checked,
                 crate::checker::Answer::Defined(found) => {
                     defined = Some(found);
+                    continue;
+                }
+                crate::checker::Answer::References { id, report } => {
+                    self.references.finish(id, report);
+                    continue;
+                }
+                crate::checker::Answer::PreparedRename { id, result } => {
+                    prepared_rename = Some((id, result));
+                    continue;
+                }
+                crate::checker::Answer::PlannedRename { id, result } => {
+                    planned_rename = Some((id, result));
                     continue;
                 }
                 crate::checker::Answer::Signature { stamp, found } => {
@@ -18069,6 +18246,12 @@ impl Editor {
             )),
             None => {}
         }
+        if let Some((id, result)) = prepared_rename {
+            self.finish_prepare_rename(id, result);
+        }
+        if let Some((id, result)) = planned_rename {
+            self.finish_plan_rename(id, result);
+        }
     }
 
     /// F12 and Ctrl+click: the checker asked where what is at `at` (the shown script's
@@ -18089,6 +18272,502 @@ impl Editor {
         };
         let pos = at.unwrap_or(s.doc.primary().head);
         checker.definition(&s.module(), s.doc.text(), (pos.line as u32, pos.col as u32));
+    }
+
+    /// Shift+F12 in a Luau tab: starts an asynchronous cross-file Find All References query
+    /// (ADR 0128), cancelling any earlier in-flight request and giving unsaved open buffers
+    /// precedence over disk.
+    fn ask_code_references(&mut self, at: Option<Pos>) {
+        let Some(k) = self.active_script.filter(|&k| k < self.scripts.len()) else {
+            return;
+        };
+        if self.scripts[k].language != Language::Luau {
+            self.say(String::from("Find References works in Luau tabs"));
+            return;
+        }
+        let module = self.scripts[k].module();
+        let text = self.scripts[k].doc.text();
+        let pos = at.unwrap_or(self.scripts[k].doc.primary().head);
+        // Sync all open unsaved Luau / `.luaurc` tabs and dirty background scripts before
+        // querying so Find References always sees coherent in-memory edits.
+        let mut overrides: Vec<(String, String)> = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| {
+                i != k
+                    && (s.language == Language::Luau
+                        || s.path
+                            .file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(".luaurc")))
+            })
+            .map(|(_, s)| (s.module(), s.doc.text()))
+            .collect();
+        overrides.extend(self.workspace.background_sources());
+        let Some(checker) = self
+            .checkers
+            .start(Language::Luau, &self.root, &self.script_types)
+        else {
+            self.say(String::from("Luau analyzer is not available"));
+            return;
+        };
+        for (name, src) in overrides {
+            checker.set_source(&name, src);
+        }
+        let id = checker.references(&module, text, (pos.line as u32, pos.col as u32));
+        self.references
+            .begin(id, &module, pos.line as u32, pos.col as u32);
+        self.bottom = Some(REFERENCES_TAB);
+    }
+
+    /// Collects caller-side read-only/generated module names for `RenameOptions`.
+    fn luau_rename_options(&self) -> engine_luau_analysis::RenameOptions {
+        let mut opts = engine_luau_analysis::RenameOptions::default();
+        for s in &self.scripts {
+            if s.generated.is_some() {
+                opts.read_only_modules.insert(s.module());
+            }
+        }
+        opts
+    }
+
+    /// Syncs all open Luau / `.luaurc` tabs and dirty background scripts to the Luau checker.
+    fn sync_luau_sources_except(&self, skip_tab: Option<usize>) -> Vec<(String, String)> {
+        let mut overrides: Vec<(String, String)> = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| {
+                Some(i) != skip_tab
+                    && (s.language == Language::Luau
+                        || s.path
+                            .file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(".luaurc")))
+            })
+            .map(|(_, s)| (s.module(), s.doc.text()))
+            .collect();
+        overrides.extend(self.workspace.background_sources());
+        overrides
+    }
+
+    /// F2 in a Luau tab: phase 1 of Rename Symbol (`prepare_rename`, ADR 0128 §3, §5).
+    fn start_code_rename(&mut self, at: Option<Pos>) {
+        let Some(k) = self.active_script.filter(|&k| k < self.scripts.len()) else {
+            return;
+        };
+        if self.scripts[k].language != Language::Luau {
+            self.say(String::from("Rename Symbol works in Luau tabs"));
+            return;
+        }
+        if self.scripts[k].generated.is_some() {
+            self.say(format!(
+                "Cannot rename in read-only generated tab {}",
+                self.scripts[k].module()
+            ));
+            return;
+        }
+        let module = self.scripts[k].module();
+        let text = self.scripts[k].doc.text();
+        let pos = at.unwrap_or(self.scripts[k].doc.primary().head);
+        let at_u32 = (pos.line as u32, pos.col as u32);
+        let overrides = self.sync_luau_sources_except(Some(k));
+        let options = self.luau_rename_options();
+        let Some(checker) = self
+            .checkers
+            .start(Language::Luau, &self.root, &self.script_types)
+        else {
+            self.say(String::from("Luau analyzer is not available"));
+            return;
+        };
+        for (name, src) in overrides {
+            checker.set_source(&name, src);
+        }
+        let id = checker.prepare_rename(&module, text, at_u32, options);
+        self.code_rename_prepare = Some((id, module, at_u32));
+    }
+
+    fn finish_prepare_rename(
+        &mut self,
+        id: u64,
+        result: Result<engine_luau_analysis::PreparedRename, engine_luau_analysis::RenameBlocked>,
+    ) {
+        let Some((expected, module, at)) = self.code_rename_prepare.as_ref() else {
+            return;
+        };
+        if *expected != id {
+            return;
+        }
+        let (module, at) = (module.clone(), *at);
+        self.code_rename_prepare = None;
+        match result {
+            Ok(prep) => {
+                self.code_rename = Some(crate::workspace_edit::CodeRenameBar {
+                    module,
+                    at,
+                    prompt: format!("Rename '{}' to:", prep.symbol),
+                    value: prep.symbol.clone(),
+                    symbol: prep.symbol,
+                    status: String::from("Enter to rename · Esc to cancel"),
+                    error: false,
+                    busy: false,
+                    focus: true,
+                    request_id: 0,
+                });
+                self.code_focus = false;
+            }
+            Err(blocked) => {
+                self.code_rename = None;
+                self.say(blocked.to_string());
+            }
+        }
+    }
+
+    /// Submits the proposed new identifier from the inline `F2` rename bar to the `Checker`
+    /// worker for semantic collision checks and virtual-snapshot re-verification.
+    fn submit_code_rename(&mut self) {
+        let Some(bar) = self.code_rename.as_mut() else {
+            return;
+        };
+        if bar.value == bar.symbol {
+            self.cancel_code_rename();
+            return;
+        }
+        if let Err(blocked) = engine_luau_analysis::validate_luau_identifier(&bar.value) {
+            bar.error = true;
+            bar.status = blocked.to_string();
+            return;
+        }
+        let module = bar.module.clone();
+        let at = bar.at;
+        let new_name = bar.value.clone();
+        let tab_idx = self.scripts.iter().position(|s| s.module() == module);
+        let Some(text) = tab_idx.map(|i| self.scripts[i].doc.text()).or_else(|| {
+            self.workspace
+                .background
+                .get(&crate::workspace_edit::normalize_path(Path::new(&module)))
+                .map(|s| s.doc.text())
+        }) else {
+            self.cancel_code_rename();
+            return;
+        };
+        let overrides = self.sync_luau_sources_except(tab_idx);
+        let options = self.luau_rename_options();
+        let Some(checker) = self
+            .checkers
+            .start(Language::Luau, &self.root, &self.script_types)
+        else {
+            if let Some(bar) = self.code_rename.as_mut() {
+                bar.error = true;
+                bar.status = String::from("Luau analyzer is not available");
+            }
+            return;
+        };
+        for (name, src) in overrides {
+            checker.set_source(&name, src);
+        }
+        let id = checker.plan_rename(&module, text, at, new_name, options);
+        if let Some(bar) = self.code_rename.as_mut() {
+            bar.busy = true;
+            bar.error = false;
+            bar.status = String::from("Verifying semantic bindings across project…");
+            bar.request_id = id;
+        }
+    }
+
+    fn cancel_code_rename(&mut self) {
+        self.code_rename = None;
+        self.code_rename_prepare = None;
+        if let Some(checker) = self.checkers.of(Language::Luau) {
+            checker.cancel_rename();
+        }
+        if self.active_script.is_some() {
+            self.code_focus = true;
+        }
+    }
+
+    fn finish_plan_rename(
+        &mut self,
+        id: u64,
+        result: Result<engine_luau_analysis::RenamePlan, engine_luau_analysis::RenameBlocked>,
+    ) {
+        let Some(bar) = self.code_rename.as_mut() else {
+            return;
+        };
+        if bar.request_id != id {
+            return;
+        }
+        match result {
+            Err(blocked) => {
+                // Hard semantic blocker: never bypassable via Preview (ADR 0128 §3, §5).
+                let msg = blocked.to_string();
+                bar.busy = false;
+                bar.error = true;
+                bar.status = msg.clone();
+                self.say(msg);
+            }
+            Ok(plan) => {
+                self.code_rename = None;
+                let single_open_safe = !plan.is_cross_file
+                    && plan.potential_dynamic.is_empty()
+                    && plan.files.len() == 1
+                    && self
+                        .scripts
+                        .iter()
+                        .any(|s| s.module() == plan.files[0].module);
+                if single_open_safe {
+                    self.apply_rename_plan(plan);
+                } else {
+                    // Cross-file rename (or potential dynamic matches) ALWAYS opens Preview
+                    // (ADR 0128 §5).
+                    let open_modules: BTreeSet<String> =
+                        self.scripts.iter().map(Script::module).collect();
+                    let root = self.root.clone();
+                    let scripts = &self.scripts;
+                    let background = &self.workspace.background;
+                    self.references
+                        .show_rename_preview(plan, &open_modules, |m, line| {
+                            let rel = crate::workspace_edit::normalize_path(Path::new(m));
+                            if let Some(s) = scripts.iter().find(|s| s.module() == m) {
+                                return s.doc.line(line as usize).trim().to_owned();
+                            }
+                            if let Some(bg) = background.get(&rel) {
+                                return bg.doc.line(line as usize).trim().to_owned();
+                            }
+                            std::fs::read_to_string(root.join(&rel))
+                                .ok()
+                                .and_then(|txt| {
+                                    let body = txt.strip_prefix('\u{feff}').unwrap_or(&txt);
+                                    body.split('\n').nth(line as usize).map(|l| {
+                                        l.strip_suffix('\r').unwrap_or(l).trim().to_owned()
+                                    })
+                                })
+                                .unwrap_or_default()
+                        });
+                    self.bottom = Some(REFERENCES_TAB);
+                    if self.active_script.is_some() {
+                        self.code_focus = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Per-frame response handler for the inline `F2` Luau Rename bar.
+    fn rename_frame(&mut self, response: &ShellResponse) {
+        if let Some(bar) = self.code_rename.as_mut() {
+            bar.focus = false;
+        }
+        if self.code_rename.is_none() {
+            return;
+        }
+        let enter = self.ui.input().keys.contains(&UiKey::Enter);
+        if response.rename_cancel {
+            self.cancel_code_rename();
+            return;
+        }
+        if let Some(r) = response.rename_input {
+            if r.cancelled {
+                self.cancel_code_rename();
+                return;
+            }
+            if (r.started || r.changed)
+                && let Some(bar) = self.code_rename.as_mut()
+            {
+                bar.value.clear();
+                bar.value.push_str(self.ui.edited_text());
+                bar.busy = false;
+                if bar.value == bar.symbol {
+                    bar.error = false;
+                    bar.status = String::from("Enter a new identifier name");
+                } else if let Err(blocked) =
+                    engine_luau_analysis::validate_luau_identifier(&bar.value)
+                {
+                    bar.error = true;
+                    bar.status = blocked.to_string();
+                } else {
+                    bar.error = false;
+                    bar.status = String::from("Enter to rename · Esc to cancel");
+                }
+            }
+            if r.committed && enter {
+                self.submit_code_rename();
+                return;
+            }
+        }
+        if response.rename_submit {
+            self.submit_code_rename();
+        }
+    }
+
+    /// Applies a verified [`RenamePlan`] coherently in memory across open tabs and background
+    /// dirty documents, records one unified transaction in `History`, and syncs the Luau
+    /// checker (zero partial disk writes during Rename, ADR 0128 §4 `4A-ii`).
+    fn apply_rename_plan(&mut self, plan: engine_luau_analysis::RenamePlan) {
+        match self
+            .workspace
+            .apply_plan(&self.root, &mut self.scripts, &plan)
+        {
+            Ok(applied) => {
+                self.history
+                    .record_workspace_tx(&applied.label, applied.tx_id);
+                self.sync_touched_script_files(&applied.files);
+                if self.active_script.is_some() {
+                    self.code_focus = true;
+                }
+                let bg_note = if applied.background_count > 0 {
+                    format!(", {} background dirty", applied.background_count)
+                } else {
+                    String::new()
+                };
+                self.say(format!(
+                    "{}: {} edit(s) in {} file(s){bg_note} (Ctrl+S saves group, Ctrl+Z undoes all)",
+                    applied.label,
+                    applied.edit_count,
+                    applied.files.len()
+                ));
+            }
+            Err(why) => {
+                self.say(why);
+            }
+        }
+    }
+
+    /// Atomically undoes coordinated workspace transaction `tx_id` across all participating
+    /// open and background documents, syncing `History` without double-undo or clobbering
+    /// subsequent user edits.
+    fn undo_workspace_tx(&mut self, tx_id: u64) -> bool {
+        match self.workspace.undo_tx(&mut self.scripts, tx_id) {
+            Ok((label, files)) => {
+                let _ = self.history.pop_undo_workspace_tx(tx_id);
+                self.sync_touched_script_files(&files);
+                self.say(format!("Undo: {label}"));
+                true
+            }
+            Err(why) => {
+                self.say(why);
+                false
+            }
+        }
+    }
+
+    /// Atomically redoes coordinated workspace transaction `tx_id` across all participating
+    /// open and background documents.
+    fn redo_workspace_tx(&mut self, tx_id: u64) -> bool {
+        match self.workspace.redo_tx(&mut self.scripts, tx_id) {
+            Ok((label, files)) => {
+                let _ = self.history.pop_redo_workspace_tx(tx_id);
+                self.sync_touched_script_files(&files);
+                self.say(format!("Redo: {label}"));
+                true
+            }
+            Err(why) => {
+                self.say(why);
+                false
+            }
+        }
+    }
+
+    /// Refreshes highlighting, breakpoint moves, and `Checker` buffers for every file touched
+    /// by a `WorkspaceEdit`, Undo, or Redo.
+    fn sync_touched_script_files(&mut self, files: &[PathBuf]) {
+        for rel in files {
+            let norm = crate::workspace_edit::normalize_path(rel);
+            if let Some(s) = self
+                .scripts
+                .iter_mut()
+                .find(|s| crate::workspace_edit::normalize_path(&s.path) == norm)
+            {
+                if let Some(line) = s.doc.take_changed() {
+                    s.highlight.changed(line);
+                    s.changed_at = Some(Instant::now());
+                    s.stale_from = Some(s.stale_from.map_or(line, |prev| prev.min(line)));
+                }
+                if s.doc.has_moves() {
+                    let moves = s.doc.take_moves();
+                    self.breakpoints.follow(&s.path, &moves);
+                }
+                s.reveal = true;
+                s.closing = false;
+                if let Some(checker) = self.checkers.of(s.language) {
+                    checker.set_source(&s.module(), s.doc.text());
+                }
+            } else if let Some(bg) = self.workspace.background.get_mut(&norm) {
+                if bg.doc.has_moves() {
+                    let moves = bg.doc.take_moves();
+                    self.breakpoints.follow(&bg.path, &moves);
+                }
+                if let Some(checker) = self.checkers.of(bg.language) {
+                    if bg.doc.is_dirty() {
+                        checker.set_source(&bg.module(), bg.doc.text());
+                    } else {
+                        checker.forget(&bg.module());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Saves all currently dirty scripts (open tabs + background rename documents) atomically
+    /// as one coherent group and triggers a single topological batch hot reload.
+    fn save_all_modified_scripts(&mut self, world: &World) {
+        let group = self.workspace.all_dirty_scripts(&self.scripts);
+        if group.is_empty() {
+            self.say(String::from("No modified scripts to save"));
+            return;
+        }
+        self.save_script_group(world, &group);
+    }
+
+    /// Atomically saves `group` with content-hash conflict detection, temp files, rollback on
+    /// partial write failure, and a single deferred topological batch hot reload (ADR 0128 §4).
+    fn save_script_group(&mut self, world: &World, group: &[PathBuf]) {
+        match self
+            .workspace
+            .save_group_atomic(&self.root, &mut self.scripts, group)
+        {
+            Ok(saved) => {
+                let mut luau_to_reload = Vec::new();
+                for rel in &saved.files {
+                    self.breakpoints.touch(rel);
+                    let is_game_luau = rel
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("luau"))
+                        && rel.starts_with("scripts");
+                    if is_game_luau {
+                        luau_to_reload.push(rel.clone());
+                    }
+                    let is_open = self
+                        .scripts
+                        .iter()
+                        .any(|s| crate::workspace_edit::normalize_path(&s.path) == *rel);
+                    if let Some(luau) = self.checkers.of(Language::Luau) {
+                        let module = rel.to_string_lossy().replace('\\', "/");
+                        if !is_open {
+                            luau.forget(&module);
+                        }
+                        luau.notify_disk_change(&module);
+                    }
+                }
+                // Queue the entire saved group for a single topological batch reload (never
+                // reloading individual files mid-save).
+                for path in luau_to_reload {
+                    self.reload_script(path);
+                }
+                self.keep_script_autosaves(world, false);
+                let bg = if saved.background_saved > 0 {
+                    format!(" ({} background)", saved.background_saved)
+                } else {
+                    String::new()
+                };
+                self.say(format!(
+                    "Saved {} script(s){bg} coherently",
+                    saved.files.len()
+                ));
+            }
+            Err(err) => {
+                self.say(err.to_string());
+            }
+        }
     }
 
     /// The code bar's count clicked: the caret to the next thing the checker found after
@@ -20922,20 +21601,33 @@ impl Editor {
     /// the others, or its tab shown; the caret at `at` (line and column, from 1) when
     /// given.
     fn open_script(&mut self, world: &World, path: &Path, at: Option<(usize, usize)>) {
-        let k = match self.scripts.iter().position(|s| s.path == path) {
+        let norm = crate::workspace_edit::normalize_path(path);
+        let k = match self
+            .scripts
+            .iter()
+            .position(|s| crate::workspace_edit::normalize_path(&s.path) == norm)
+        {
             Some(k) => k,
             None => {
-                let file = self.root.join(path);
-                match std::fs::read_to_string(&file) {
-                    Ok(text) => {
-                        let mut script = Script::new(path.to_path_buf(), &text, Base::of(&file));
-                        script.generation = self.next_generation();
-                        self.scripts.push(script);
-                        self.scripts.len() - 1
-                    }
-                    Err(e) => {
-                        self.say(format!("{} could not be read: {e}", path.display()));
-                        return;
+                // Promote a dirty background script seamlessly if it was edited by a
+                // cross-file Rename, keeping its Document, tx undo stack, BOM, and CRLF.
+                if let Some(mut bg) = self.workspace.take_background(&norm) {
+                    bg.generation = self.next_generation();
+                    self.scripts.push(bg);
+                    self.scripts.len() - 1
+                } else {
+                    let file = self.root.join(&norm);
+                    match std::fs::read_to_string(&file) {
+                        Ok(text) => {
+                            let mut script = Script::new(norm, &text, Base::of(&file));
+                            script.generation = self.next_generation();
+                            self.scripts.push(script);
+                            self.scripts.len() - 1
+                        }
+                        Err(e) => {
+                            self.say(format!("{} could not be read: {e}", path.display()));
+                            return;
+                        }
                     }
                 }
             }
@@ -20967,21 +21659,29 @@ impl Editor {
             return;
         }
         let s = self.scripts.remove(k);
+        let path = s.path.clone();
+        let language = s.language;
+        let module = s.module();
+        let dirty = s.doc.is_dirty();
+        let autosaved = s.autosaved;
         // Its unsaved edits dropped: its breakpoints go back to the file's lines.
-        if s.doc.is_dirty() {
-            self.breakpoints
-                .remap(&s.path, |line| s.doc.saved_line(line));
+        if dirty {
+            self.breakpoints.remap(&path, |line| s.doc.saved_line(line));
+        } else if self.workspace.tracks_path(&path) {
+            // Keep clean participants of workspace rename transactions in background so
+            // global Undo/Redo still works after closing a tab.
+            self.workspace.put_background(s);
         }
-        if self.break_edit.as_ref().is_some_and(|e| e.file == s.path) {
+        if self.break_edit.as_ref().is_some_and(|e| e.file == path) {
             self.break_edit = None;
         }
-        if let Some(checker) = self.checkers.of(s.language) {
-            checker.forget(&s.module());
+        if let Some(checker) = self.checkers.of(language) {
+            checker.forget(&module);
         }
-        if s.autosaved.is_some()
+        if autosaved.is_some()
             && let Some(session) = &self.session
         {
-            let name = session::script_autosave_name(&s.path);
+            let name = session::script_autosave_name(&path);
             session.writer.remove(vec![session.dir.join(name)]);
         }
         self.active_script = match self.active_script {
@@ -20996,6 +21696,17 @@ impl Editor {
     /// Ctrl+S on a script: its text into its file, its line endings kept, and its
     /// autosave gone.
     fn save_script(&mut self, world: &World, k: usize) {
+        let Some(path) = self.scripts.get(k).map(|s| s.path.clone()) else {
+            return;
+        };
+        let group = self.workspace.dirty_group_for(&self.scripts, &path);
+        if group.len() > 1 {
+            // Part of a coordinated multi-file rename group: save all dirty participants
+            // coherently with disk-conflict checks, temp files, rollback, and one batch
+            // hot reload (ADR 0128 §4, `4A-ii`).
+            self.save_script_group(world, &group);
+            return;
+        }
         let Some(s) = self.scripts.get_mut(k) else {
             return;
         };
@@ -24016,7 +24727,13 @@ impl Editor {
                 return;
             }
         }
-        // Ctrl+S on a script's tab saves the script, the game playing or not.
+        // Ctrl+Shift+S saves all dirty scripts (open tabs + background rename documents)
+        // coherently as one atomic batch, playing or not.
+        if id == ids.save_all_scripts {
+            self.save_all_modified_scripts(world);
+            return;
+        }
+        // Ctrl+S on a script's tab saves the script (or its full rename group), playing or not.
         if id == ids.save
             && let Some(k) = self.active_script
         {
@@ -24029,6 +24746,49 @@ impl Editor {
             return;
         }
         if id == ids.undo || id == ids.redo {
+            let is_undo = id == ids.undo;
+            // Unified transaction-ID Undo/Redo across `code::Document` and `History`
+            // (ADR 0128 §4, `4A-ii`): prevents double-undo and silent clobbering of later
+            // edits in participating scripts.
+            loop {
+                let maybe_tx = if is_undo {
+                    self.history.peek_undo_workspace_tx()
+                } else {
+                    self.history.peek_redo_workspace_tx()
+                };
+                let Some(tx_id) = maybe_tx else {
+                    break;
+                };
+                match (is_undo, self.workspace.is_tx_applied(tx_id)) {
+                    (true, Some(false)) => {
+                        // Already undone directly from a script tab: drop stale marker,
+                        // never double-undo.
+                        self.history.discard_undo_workspace_tx(tx_id);
+                        continue;
+                    }
+                    (false, Some(true)) => {
+                        // Already redone directly from a script tab: drop stale marker.
+                        self.history.discard_redo_workspace_tx(tx_id);
+                        continue;
+                    }
+                    (true, Some(true)) => {
+                        self.undo_workspace_tx(tx_id);
+                        return;
+                    }
+                    (false, Some(false)) => {
+                        self.redo_workspace_tx(tx_id);
+                        return;
+                    }
+                    (_, None) => {
+                        if is_undo {
+                            self.history.discard_undo_workspace_tx(tx_id);
+                        } else {
+                            self.history.discard_redo_workspace_tx(tx_id);
+                        }
+                        continue;
+                    }
+                }
+            }
             // A step of another tab's scene: that tab first (one history across tabs).
             let doc = if id == ids.undo {
                 self.history.undo_document()
@@ -24105,6 +24865,12 @@ impl Editor {
             } else {
                 self.multiplayer.open();
                 Some(NET_TAB)
+            };
+        } else if id == ids.references {
+            self.bottom = if self.bottom == Some(REFERENCES_TAB) {
+                None
+            } else {
+                Some(REFERENCES_TAB)
             };
         } else if id == ids.translations {
             self.bottom = if self.bottom == Some(LOC_TAB) {
@@ -24849,17 +25615,35 @@ impl Editor {
                 }
             }
         } else if id == ids.rename {
-            // In the Debugger at a stop, the value under the mouse (E9-4b); in the listing,
-            // its file; else the selection.
-            let row = self.var_hover.filter(|_| self.bottom == Some(DEBUGGER_TAB));
-            if !row.is_some_and(|k| self.edit_variable(k)) {
-                match self.browser.selected.filter(|_| self.dock_focus) {
-                    Some(file) => self.renaming_file = Some(file),
-                    None => self.renaming = self.active(),
+            let in_luau = (self.code_focus || !self.dock_focus)
+                && self
+                    .active_script
+                    .and_then(|k| self.scripts.get(k))
+                    .is_some_and(|s| s.language == Language::Luau);
+            if in_luau {
+                self.start_code_rename(None);
+            } else {
+                // In the Debugger at a stop, the value under the mouse (E9-4b); in the listing,
+                // its file; else the selection.
+                let row = self.var_hover.filter(|_| self.bottom == Some(DEBUGGER_TAB));
+                if !row.is_some_and(|k| self.edit_variable(k)) {
+                    match self.browser.selected.filter(|_| self.dock_focus) {
+                        Some(file) => self.renaming_file = Some(file),
+                        None => self.renaming = self.active(),
+                    }
                 }
             }
         } else if id == ids.find_references {
-            self.find_references(world);
+            let in_luau = (self.code_focus || !self.dock_focus)
+                && self
+                    .active_script
+                    .and_then(|k| self.scripts.get(k))
+                    .is_some_and(|s| s.language == Language::Luau);
+            if in_luau {
+                self.ask_code_references(None);
+            } else {
+                self.find_references(world);
+            }
         } else if id == ids.make_prefab {
             self.make_prefab(world);
         } else if id == ids.unpack_prefab {
@@ -25173,6 +25957,25 @@ impl Editor {
                     || folder.is_some_and(|name| {
                         name.eq_ignore_ascii_case(std::ffi::OsStr::new(SETTINGS_FOLDER))
                     });
+                if let Some(luau) = self.checkers.luau.as_ref() {
+                    if event.kind == engine_platform::fs_watch::FileEventKind::Rescan {
+                        luau.notify_disk_change("");
+                    } else if let Ok(rel) = event.path.strip_prefix(&self.root) {
+                        let is_luau = rel
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("luau"));
+                        let is_luaurc = rel
+                            .file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(".luaurc"));
+                        if is_luau || is_luaurc {
+                            let rel_str = rel.to_string_lossy().replace('\\', "/");
+                            luau.notify_disk_change(&rel_str);
+                            if is_luau {
+                                self.workspace.notify_external_change(rel);
+                            }
+                        }
+                    }
+                }
                 self.assets_changed = Some(Instant::now());
             }
         }
@@ -32333,6 +33136,11 @@ impl Editor {
                 let _ = std::fs::rename(meta_from, meta_to);
             }
         }
+        if (entry.path.ends_with(".luau") || path.ends_with(".luau"))
+            && let Some(luau) = self.checkers.luau.as_ref()
+        {
+            luau.notify_disk_move(&entry.path, path);
+        }
         // The database at once (the folder's watcher would scan it a moment later).
         self.asset_db.scan();
         if let Err(e) = self.asset_db.save() {
@@ -35305,12 +36113,20 @@ impl<G> EditorGame<G> {
             }
             shared.script_loaded(player.world_mut(), request, loaded);
         }
-        // Scripts saved or changed on disk (E7-4b): run again by the player's host, their
-        // instances going on with their state.
+        // Scripts saved or changed on disk (E7-4b, ADR 0128 §4): when multiple scripts were
+        // saved together (such as a cross-file rename group), reload them once in topological
+        // dependency order so no dependent executes against an intermediate half-renamed state.
         if !stopped {
-            for path in core::mem::take(&mut shared.script_reloads) {
-                let reloaded = player.reload_script(&shared.root.join(&path));
-                shared.script_reloaded(&path, reloaded);
+            let paths = core::mem::take(&mut shared.script_reloads);
+            if paths.len() > 1 {
+                let full: Vec<PathBuf> = paths.iter().map(|p| shared.root.join(p)).collect();
+                let reloaded = player.reload_scripts(&full);
+                shared.script_reloaded(&paths[0], reloaded);
+            } else {
+                for path in paths {
+                    let reloaded = player.reload_script(&shared.root.join(&path));
+                    shared.script_reloaded(&path, reloaded);
+                }
             }
         }
         // The breakpoints (ADR 0119), given where they changed once the scripts that
@@ -36089,6 +36905,40 @@ impl<G> EditorGame<G> {
             doc.picked.clone(),
             shared.sheet_status.clone(),
         ))
+    }
+
+    /// Opens script `path` (project-relative) in a code tab, optionally placing the caret
+    /// at 1-based `(line, column)`.
+    pub fn open_script(&mut self, world: &World, path: &Path, at: Option<(usize, usize)>) {
+        self.shared.borrow_mut().open_script(world, path, at);
+    }
+
+    /// Whether the References panel holds finished results (not busy and non-empty).
+    pub fn references_ready(&self) -> bool {
+        let shared = self.shared.borrow();
+        !shared.references.busy && !shared.references.rows.is_empty()
+    }
+
+    /// Whether the inline Luau Rename Symbol bar (`F2`) is currently open.
+    pub fn luau_rename_bar_open(&self) -> bool {
+        self.shared.borrow().code_rename.is_some()
+    }
+
+    /// Sets `new_name` in the active inline Luau Rename bar and submits it to the analyzer.
+    pub fn submit_luau_rename(&mut self, new_name: &str) -> bool {
+        let mut shared = self.shared.borrow_mut();
+        let Some(bar) = shared.code_rename.as_mut() else {
+            return false;
+        };
+        bar.value = new_name.to_owned();
+        shared.submit_code_rename();
+        true
+    }
+
+    /// Whether a cross-file Luau Rename Preview is open and populated in the bottom panel.
+    pub fn rename_preview_ready(&self) -> bool {
+        let shared = self.shared.borrow();
+        shared.bottom == Some(REFERENCES_TAB) && shared.references.has_rename_preview()
     }
 
     /// Runs an editor command by its stable name (`edit.undo`, `edit.redo`, `file.save`,
@@ -54869,6 +55719,578 @@ return Coin
         ed.inspected = None;
         ed.follow_video_view();
         assert!(ed.video_view.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn luau_shift_f12_references_panel_jump_fold_and_stale_cancellation() {
+        let dir =
+            std::env::temp_dir().join(format!("ofelia-editor-luau-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts/shared")).unwrap();
+        std::fs::write(
+            dir.join(".luaurc"),
+            r#"{"aliases":{"Shared":"scripts/shared"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/shared/math.luau"),
+            "--!strict\nlocal M = {}\nfunction M.double(n: number): number\n    return n * 2\nend\nreturn M\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/user.luau"),
+            "--!strict\nlocal M = require(\"@shared/math\")\nlocal x = M.double(4)\nlocal d = M[\"double\"]\nreturn x\n",
+        )
+        .unwrap();
+
+        let mut world = World::new();
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            None,
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.asset_db.scan();
+
+        // Open both scripts; make an unsaved edit in `user.luau` adding a second `M.double(8)` call.
+        ed.open_script(&world, Path::new("scripts/user.luau"), Some((1, 1)));
+        let user_tab = ed.active_script.unwrap();
+        ed.scripts[user_tab].doc = crate::code::Document::new(
+            "--!strict\nlocal M = require(\"@shared/math\")\nlocal x = M.double(4)\nlocal y = M.double(8)\nlocal d = M[\"double\"]\nreturn x + y\n",
+        );
+
+        ed.open_script(&world, Path::new("scripts/shared/math.luau"), Some((3, 12)));
+        assert!(ed.code_focus);
+
+        // Trigger Shift+F12 via actual keyboard chord inside the focused Luau code tab
+        // (verifying `editor_command` passes `ids.find_references` through `code_frame`!).
+        const F12: (u16, u16) = (0x7B, 0x58);
+        chord(&mut ed, &mut world, &[SHIFT, F12]);
+        assert_eq!(ed.bottom, Some(REFERENCES_TAB));
+        assert!(ed.references.busy);
+        let first_id = ed.references.request_id;
+        assert!(first_id > 0);
+
+        // Wait for async Checker reply (bounded loop).
+        let timer = engine_platform::time::HighResTimer::new().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ed.references.busy && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!ed.references.busy, "async references query should finish");
+        assert!(
+            ed.references.title.contains("double"),
+            "unexpected title: {}",
+            ed.references.title
+        );
+        // Should find 3 semantic matches (1 in math.luau + 2 in unsaved user.luau) and 1 dynamic (`M["double"]`).
+        let match_rows: Vec<(usize, String, u32, engine_luau_analysis::ReferenceKind)> = ed
+            .references
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| match &r.kind {
+                crate::references::RefRowKind::Match {
+                    module, line, kind, ..
+                } => Some((i, module.clone(), *line, *kind)),
+                _ => None,
+            })
+            .collect();
+        let semantic_count = match_rows
+            .iter()
+            .filter(|(_, _, _, k)| *k != engine_luau_analysis::ReferenceKind::PotentialDynamic)
+            .count();
+        let dynamic_count = match_rows
+            .iter()
+            .filter(|(_, _, _, k)| *k == engine_luau_analysis::ReferenceKind::PotentialDynamic)
+            .count();
+        assert_eq!(
+            semantic_count, 3,
+            "unsaved edit must be included: {match_rows:?}"
+        );
+        assert_eq!(
+            dynamic_count, 1,
+            "bracket lookup must be separated: {match_rows:?}"
+        );
+
+        // Fold and unfold group 0 changes visible rows deterministically.
+        let all_visible = ed.references.visible.len();
+        ed.references.toggle_group(0);
+        assert!(ed.references.visible.len() < all_visible);
+        ed.references.toggle_group(0);
+        assert_eq!(ed.references.visible.len(), all_visible);
+
+        // Picking a match row in `scripts/user.luau` jumps to that script and line!
+        let user_row = match_rows
+            .iter()
+            .find(|(_, m, line, k)| {
+                m == "scripts/user.luau"
+                    && *line == 3
+                    && *k != engine_luau_analysis::ReferenceKind::PotentialDynamic
+            })
+            .unwrap()
+            .0;
+        let (target_mod, target_line, target_col) = ed.references.pick(user_row).unwrap();
+        let target_path = PathBuf::from(target_mod);
+        ed.open_script(
+            &world,
+            &target_path,
+            Some((target_line as usize + 1, target_col as usize + 1)),
+        );
+        let active = &ed.scripts[ed.active_script.unwrap()];
+        assert_eq!(active.module(), "scripts/user.luau");
+        assert_eq!(active.doc.primary().head.line, 3);
+
+        // Stale reply (older request_id) must be dropped cleanly.
+        assert!(!ed.references.finish(first_id.wrapping_sub(1), None));
+        assert!(ed.references.title.contains("double"));
+
+        // Drawing one frame with `REFERENCES_TAB` open succeeds cleanly, and Escape closes it.
+        ed.update(&mut world);
+        chord(&mut ed, &mut world, &[ESCAPE]);
+        assert_eq!(ed.bottom, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn luau_f2_single_file_rename_preserves_breakpoints_and_syncs_undo_without_double_undo() {
+        let dir = std::env::temp_dir().join(format!(
+            "ofelia-editor-luau-rename-single-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        let src = "--!strict\nlocal speed = 5\nlocal doubled = speed * 2\nreturn doubled\n";
+        std::fs::write(dir.join("scripts/hero.luau"), src).unwrap();
+
+        let mut world = World::new();
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            None,
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.asset_db.scan();
+        ed.open_script(&world, Path::new("scripts/hero.luau"), Some((2, 8)));
+        // Place a debugger breakpoint on 0-based line 2 (`local doubled = speed * 2`) to verify
+        // breakpoints stay intact across single-file rename and Undo/Redo.
+        ed.breakpoints.put(
+            Path::new("scripts/hero.luau"),
+            crate::breakpoints::Mark::new(2, crate::breakpoints::Act::Stop),
+        );
+        assert!(
+            ed.breakpoints
+                .at(Path::new("scripts/hero.luau"), 2)
+                .is_some()
+        );
+
+        const F2: (u16, u16) = (0x71, 0x3C);
+        chord(&mut ed, &mut world, &[F2]);
+        let timer = engine_platform::time::HighResTimer::new().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ed.code_rename.is_none() && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ed.code_rename.is_some(), "F2 must open inline rename bar");
+        assert_eq!(ed.code_rename.as_ref().unwrap().symbol, "speed");
+
+        // Submit new name: single-file safe rename applies directly without opening Preview.
+        ed.code_rename.as_mut().unwrap().value = String::from("velocity");
+        ed.submit_code_rename();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ed.code_rename.is_some() && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ed.code_rename.is_none(), "single-file rename should finish");
+        assert!(
+            !ed.references.has_rename_preview(),
+            "single-file safe rename should apply directly without Preview"
+        );
+        let expected =
+            "--!strict\nlocal velocity = 5\nlocal doubled = velocity * 2\nreturn doubled\n";
+        assert_eq!(ed.scripts[0].doc.text(), expected);
+        assert!(ed.scripts[0].doc.is_dirty());
+        // Zero automatic disk write during Rename!
+        assert_eq!(
+            std::fs::read_to_string(dir.join("scripts/hero.luau")).unwrap(),
+            src
+        );
+        // Breakpoint on 0-based line 2 preserved!
+        assert!(
+            ed.breakpoints
+                .at(Path::new("scripts/hero.luau"), 2)
+                .is_some()
+        );
+
+        // Undo from the code tab via `Ctrl+Z` (routed through `code_frame` -> `undo_workspace_tx`).
+        const KEY_Z: (u16, u16) = (0x5A, 0x2C);
+        const KEY_Y: (u16, u16) = (0x59, 0x15);
+        chord(&mut ed, &mut world, &[CTRL, KEY_Z]);
+        assert_eq!(ed.scripts[0].doc.text(), src);
+        assert!(!ed.scripts[0].doc.is_dirty());
+
+        // Calling global scene Undo (`ids.undo`) afterwards must NOT double-undo!
+        let undo_id = ed.ids.undo;
+        ed.run(&mut world, undo_id);
+        assert_eq!(ed.scripts[0].doc.text(), src);
+
+        // Redo from the code tab via `Ctrl+Y` re-applies cleanly.
+        chord(&mut ed, &mut world, &[CTRL, KEY_Y]);
+        assert_eq!(ed.scripts[0].doc.text(), expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn luau_f2_cross_file_rename_preview_background_dirty_unified_undo_and_atomic_batch_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "ofelia-editor-luau-rename-cross-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts/shared")).unwrap();
+        std::fs::write(
+            dir.join(".luaurc"),
+            r#"{"aliases":{"Shared":"scripts/shared"}}"#,
+        )
+        .unwrap();
+        let orig_math = "--!strict\nlocal M = {}\nfunction M.double(n: number): number\n    return n * 2\nend\nreturn M\n";
+        let orig_mid = "\u{feff}--!strict\r\nlocal M = require(\"@shared/math\")\r\nlocal Mid = {}\r\nfunction Mid.apply(n: number): number\r\n    return M.double(n)\r\nend\r\nreturn Mid\r\n";
+        let orig_user = "--!strict\nlocal M = require(\"@shared/math\")\nlocal x = M.double(4)\nlocal d = M[\"double\"]\nreturn x\n";
+        std::fs::write(dir.join("scripts/shared/math.luau"), orig_math).unwrap();
+        std::fs::write(dir.join("scripts/mid.luau"), orig_mid).unwrap();
+        std::fs::write(dir.join("scripts/user.luau"), orig_user).unwrap();
+
+        let mut world = World::new();
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            None,
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.asset_db.scan();
+
+        // Only open `math.luau`; leave `mid.luau` and `user.luau` CLOSED on disk!
+        ed.open_script(&world, Path::new("scripts/shared/math.luau"), Some((3, 12)));
+        assert_eq!(ed.scripts.len(), 1);
+
+        let timer = engine_platform::time::HighResTimer::new().unwrap();
+        const F2: (u16, u16) = (0x71, 0x3C);
+
+        // Trigger F2 -> submit `triple` -> cross-file rename ALWAYS opens mandatory Preview.
+        chord(&mut ed, &mut world, &[F2]);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ed.code_rename.is_none() && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ed.code_rename.is_some());
+        ed.code_rename.as_mut().unwrap().value = String::from("triple");
+        ed.submit_code_rename();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !ed.references.has_rename_preview() && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ed.references.has_rename_preview(),
+            "cross-file rename MUST open mandatory Preview"
+        );
+        assert_eq!(ed.bottom, Some(REFERENCES_TAB));
+        // Preview must show `open`, `background`, and `Potential / Dynamic` warning without editing files yet!
+        assert!(ed.references.title.contains("triple"));
+        assert!(
+            ed.references
+                .rows
+                .iter()
+                .any(|r| r.text.contains(", open)")),
+            "open affected file must be labeled open: {:?}",
+            ed.references
+                .rows
+                .iter()
+                .map(|r| &r.text)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            ed.references
+                .rows
+                .iter()
+                .any(|r| r.text.contains(", background)")),
+            "closed affected files must be labeled background: {:?}",
+            ed.references
+                .rows
+                .iter()
+                .map(|r| &r.text)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            ed.references.warning.contains("dynamic")
+                || ed
+                    .references
+                    .rows
+                    .iter()
+                    .any(|r| r.text.contains("Potential / Dynamic")),
+            "dynamic string lookup must be separated as warning"
+        );
+        assert_eq!(ed.scripts[0].doc.text(), orig_math);
+        assert_eq!(ed.workspace.dirty_background_count(), 0);
+
+        // Draw a frame with Rename Preview active, then Cancel via Escape -> zero edits applied!
+        ed.update(&mut world);
+        chord(&mut ed, &mut world, &[ESCAPE]);
+        assert!(!ed.references.has_rename_preview());
+        assert_eq!(ed.bottom, None);
+        assert_eq!(ed.scripts[0].doc.text(), orig_math);
+
+        // Re-run F2 -> submit `triple` -> Apply Preview!
+        chord(&mut ed, &mut world, &[F2]);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ed.code_rename.is_none() && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        ed.code_rename.as_mut().unwrap().value = String::from("triple");
+        ed.submit_code_rename();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !ed.references.has_rename_preview() && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        let plan = ed.references.take_rename_plan().unwrap();
+        ed.bottom = None;
+        ed.apply_rename_plan(plan);
+
+        // Must keep 1 open tab + 2 background dirty scripts, and write ZERO bytes to disk!
+        assert_eq!(
+            ed.scripts.len(),
+            1,
+            "must NOT open extra tabs for closed files"
+        );
+        assert_eq!(ed.workspace.dirty_background_count(), 2);
+        assert!(ed.scripts[0].doc.text().contains("function M.triple"));
+        assert!(
+            ed.workspace
+                .background
+                .get(Path::new("scripts/mid.luau"))
+                .unwrap()
+                .doc
+                .text()
+                .contains("return M.triple(n)")
+        );
+        let user_bg_text = ed
+            .workspace
+            .background
+            .get(Path::new("scripts/user.luau"))
+            .unwrap()
+            .doc
+            .text();
+        assert!(user_bg_text.contains("local x = M.triple(4)"));
+        assert!(
+            user_bg_text.contains("M[\"double\"]"),
+            "dynamic string literal must NEVER be auto-edited"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("scripts/shared/math.luau")).unwrap(),
+            orig_math
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("scripts/mid.luau")).unwrap(),
+            orig_mid
+        );
+
+        // Subsequent user edit protection: edit `math.luau` on top of the rename tx, then try
+        // global Undo (`ids.undo`) — MUST refuse without clobbering or partially undoing!
+        ed.scripts[0].doc.place(Pos::new(0, 0), false, false);
+        ed.scripts[0].doc.insert("-- note\n");
+        let after_note = ed.scripts[0].doc.text();
+        let undo_id = ed.ids.undo;
+        let redo_id = ed.ids.redo;
+        ed.run(&mut world, undo_id);
+        assert_eq!(
+            ed.scripts[0].doc.text(),
+            after_note,
+            "must never clobber subsequent edits on global Undo"
+        );
+        assert!(
+            ed.workspace
+                .background
+                .get(Path::new("scripts/mid.luau"))
+                .unwrap()
+                .doc
+                .text()
+                .contains("M.triple"),
+            "must never partially undo background files when blocked"
+        );
+
+        // Undo the local edit in `math.luau`, then global Undo reverts ALL 3 files together!
+        assert!(ed.scripts[0].doc.undo());
+        ed.run(&mut world, undo_id);
+        assert_eq!(ed.scripts[0].doc.text(), orig_math);
+        assert!(
+            ed.workspace
+                .background
+                .get(Path::new("scripts/mid.luau"))
+                .unwrap()
+                .doc
+                .text()
+                .contains("M.double(n)")
+        );
+        assert!(
+            ed.workspace
+                .background
+                .get(Path::new("scripts/user.luau"))
+                .unwrap()
+                .doc
+                .text()
+                .contains("M.double(4)")
+        );
+
+        // Global Redo re-applies ALL 3 files together!
+        ed.run(&mut world, redo_id);
+        assert!(ed.scripts[0].doc.text().contains("M.triple"));
+        assert_eq!(ed.workspace.dirty_background_count(), 2);
+
+        // Opening a dirty background file (`mid.luau`) promotes its exact dirty Document!
+        ed.open_script(&world, Path::new("scripts/mid.luau"), None);
+        assert_eq!(ed.scripts.len(), 2);
+        assert_eq!(ed.workspace.dirty_background_count(), 1);
+        assert!(ed.scripts[1].doc.is_dirty());
+        assert!(ed.scripts[1].doc.text().contains("M.triple(n)"));
+
+        // Ctrl+S on `math.luau` saves the ENTIRE connected 3-file group coherently, preserving
+        // UTF-8 BOM + CRLF in `mid.luau`, and queues ALL 3 paths for a single batch reload!
+        ed.active_script = Some(0);
+        ed.save_script(&world, 0);
+        assert!(!ed.scripts[0].doc.is_dirty());
+        assert!(!ed.scripts[1].doc.is_dirty());
+        assert_eq!(ed.workspace.dirty_background_count(), 0);
+        assert!(
+            std::fs::read_to_string(dir.join("scripts/shared/math.luau"))
+                .unwrap()
+                .contains("function M.triple")
+        );
+        let saved_mid = std::fs::read_to_string(dir.join("scripts/mid.luau")).unwrap();
+        assert!(
+            saved_mid.starts_with('\u{feff}'),
+            "UTF-8 BOM must be preserved"
+        );
+        assert!(saved_mid.contains("\r\n"), "CRLF must be preserved");
+        assert!(saved_mid.contains("return M.triple(n)\r\n"));
+        assert!(
+            std::fs::read_to_string(dir.join("scripts/user.luau"))
+                .unwrap()
+                .contains("local x = M.triple(4)")
+        );
+        assert_eq!(
+            ed.script_reloads.len(),
+            3,
+            "all 3 renamed scripts must be queued together for one batch hot reload: {:?}",
+            ed.script_reloads
+        );
+
+        // Closing clean `mid.luau` tab keeps it tracked in background so global Undo still works!
+        ed.close_script(&world, 1);
+        assert_eq!(ed.scripts.len(), 1);
+        ed.run(&mut world, undo_id);
+        assert_eq!(ed.scripts[0].doc.text(), orig_math);
+        assert!(
+            ed.workspace
+                .background
+                .get(Path::new("scripts/mid.luau"))
+                .unwrap()
+                .doc
+                .text()
+                .contains("M.double(n)")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn luau_f2_blocks_serialized_component_props_and_shadowing_without_preview_bypass() {
+        let dir = std::env::temp_dir().join(format!(
+            "ofelia-editor-luau-rename-block-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(
+            dir.join("scripts/door.luau"),
+            "--!strict\nlocal Door = component(\"Door\", { speed = 2.0 })\nfunction Door.on_tick(self, dt: number)\n    local x = 1\n    local y = 2\n    local z = x + y + self.speed\n    return z\nend\nreturn Door\n",
+        )
+        .unwrap();
+
+        let mut world = World::new();
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            None,
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.asset_db.scan();
+        let timer = engine_platform::time::HighResTimer::new().unwrap();
+        const F2: (u16, u16) = (0x71, 0x3C);
+
+        // 1. Serialized component property `self.speed` MUST be hard-blocked at prepare_rename (5A).
+        ed.open_script(&world, Path::new("scripts/door.luau"), Some((6, 28)));
+        chord(&mut ed, &mut world, &[F2]);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ed.code_rename_prepare.is_some() && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ed.code_rename.is_none(),
+            "serialized component prop must never open rename bar"
+        );
+        assert!(
+            ed.message
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("component") || m.contains("serialized")),
+            "expected clear component-prop blocker message, got: {:?}",
+            ed.message
+        );
+
+        // 2. Shadowing/collision local rename `x` -> `y` MUST be hard-blocked at plan_rename and
+        //    never open Rename Preview.
+        ed.open_script(&world, Path::new("scripts/door.luau"), Some((4, 11)));
+        chord(&mut ed, &mut world, &[F2]);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ed.code_rename.is_none() && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(ed.code_rename.as_ref().unwrap().symbol, "x");
+        ed.code_rename.as_mut().unwrap().value = String::from("y");
+        ed.submit_code_rename();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ed.code_rename.as_ref().is_some_and(|b| b.busy) && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        let bar = ed
+            .code_rename
+            .as_ref()
+            .expect("bar stays open showing blocker");
+        assert!(bar.error, "collision must mark bar error");
+        assert!(
+            !ed.references.has_rename_preview(),
+            "hard semantic blocker must never open Preview"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

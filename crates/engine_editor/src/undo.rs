@@ -203,6 +203,9 @@ pub struct Transaction {
     bytes: usize,
     /// The document it was made in ([`History::set_document`]).
     doc: u32,
+    /// Shared transaction id linking this entry with coordinated multi-file script edits
+    /// (`WorkspaceEdit`, ADR 0128 §4, `4A-ii`).
+    workspace_tx: Option<u64>,
 }
 
 impl Transaction {
@@ -219,6 +222,11 @@ impl Transaction {
     /// Number of entities it changed.
     pub fn entity_count(&self) -> usize {
         self.changes.len()
+    }
+
+    /// Shared workspace transaction id, if this step coordinates a multi-file script edit.
+    pub fn workspace_tx(&self) -> Option<u64> {
+        self.workspace_tx
     }
 }
 
@@ -1008,6 +1016,7 @@ impl History {
                 files,
                 bytes,
                 doc: self.doc,
+                workspace_tx: None,
             });
         }
         while self.bytes > self.budget && self.undo.len() > 1 {
@@ -1059,6 +1068,86 @@ impl History {
             .restored(world, |id| t.changes.iter().any(|c| c.id == id));
         put_back(&mut self.put_back, &t.files, true);
         true
+    }
+
+    /// Records a coordinated multi-file script transaction (`tx`) on the global history stack
+    /// so Undo/Redo across scenes and scripts stays unified under one transaction id
+    /// (ADR 0128 §4, `4A-ii`).
+    pub fn record_workspace_tx(&mut self, name: &str, tx: u64) {
+        self.open = None;
+        self.redo.clear();
+        self.last_id += 1;
+        let bytes = name.len() + 64;
+        self.bytes += bytes;
+        self.undo.push_back(Transaction {
+            id: self.last_id,
+            name: name.to_owned(),
+            merge: None,
+            changes: Vec::new(),
+            files: Vec::new(),
+            bytes,
+            doc: self.doc,
+            workspace_tx: Some(tx),
+        });
+    }
+
+    /// Shared workspace transaction id of the next undoable step (respecting Play floor).
+    pub fn peek_undo_workspace_tx(&self) -> Option<u64> {
+        self.undo
+            .back()
+            .filter(|t| self.floor.is_none_or(|floor| t.id > floor))
+            .and_then(|t| t.workspace_tx)
+    }
+
+    /// Shared workspace transaction id of the next redoable step.
+    pub fn peek_redo_workspace_tx(&self) -> Option<u64> {
+        self.redo.last().and_then(|t| t.workspace_tx)
+    }
+
+    /// Moves the top undo step to `redo` strictly when its `workspace_tx` equals `tx`.
+    pub fn pop_undo_workspace_tx(&mut self, tx: u64) -> Option<String> {
+        if self.peek_undo_workspace_tx() != Some(tx) {
+            return None;
+        }
+        let t = self.undo.pop_back()?;
+        self.bytes = self.bytes.saturating_sub(t.bytes);
+        let name = t.name.clone();
+        self.redo.push(t);
+        Some(name)
+    }
+
+    /// Moves the top redo step back to `undo` strictly when its `workspace_tx` equals `tx`.
+    pub fn pop_redo_workspace_tx(&mut self, tx: u64) -> Option<String> {
+        if self.peek_redo_workspace_tx() != Some(tx) {
+            return None;
+        }
+        let t = self.redo.pop()?;
+        let name = t.name.clone();
+        self.bytes += t.bytes;
+        self.undo.push_back(t);
+        Some(name)
+    }
+
+    /// Discards the top undo marker when its `workspace_tx` equals `tx` (used when `tx` was
+    /// already undone directly from a script tab, preventing double-undo).
+    pub fn discard_undo_workspace_tx(&mut self, tx: u64) -> bool {
+        if self.peek_undo_workspace_tx() != Some(tx) {
+            return false;
+        }
+        if let Some(t) = self.undo.pop_back() {
+            self.bytes = self.bytes.saturating_sub(t.bytes);
+            return true;
+        }
+        false
+    }
+
+    /// Discards the top redo marker when its `workspace_tx` equals `tx` (used when `tx` was
+    /// already redone directly from a script tab, preventing double-redo).
+    pub fn discard_redo_workspace_tx(&mut self, tx: u64) -> bool {
+        if self.peek_redo_workspace_tx() != Some(tx) {
+            return false;
+        }
+        self.redo.pop().is_some()
     }
 
     /// Undoes the last step; returns its name. While playing, not the steps made before

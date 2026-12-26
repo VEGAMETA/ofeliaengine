@@ -1147,6 +1147,138 @@ impl Scripts {
         Ok(out)
     }
 
+    /// Reloads a coordinated batch of scripts (`files` under `folder`, `root` the project)
+    /// once in topological dependency order (ADR 0128 §4, `4A-ii`).
+    ///
+    /// Reads every changed file from disk and refreshes its dependency edges *before*
+    /// executing any module, then runs the union of changed modules and their transitive
+    /// dependents in dependency order (`script_require::order`). This prevents intermediate
+    /// broken reloads when an exported function or type changes across multiple files saved
+    /// together by a cross-file Rename.
+    ///
+    /// # Errors
+    ///
+    /// When a file cannot be read, is not under `folder`, or fails to run. Previously loaded
+    /// modules stay active on failure.
+    pub fn reload_files(
+        &mut self,
+        world: &mut World,
+        root: &Path,
+        folder: &Path,
+        files: &[PathBuf],
+    ) -> Result<Reloaded, String> {
+        engine_profiler::zone!("scripts::reload_files");
+        let started = Instant::now();
+        if files.is_empty() {
+            return Ok(Reloaded::default());
+        }
+        if files.len() == 1 {
+            return self.reload_file(world, root, folder, &files[0]);
+        }
+
+        let mut fresh_sources: BTreeMap<String, String> = BTreeMap::new();
+        let mut unloaded: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen_modules: BTreeSet<String> = BTreeSet::new();
+        for file in files {
+            let module = module_of(folder, file)?;
+            if !seen_modules.insert(module.clone()) {
+                continue;
+            }
+            if !self.vm.has_module(&module) {
+                unloaded.push((module, file.clone()));
+                continue;
+            }
+            let shown = self.file(&module);
+            let source = std::fs::read_to_string(file).map_err(|e| format!("{shown}: {e}"))?;
+            let hash = engine_core::hash::state_hash64(source.as_bytes());
+            if self.sources.get(&module) != Some(&hash) {
+                fresh_sources.insert(module, source);
+            }
+        }
+
+        let mut out = Reloaded::default();
+        for (_, path) in unloaded {
+            let added = self.load_file(world, root, folder, &path)?;
+            out.added.extend(added);
+        }
+
+        if fresh_sources.is_empty() {
+            out.took = started.elapsed();
+            return Ok(out);
+        }
+
+        // Refresh `needs` for all changed modules first so topological ordering sees the new
+        // require graph, then collect the transitive closure of changed + dependent modules.
+        for (module, source) in &fresh_sources {
+            self.note_needs(module, source);
+        }
+        let mut closure: BTreeSet<String> = fresh_sources.keys().cloned().collect();
+        let mut work: Vec<String> = fresh_sources.keys().cloned().collect();
+        while let Some(m) = work.pop() {
+            for (d, needs) in &self.needs {
+                if needs.contains(&m) && closure.insert(d.clone()) {
+                    work.push(d.clone());
+                }
+            }
+        }
+        let among: BTreeMap<String, Vec<String>> = closure
+            .iter()
+            .map(|m| {
+                let deps = self
+                    .needs
+                    .get(m)
+                    .map(|ns| {
+                        ns.iter()
+                            .filter(|n| closure.contains(*n))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (m.clone(), deps)
+            })
+            .collect();
+        let ordered = script_require::order(&among).0;
+
+        let mut first_error: Option<String> = None;
+        let mut reloaded_files: Vec<String> = Vec::new();
+        for m in ordered {
+            let is_direct = fresh_sources.contains_key(&m);
+            let Some(source) = fresh_sources
+                .get(&m)
+                .cloned()
+                .or_else(|| self.texts.get(&m).map(|t| t.to_string()))
+            else {
+                continue;
+            };
+            match self.run_again(world, &m, &source) {
+                Ok(again) => {
+                    out.instances += again.instances;
+                    out.relaid.extend(again.relaid);
+                    out.added.extend(again.added);
+                    out.gone.extend(again.gone);
+                    if is_direct {
+                        reloaded_files.push(again.file);
+                    } else {
+                        out.dependents.push(again.file);
+                    }
+                }
+                Err(why) => {
+                    log::error!(target: "script", "{why}");
+                    if first_error.is_none() {
+                        first_error = Some(why);
+                    }
+                }
+            }
+        }
+
+        out.file = reloaded_files.join(", ");
+        out.took = started.elapsed();
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(out)
+    }
+
     /// Module `module` run again with text `source`, as [`Self::reload_file`] describes.
     fn run_again(
         &mut self,
@@ -8520,6 +8652,60 @@ return D
         scripts.tick(&mut world, 0.1);
         assert_eq!(lift(&world, &scripts), 23.0);
         assert!(world.get_raw(e, moved).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_reload_files_runs_in_topological_order_without_intermediate_errors() {
+        let dir = project(
+            "batch-reload",
+            &[
+                (
+                    "math_lib.luau",
+                    "local M = {}\nfunction M.double(x) return x * 2 end\nreturn M\n",
+                ),
+                (
+                    "mid.luau",
+                    "local M = require('./math_lib')\nreturn { run = function(x) return M.double(x) end, init = M.double(3) }\n",
+                ),
+                (
+                    "consumer.luau",
+                    "local Mid = require('./mid')\nlocal C = component('BatchReloadComp', { value = 0 })\nfunction C.on_tick(self, _dt) self.value = Mid.run(5) + Mid.init end\nreturn C\n",
+                ),
+            ],
+        );
+        let folder = dir.join("scripts");
+        let mut world = World::new();
+        let mut scripts = load(&dir, &mut world);
+        let e = world.spawn((Transform::IDENTITY,));
+        assert!(scripts.add(&mut world, e, "BatchReloadComp"));
+        scripts.tick(&mut world, 0.1);
+        let read_val =
+            |w: &World, s: &Scripts| -> f32 { read_f32(w, s, e, "BatchReloadComp", "value") };
+        assert_eq!(read_val(&world, &scripts), 16.0);
+
+        // Simulate a cross-file rename `double` -> `triple` written to disk across `math_lib`
+        // and `mid` (intentionally passing `mid` BEFORE `math_lib` in the batch slice to prove
+        // topological ordering runs `math_lib` -> `mid` -> unedited dependent `consumer`!).
+        let f_lib = folder.join("math_lib.luau");
+        let f_mid = folder.join("mid.luau");
+        std::fs::write(
+            &f_lib,
+            "local M = {}\nfunction M.triple(x) return x * 3 end\nreturn M\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &f_mid,
+            "local M = require('./math_lib')\nreturn { run = function(x) return M.triple(x) end, init = M.triple(3) }\n",
+        )
+        .unwrap();
+
+        let reloaded = scripts
+            .reload_files(&mut world, &dir, &folder, &[f_mid, f_lib])
+            .unwrap();
+        assert_eq!(reloaded.dependents, ["scripts/consumer.luau"]);
+        scripts.tick(&mut world, 0.1);
+        assert_eq!(read_val(&world, &scripts), 24.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

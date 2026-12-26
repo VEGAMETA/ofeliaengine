@@ -179,7 +179,7 @@ editor = ["dep:engine_editor"]
 | Go to a scene object (the palette with `@`) | Ctrl+P |
 | Find an asset (the palette with `#`) | Ctrl+Shift+P, then `#` |
 | Rename the picked file (after a click in the FileSystem dock) | F2 |
-| Where the picked asset is used | Shift+F12 |
+| Where the picked asset is used (FileSystem dock) or cross-file Luau symbol references (code tab) | Shift+F12 |
 | The mixer (the Audio tab), open or closed | Alt+A |
 | Play or stop the picked sound; pick the next file (after a click in the FileSystem dock) | Space; the arrows |
 | Stop the sound playing | Escape |
@@ -1349,7 +1349,14 @@ ones `luau-analyze` and VS Code's luau-lsp use:
 
 **Rest the mouse on a name** for half a second to see its type.
 
-- **F12** (or Ctrl+click) goes to where a name is defined, in another script too.
+- **F12** (or Ctrl+click) goes to where a name is defined, in another script too (resolving `./`, `../`, `@self`, `.luaurc` aliases, and `init.luau` with the same rules as the runtime).
+- **Shift+F12** opens the bottom **References** panel with every semantic occurrence of the symbol under the caret across the project (grouped by file, respecting unsaved open tabs, with a separate **Potential / Dynamic** section for `t["name"]`, `e:send("...")`, and `self:after(_, "...")` matches; click a row to jump, Escape to close).
+- **F2** renames the Luau symbol under the caret across the project (ADR 0128):
+  - single-file safe renames apply directly in memory; cross-file renames and plans with potential dynamic matches always open **Rename Preview** in the bottom panel first (**Apply Rename** / **Cancel** or Escape);
+  - closed affected files are edited coherently in memory as background dirty documents without opening extra tabs (opening one promotes its dirty buffer seamlessly), and zero files are written to disk until you save;
+  - **Ctrl+S** on any modified participant saves the entire connected rename group coherently with content-hash disk-conflict checks, temporary files, rollback on partial failure, UTF-8 BOM/CRLF preservation, and one topological batch hot reload; **Ctrl+Shift+S** saves all modified scripts across open tabs and background documents;
+  - **Ctrl+Z** / **Ctrl+Y** undoes and redoes the whole rename atomically across open tabs, background files, and scene `History` without double-undo or silently clobbering later edits, preserving carets and debugger breakpoints;
+  - hard semantic blockers (shadowing/capture, collisions, syntax errors in affected files, built-in/engine hooks, and serialized `component(...)` properties) refuse rename with a clear reason and cannot be bypassed via Preview.
 - **Ctrl+Shift+F** finds text in every script of the project. The palette lists each line
   that has it; Enter opens one there, the match selected.
 - **Inside a call's parentheses**, its signature shows above the line, the argument you
@@ -1852,7 +1859,6 @@ as saved: save first.
 |---|---|
 | E3 | Play: the tree's marks on what changed (the rest of Play is done) |
 | E7 | Luau: props of text, prefabs from a release's packs, script components in the network schema (the rest of v1 is done, ADR 0114) |
-| E8 | the code editor: rename and references across the project (everything else is done) |
 | E12 | animation: a character's joints in the viewport and the tree, and attachments (E12-1c), ↑/↓ through clips, two side by side and the floor under root motion (E12-1b-3), the `Animator` (E12-2), the Animation tab (E12-3), keys (E12-4) and graphs (E12-5), as ADR 0124 decided |
 
 The whole plan is ADR 0107 §7.
