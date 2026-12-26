@@ -4,9 +4,24 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-12-21.
+Last updated: 2026-12-26.
 
-## 0. Now (2026-12-21)
+## 0. Now (2026-12-26)
+
+- **MT-12 Non-temporal stores & CPU cache pressure (`docs/research/mt-12-nt-stores.md`).**
+  Audited all bulk upload/decode copy paths and measured `memcpy` vs SSE2/AVX2/AVX2+NTA/AVX-512
+  streaming stores (16 KiB–64 MiB) plus full in-engine frame p99 and WASAPI audio stability
+  under 16 MiB/frame staging load on both RTX 4060 Ti and Radeon 2-CU. All write-once GPU
+  uploads (`TexturePool::add`, `GeometryPool::record_uploads`, `PlaneUpload`, `UploadRing`,
+  `GpuScene`) already target Write-Combined (`Upload`/`Dynamic`) memory where stores bypass
+  cache without `sfence` overhead, and Windows 11 dynamic `VCRUNTIME140.dll!memcpy` (MSVC 14.51
+  on `ref-1`) already switches to 256-byte unrolled AVX2 `vmovntdq` + `sfence` above 1.5 MiB.
+  Manual NT intrinsics gave 0% real-frame/audio gain on WC (and −3.5% to −14% at 16–64 KiB from
+  `sfence`), while Radeon UMA ABBA runs confirmed `Upload` (WC) already eliminates the +25–33%
+  RFO slowdown seen on `Streaming` (WB) < 1.5 MiB. Cache pressure was measured indirectly via
+  pointer chasing (hardware ETW PMU counters remain unverified without elevation). Closed with
+  a verified negative result on `ref-1` (no runtime intrinsics added; keep WC for write-once
+  uploads and WB for `zstd`/read-back per ADR 0057).
 
 - **Jolt 5.7.0** (ADR 0018). The JoltC ABI and scene components are unchanged.
   Re-cook packs with baked colliders, especially meshes without source triangles.
@@ -1931,7 +1946,7 @@ Left in the core: recording on the job system.
   - **E14.7** [Localization table](dev-guide/localization.md#editing-in-the-editor) implemented with Fluent diagnostics, language creation and undo.
   - **E14.8** [Save inspector](dev-guide/saves.md#inspect-saves-without-loading-a-level) implemented with backups, field comparisons and an in-memory cloud test. Steamworks configuration remains game-specific.
   - **E14.9** [Multiplayer and network simulation](dev-guide/networking.md#9-multiplayer-preview) implemented with 2–4 isolated players, link presets, stepping, per-guest diagnostics and a project scenario hook. Uses headless simulation worlds.
-  - **MT-12** Non-temporal stores and CPU cache pressure, immediately after E14. Compare ordinary copies with SSE2 and runtime-dispatched AVX2 streaming stores (16 KiB–64 MiB) for texture, mesh and software video uploads on the RTX 4060 Ti and Radeon 2-CU. Separate cached and write-combined mappings, include the issuing thread's fence cost and keep zstd output cached ([ADR 0057](adr/0057-texture-streaming.md)). Measure throughput, L2/L3 misses, frame and audio p99 and audio underruns under load. Adopt only where repeatable gains justify the change without regressions.
+  - **MT-12** Non-temporal stores and CPU cache pressure *(completed 2026-12-26, verified negative result; [research](research/mt-12-nt-stores.md))*. Audited all texture, mesh, staging and software video copy paths, verified `VCRUNTIME140.dll` auto-switches to AVX2 `vmovntdq` + `sfence` above 1.5 MiB, and measured 16 KiB–64 MiB microbenchmarks (`nt_store_bench`) plus ABBA in-engine frame p99 and WASAPI audio stability (`mt_bench --upload-stress`, 0 underruns) on RTX 4060 Ti and Radeon 2-CU. Existing `Upload`/`Dynamic` (WC) mappings already bypass cache and eliminate RFO on UMA without `sfence` overhead; `Streaming` (WB) stays cached for `zstd` (ADR 0057) and immediate CPU read-back. No runtime NT intrinsics adopted.
   - **Editor follow-ups** Project-wide Luau symbol rename and find-all-references, then show Play-mode changes in the scene tree.
   - **First test games** Build a small playable 2D game and a small playable 3D game. For each, check the workflow from editing through Play to a standalone build on the reference PC and fix any blockers.
   - **COMP-1…COMP-7** Hardware compatibility comes last, once both standalone games run. Keep the [Vulkan baseline](adr/0006-vulkan-baseline-and-device.md) and routine checks on the two reference GPUs unchanged in the meantime.
