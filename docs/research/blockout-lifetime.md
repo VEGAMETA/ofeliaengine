@@ -109,6 +109,21 @@ entry the loader expected.
   stop flag directly. Already running reads may finish. This test places no
   time bound on shutdown during a slow disk read.
 
+## Prepared audio streams
+
+On 2026-12-26 the same audit covered `engine_app/src/sound` at `6dfe1aba`.
+`Sound::receive` could put a stream in a shared vector while its track was
+still waiting. If the source disappeared before the track consumed it,
+the ticket was discarded and the buffer stayed in the vector. A late
+completion arriving after cancellation already had a separate check.
+
+`a_prepared_stream_dies_with_its_request` uses the repository's Ogg fixture
+and a manual mixer. It accepts the worker result before updating the source.
+Despawn reproduced one orphan. With ownership on the track, despawn, pause,
+Stop, entering edit mode and seek all leave zero old ready streams and no
+voice from the old request. A seek may have a new pending ticket. This is
+a count of owned resources, not a process memory measurement.
+
 ## Scope still open
 
 The first two passes cover mesh and tint ownership, late sprite registration

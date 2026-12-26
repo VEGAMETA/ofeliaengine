@@ -104,7 +104,7 @@ pub(crate) enum Done {
     },
     Prepared {
         ticket: u64,
-        result: Result<PreparedStream, String>,
+        result: Result<Box<PreparedStream>, String>,
     },
     Preview {
         ticket: u64,
@@ -146,7 +146,8 @@ impl Loader {
                             buffer_ms,
                         } => Done::Prepared {
                             ticket,
-                            result: prepare(&store, &path, offset, looping, buffer_ms),
+                            result: prepare(&store, &path, offset, looping, buffer_ms)
+                                .map(Box::new),
                         },
                         Request::Preview {
                             ticket,

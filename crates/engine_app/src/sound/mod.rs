@@ -582,6 +582,13 @@ impl Placement {
     }
 }
 
+/// A track owns its pending stream until playback takes it. The loader boxes
+/// the ready value off the frame thread so short sounds keep compact tracks.
+enum Preparation {
+    Waiting(u64),
+    Ready(Box<PreparedStream>),
+}
+
 /// A source the system follows.
 struct Track {
     entity: Entity,
@@ -592,7 +599,7 @@ struct Track {
     /// The bus the voice plays on.
     bus: BusId,
     /// A long sound being opened for it by the loader.
-    preparing: Option<u64>,
+    preparing: Option<Preparation>,
     /// The sound's sample rate (positions in seconds).
     rate: u32,
     /// The position written into the component last: another one is the game seeking.
@@ -932,8 +939,6 @@ pub(crate) struct Sound {
     loader: Loader,
     sounds: Sounds,
     tickets: u64,
-    /// Long sounds the loader opened, by ticket, until their tracks take them.
-    prepared: Vec<(u64, PreparedStream)>,
     plain: Tracks,
     placed: Tracks,
     stamp: u32,
@@ -1164,7 +1169,6 @@ impl Sound {
             loader: Loader::start(store),
             sounds: Sounds::default(),
             tickets: 0,
-            prepared: Vec::new(),
             plain: Tracks::default(),
             placed: Tracks::default(),
             stamp: 0,
@@ -2026,29 +2030,27 @@ impl Sound {
                     }
                 }
                 Done::Preview { ticket, result } => self.start_preview(ticket, result),
-                Done::Prepared { ticket, result } => match result {
-                    Ok(stream) => {
-                        let waited = |t: &Track| t.preparing == Some(ticket);
-                        if self.plain.list.iter().any(waited) || self.placed.list.iter().any(waited)
-                        {
-                            self.prepared.push((ticket, stream));
-                        }
-                    }
-                    Err(why) => {
-                        log::warn!(target: "engine_app::sound", "sound {why}");
-                        for track in self.plain.list.iter_mut().chain(&mut self.placed.list) {
-                            if track.preparing == Some(ticket) {
-                                track.preparing = None;
-                                if let Some(entry) = track
-                                    .sound
-                                    .and_then(|id| self.sounds.entries.get_mut(id as usize))
-                                {
-                                    entry.state = State::Failed;
-                                }
+                Done::Prepared { ticket, result } => {
+                    let Some(track) = self.plain.list.iter_mut().chain(&mut self.placed.list)
+                        .find(|t| matches!(t.preparing, Some(Preparation::Waiting(id)) if id == ticket))
+                    else {
+                        // The source stopped or moved before its stream arrived.
+                        continue;
+                    };
+                    match result {
+                        Ok(stream) => track.preparing = Some(Preparation::Ready(stream)),
+                        Err(why) => {
+                            log::warn!(target: "engine_app::sound", "sound {why}");
+                            track.preparing = None;
+                            if let Some(entry) = track
+                                .sound
+                                .and_then(|id| self.sounds.entries.get_mut(id as usize))
+                            {
+                                entry.state = State::Failed;
                             }
                         }
                     }
-                },
+                }
             }
         }
     }
@@ -2267,7 +2269,6 @@ impl Sound {
             loader,
             sounds,
             tickets,
-            prepared,
             plain,
             placed,
             stamp,
@@ -2286,7 +2287,6 @@ impl Sound {
             loader,
             sounds,
             tickets,
-            prepared,
             despawn,
             stream_from: settings.stream_from,
             stamp: *stamp,
@@ -2328,7 +2328,6 @@ impl Sound {
             loader,
             sounds,
             tickets,
-            prepared,
             plain,
             placed,
             stamp,
@@ -2350,7 +2349,6 @@ impl Sound {
             loader,
             sounds,
             tickets,
-            prepared,
             despawn: &mut nothing,
             stream_from: settings.stream_from,
             stamp: *stamp,
@@ -2723,7 +2721,6 @@ impl Sound {
         };
         self.plain.clear(audio);
         self.placed.clear(audio);
-        self.prepared.clear();
         self.acoustics.reset();
         if let Some(queries) = self.queries.as_mut() {
             queries.plain.for_each(world, |(_, source)| {
@@ -2759,7 +2756,6 @@ struct Ctx<'a> {
     loader: &'a Loader,
     sounds: &'a mut Sounds,
     tickets: &'a mut u64,
-    prepared: &'a mut Vec<(u64, PreparedStream)>,
     despawn: &'a mut Vec<Entity>,
     stream_from: f32,
     stamp: u32,
@@ -2924,7 +2920,7 @@ fn start(ctx: &mut Ctx<'_>, track: &mut Track, source: &AudioSource, placed: Opt
                 .play_with(clip, &PlayParams { offset, ..params })
                 .map(|voice| (voice, rate))
         }
-        &State::Long { rate } => match track.preparing {
+        &State::Long { rate } => match track.preparing.take() {
             None => {
                 *ctx.tickets += 1;
                 let ticket = *ctx.tickets;
@@ -2936,20 +2932,18 @@ fn start(ctx: &mut Ctx<'_>, track: &mut Track, source: &AudioSource, placed: Opt
                     buffer_ms: ctx.audio.stream_buffer_ms(),
                 });
                 if asked {
-                    track.preparing = Some(ticket);
+                    track.preparing = Some(Preparation::Waiting(ticket));
                 }
                 return;
             }
-            Some(ticket) => {
-                let Some(i) = ctx.prepared.iter().position(|&(t, _)| t == ticket) else {
-                    return;
-                };
-                let (_, stream) = ctx.prepared.swap_remove(i);
-                track.preparing = None;
-                ctx.audio
-                    .play_prepared(stream, &params)
-                    .map(|voice| (voice, rate))
+            Some(waiting @ Preparation::Waiting(_)) => {
+                track.preparing = Some(waiting);
+                return;
             }
+            Some(Preparation::Ready(stream)) => ctx
+                .audio
+                .play_prepared(*stream, &params)
+                .map(|voice| (voice, rate)),
         },
     };
     match started {

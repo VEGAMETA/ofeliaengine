@@ -176,3 +176,13 @@ The owner chose, the same day:
   - The bus's volume covers both, and plain sounds stay dry whatever bus they are on.
 - **Tracks:** one table per kind, so an entity may hold both kinds; occlusion rays go to
   3D sources only.
+
+### Prepared stream ownership (2026-12-26)
+
+A long sound's track owns either a waiting ticket or a prepared stream.
+The loader boxes the ready stream on its worker. On receipt, the player
+matches a waiting ticket in the plain or spatial tracks and drops stale
+results. Playback takes ownership once. Dropping or resetting the track
+releases an unplayed decoder and ring. This also covers a seek or pause
+between delivery and the next update of that source. The mixer callback
+has no new work. See the [regression](../research/blockout-lifetime.md#prepared-audio-streams).
