@@ -495,6 +495,7 @@ fn despawn_during_load_entity_reuse_and_save_load_restore_position() {
 
     // A fast offscreen render can finish dozens of frames before the writer runs.
     player.saves_mut().unwrap().save("slot1");
+    let timer = engine_platform::time::HighResTimer::new().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         player.frame(&mut game).unwrap();
@@ -506,7 +507,7 @@ fn despawn_during_load_entity_reuse_and_save_load_restore_position() {
             std::time::Instant::now() < deadline,
             "save writer timed out"
         );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        let _ = timer.sleep(std::time::Duration::from_millis(1));
     }
     assert!(engine_save::slot_path(&saves_dir, "slot1").is_file());
 
