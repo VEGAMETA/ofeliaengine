@@ -1552,3 +1552,17 @@ Tracking starts on first use. Animation drains before each tick's graph update.
 Presentation drains even when paused or drawing a 3D view. A change to
 `resync_epoch` discards cached values after clear or restore. Rebuilt graphs
 start fresh, and maps are parsed on demand when the 2D view returns.
+
+## Sprite path registration (2026-12-26)
+
+A sprite slot can outlive the scene that first requested it. Keep its index
+stable when the file path arrives. Resolve the file from the sheet or one of
+its named parts and share the decode by texture key. Refresh import settings
+at registration of a missing path and on explicit reload. Rebind graphs for
+the slot if its clip list changed. Preserve lazy loading of normal maps.
+
+Reload discards pending jobs for the file from the loader's local queues.
+The file generation still decides which completions can publish a result.
+Stopping Play can leave work for the shared asset manager in flight.
+Destroying the loader stops workers from starting pending jobs once they
+observe the stop flag. See the [regressions](../research/blockout-lifetime.md#late-sprite-paths-and-reload).
