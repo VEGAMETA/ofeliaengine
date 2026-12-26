@@ -76,6 +76,7 @@ mod win {
     use engine_render::skinning::{SkinnedId, SkinnedMeshData};
     use engine_render::texture_pool::{TextureId, TextureLevels};
     use engine_rhi::ash::vk;
+    use engine_rhi::{Allocation, MemoryLocation};
     use engine_runtime::{MeshRenderer, PointLight, SkinnedMesh, SpotLight, Sun, look_rotation};
     use engine_streaming::{material_desc, texture_format};
     use std::alloc::{GlobalAlloc, Layout};
@@ -896,6 +897,184 @@ mod win {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UploadStressMode {
+        None,
+        WcMemcpy,
+        WcAvx2Nt,
+        WbMemcpy,
+        WbAvx2Nt,
+    }
+
+    impl UploadStressMode {
+        fn parse(s: &str) -> Self {
+            match s {
+                "none" => Self::None,
+                "wc-memcpy" => Self::WcMemcpy,
+                "wc-avx2-nt" => Self::WcAvx2Nt,
+                "wb-memcpy" => Self::WbMemcpy,
+                "wb-avx2-nt" => Self::WbAvx2Nt,
+                other => panic!(
+                    "unknown --upload-stress `{other}` (expected none|wc-memcpy|wc-avx2-nt|wb-memcpy|wb-avx2-nt)"
+                ),
+            }
+        }
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::None => "none",
+                Self::WcMemcpy => "wc-memcpy",
+                Self::WcAvx2Nt => "wc-avx2-nt",
+                Self::WbMemcpy => "wb-memcpy",
+                Self::WbAvx2Nt => "wb-avx2-nt",
+            }
+        }
+
+        fn location(self) -> MemoryLocation {
+            match self {
+                Self::WcMemcpy | Self::WcAvx2Nt => MemoryLocation::Upload,
+                Self::WbMemcpy | Self::WbAvx2Nt | Self::None => MemoryLocation::Streaming,
+            }
+        }
+
+        fn is_nt(self) -> bool {
+            matches!(self, Self::WcAvx2Nt | Self::WbAvx2Nt)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    unsafe fn copy_avx2_nt_chunk(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
+        use core::arch::x86_64::*;
+        if len < 128 {
+            // SAFETY: caller guarantees disjoint valid buffers of `len` bytes.
+            unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+            return;
+        }
+        let misalign = (dst as usize) & 31;
+        if misalign != 0 {
+            let head = 32 - misalign;
+            // SAFETY: `head <= 31 < len`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src, dst, head);
+                dst = dst.add(head);
+                src = src.add(head);
+            }
+            len -= head;
+        }
+        // SAFETY: `dst` is 32-byte aligned; loop stays strictly within `len`.
+        unsafe {
+            while len >= 128 {
+                let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
+                let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
+                let v2 = _mm256_loadu_si256(src.add(64).cast::<__m256i>());
+                let v3 = _mm256_loadu_si256(src.add(96).cast::<__m256i>());
+                _mm256_stream_si256(dst.cast::<__m256i>(), v0);
+                _mm256_stream_si256(dst.add(32).cast::<__m256i>(), v1);
+                _mm256_stream_si256(dst.add(64).cast::<__m256i>(), v2);
+                _mm256_stream_si256(dst.add(96).cast::<__m256i>(), v3);
+                src = src.add(128);
+                dst = dst.add(128);
+                len -= 128;
+            }
+            while len >= 32 {
+                let v = _mm256_loadu_si256(src.cast::<__m256i>());
+                _mm256_stream_si256(dst.cast::<__m256i>(), v);
+                src = src.add(32);
+                dst = dst.add(32);
+                len -= 32;
+            }
+            if len > 0 {
+                core::ptr::copy_nonoverlapping(src, dst, len);
+            }
+            _mm_sfence();
+        }
+    }
+
+    struct UploadStress {
+        mode: UploadStressMode,
+        src: Vec<u8>,
+        src_off: usize,
+        buffer: vk::Buffer,
+        allocation: Option<Allocation>,
+        total_bytes: usize,
+        chunk_bytes: usize,
+        frame_counter: usize,
+    }
+
+    impl UploadStress {
+        fn new(
+            mode: UploadStressMode,
+            allocator: &mut engine_rhi::Allocator,
+            total_mib: usize,
+            chunk_kib: usize,
+        ) -> Self {
+            let total_bytes = (total_mib.max(1)) << 20;
+            let chunk_bytes = (chunk_kib.max(16) << 10).min(total_bytes);
+            let mut src = vec![0u8; total_bytes + 64];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31)) ^ (i >> 7)) as u8;
+            }
+            let src_off = (64 - (src.as_ptr() as usize & 63)) & 63;
+            let (buffer, allocation) = allocator
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(total_bytes as u64)
+                        .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                    mode.location(),
+                )
+                .unwrap();
+            Self {
+                mode,
+                src,
+                src_off,
+                buffer,
+                allocation: Some(allocation),
+                total_bytes,
+                chunk_bytes,
+                frame_counter: 0,
+            }
+        }
+
+        fn run_frame(&mut self) -> f64 {
+            let Some(alloc) = self.allocation.as_mut() else {
+                return 0.0;
+            };
+            let Some(mapped) = alloc.mapped_slice_mut() else {
+                return 0.0;
+            };
+            let dst_base = mapped.as_mut_ptr();
+            // SAFETY: `src` has `total_bytes + 64` bytes, `src_off < 64`.
+            let src_base = unsafe { self.src.as_ptr().add(self.src_off) };
+            let use_nt = self.mode.is_nt() && is_x86_feature_detected!("avx2");
+            let t0 = Instant::now();
+            let mut off = 0usize;
+            while off < self.total_bytes {
+                let len = self.chunk_bytes.min(self.total_bytes - off);
+                // SAFETY: disjoint buffers, `off + len <= total_bytes`.
+                unsafe {
+                    if use_nt {
+                        copy_avx2_nt_chunk(dst_base.add(off), src_base.add(off), len);
+                    } else {
+                        core::ptr::copy_nonoverlapping(src_base.add(off), dst_base.add(off), len);
+                    }
+                }
+                off += len;
+            }
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+            std::hint::black_box(self.frame_counter);
+            t0.elapsed().as_secs_f64() * 1e6
+        }
+
+        fn destroy(mut self, allocator: &mut engine_rhi::Allocator) {
+            if let Some(alloc) = self.allocation.take() {
+                // SAFETY: never submitted to GPU.
+                unsafe { allocator.destroy_buffer(self.buffer, alloc) };
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Copy, Default)]
     struct FrameSample {
         sleep: f64,
@@ -904,6 +1083,7 @@ mod win {
         simulate: f64,
         physics: f64,
         nav: f64,
+        upload_stress: f64,
         propagate: f64,
         extract: f64,
         interpolate: f64,
@@ -983,8 +1163,10 @@ mod win {
         fox: Option<(CookedSkin, Vec<Affine3A>)>,
         physics: Option<PhysicsArena>,
         nav: Option<NavWorkload>,
+        upload_stress: Option<UploadStress>,
         last_physics_us: f64,
         last_nav_us: f64,
+        last_upload_stress_us: f64,
         core_map: Arc<CoreMap>,
         main_core_packed: Arc<AtomicU32>,
         worker_core_mask: Arc<AtomicU64>,
@@ -1022,6 +1204,9 @@ mod win {
             }
             if let Some(nav) = &mut self.nav {
                 self.last_nav_us = nav.run_frame_queries();
+            }
+            if let Some(stress) = &mut self.upload_stress {
+                self.last_upload_stress_us = stress.run_frame();
             }
         }
 
@@ -1114,6 +1299,10 @@ mod win {
         let jolt_pool = option("--jolt-pool").unwrap_or("engine");
         let jolt_st_below = number("--jolt-st-below", 300) as u32;
         let bg_workers_arg = number("--bg-workers", 0);
+        let upload_stress_mode =
+            UploadStressMode::parse(option("--upload-stress").unwrap_or("none"));
+        let upload_mib = number("--upload-mib", 16);
+        let upload_chunk_kib = number("--upload-chunk-kib", 1024);
         let sim_cores = number("--sim-cores", 0);
         let sim_smt = number("--sim-smt", 2).clamp(1, 2);
         let duration_secs = number("--duration-secs", 0) as u64;
@@ -1277,9 +1466,18 @@ mod win {
         let size = max - min;
         let mut characters: Vec<Character> = Vec::new();
         let mut fox_skin = None;
+        let mut upload_stress: Option<UploadStress> = None;
 
         {
             let setup = player.setup();
+            if upload_stress_mode != UploadStressMode::None {
+                upload_stress = Some(UploadStress::new(
+                    upload_stress_mode,
+                    &mut *setup.allocator,
+                    upload_mib,
+                    upload_chunk_kib,
+                ));
+            }
             let cube_mesh = setup.geometry.add_mesh(&cube().as_data()).unwrap();
             let paints: Vec<_> = (0..16)
                 .map(|k| {
@@ -1472,8 +1670,10 @@ mod win {
                 fox: fox_skin,
                 physics,
                 nav: nav_workload,
+                upload_stress,
                 last_physics_us: 0.0,
                 last_nav_us: 0.0,
+                last_upload_stress_us: 0.0,
                 core_map: Arc::clone(&core_map),
                 main_core_packed: Arc::clone(&main_core_packed),
                 worker_core_mask: Arc::clone(&worker_core_mask),
@@ -1611,6 +1811,7 @@ mod win {
 
             game.last_physics_us = 0.0;
             game.last_nav_us = 0.0;
+            game.last_upload_stress_us = 0.0;
             let frame_start = Instant::now();
             let Some(report) = player.frame(&mut game).unwrap_or_else(|e| panic!("{e}")) else {
                 if last_drawn.elapsed() > STALLED {
@@ -1636,6 +1837,7 @@ mod win {
                 simulate: report.simulate,
                 physics: game.last_physics_us,
                 nav: game.last_nav_us,
+                upload_stress: game.last_upload_stress_us,
                 propagate: report.propagate,
                 extract: report.extract,
                 interpolate: report.interpolate,
@@ -1720,8 +1922,16 @@ mod win {
             })
             .collect();
 
+        let upload_note = if upload_stress_mode != UploadStressMode::None {
+            format!(
+                " | upload stress: `{}` ({upload_mib} MiB/frame, {upload_chunk_kib} KiB chunks)",
+                upload_stress_mode.name()
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "Adapter: **{adapter_name}** | {}×{} windowed | {} frames ({WARMUP} warm-up, {} measured) | OS threads in steady state: **{}**\n",
+            "Adapter: **{adapter_name}** | {}×{} windowed | {} frames ({WARMUP} warm-up, {} measured) | OS threads in steady state: **{}**{upload_note}\n",
             extent.width,
             extent.height,
             drawn,
@@ -1730,13 +1940,14 @@ mod win {
         );
 
         type Col = (&'static str, fn(&FrameSample) -> f64);
-        let cols: [Col; 20] = [
+        let cols: [Col; 22] = [
             ("latency sleep", |s| s.sleep),
             ("wait for frame slot", |s| s.wait),
             ("acquire", |s| s.acquire),
             ("simulate (total tick)", |s| s.simulate),
             ("  of which Jolt physics step", |s| s.physics),
             ("nav queries (sync in-frame)", |s| s.nav),
+            ("upload stress (in-frame copy)", |s| s.upload_stress),
             ("transform propagation", |s| s.propagate),
             ("extraction", |s| s.extract),
             ("interpolation", |s| s.interpolate),
@@ -1748,6 +1959,9 @@ mod win {
             ("graph compile + record", |s| s.execute),
             ("submit", |s| s.submit),
             ("present", |s| s.present),
+            ("**CPU frame excl. upload stress**", |s| {
+                (s.cpu - s.upload_stress).max(0.0)
+            }),
             ("**CPU frame (excl. wait)**", |s| s.cpu),
             ("**Frame interval**", |s| s.interval),
             ("**GPU frame**", |s| s.gpu),
@@ -1881,6 +2095,11 @@ mod win {
         );
         println!("- **Determinism hash:** `0x{det_hash:016x}`\n");
 
+        if let Some(stress) = game.upload_stress.take() {
+            let _ = player.device().wait_idle();
+            let setup = player.setup();
+            stress.destroy(&mut *setup.allocator);
+        }
         drop(player);
     }
 }
