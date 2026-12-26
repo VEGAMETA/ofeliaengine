@@ -291,6 +291,7 @@ fn a_steady_shell_frame_does_not_allocate() {
         tasks: None,
         profiler: None,
         data: None,
+        references: None,
         mixer: None,
         animation: None,
         debugger: None,

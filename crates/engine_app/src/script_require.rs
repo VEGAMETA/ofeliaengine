@@ -23,7 +23,7 @@ const MODULES: &str = "ofelia::modules";
 /// mlua's `require` cache (its own registry table), by module.
 const CACHE: &str = "__MLUA_LOADER_CACHE";
 /// A `.luaurc` file's name.
-const LUAURC: &str = ".luaurc";
+const LUAURC: &str = engine_script::require::LUAURC;
 
 /// The project's modules as `require` sees them.
 #[derive(Debug, Default)]
@@ -105,76 +105,50 @@ impl Modules {
             .fold(self.root.clone(), |p, c| p.join(c))
             .join(LUAURC);
         let text = std::fs::read(&file).ok()?;
-        let json: serde_json::Value = match serde_json::from_slice(&text) {
-            Ok(json) => json,
+        match engine_script::require::parse_luaurc_aliases(&text) {
+            Ok(aliases) => Some(aliases),
             Err(e) => {
                 log::warn!(target: "script", "{}: {e}", file.display());
-                return None;
+                None
             }
-        };
-        let aliases = json.get("aliases")?.as_object()?;
-        Some(
-            aliases
-                .iter()
-                .filter_map(|(k, v)| Some((k.to_ascii_lowercase(), v.as_str()?.to_owned())))
-                .collect(),
-        )
+        }
     }
 
     /// The module `from` names by `path` (`./wallet`, `../shared/math`, `@lib/vector`),
-    /// as Luau's navigation finds it.
+    /// as Luau's navigation finds it. Delegates to `engine_script::require::resolve_module_path`
+    /// so runtime and static analysis stay in exact parity (ADR 0128).
     pub(crate) fn resolve(&self, from: &str, path: &str) -> Option<String> {
-        let mut parts = path.split('/');
-        let first = parts.next()?;
-        let mut at = self.path_of(from);
-        match first {
-            // Beside the module: its path's parent (an init's folder's parent).
-            "." => {
-                at.pop()?;
-            }
-            ".." => {
-                at.pop()?;
-                at.pop()?;
-            }
-            alias if alias.starts_with('@') => {
-                let alias = alias[1..].to_ascii_lowercase();
-                // `@self` is the module's own path (an init's folder).
-                if alias != "self" {
-                    // The nearest `.luaurc` above the module naming it.
-                    at.pop()?;
-                    loop {
-                        if let Some(target) = self.aliases(&at).and_then(|a| a.get(&alias).cloned())
-                        {
-                            for c in target.split('/') {
-                                match c {
-                                    "" | "." => {}
-                                    ".." => {
-                                        at.pop()?;
-                                    }
-                                    c => at.push(c.to_owned()),
-                                }
-                            }
-                            break;
-                        }
-                        at.pop()?;
-                    }
-                }
-            }
-            _ => return None,
-        }
-        for c in parts {
-            match c {
-                "" | "." => {}
-                ".." => {
-                    at.pop()?;
-                }
-                c => at.push(c.to_owned()),
-            }
-        }
-        match self.place(&at) {
-            Place::Module(name) => Some(name),
-            _ => None,
-        }
+        let prefix = self.folder.join("/");
+        let from_file = if prefix.is_empty() {
+            format!("{from}.luau")
+        } else {
+            format!("{prefix}/{from}.luau")
+        };
+        let resolved = engine_script::require::resolve_module_path(
+            &from_file,
+            path,
+            |rel| {
+                let no_ext = rel.strip_suffix(".luau").unwrap_or(rel);
+                let name = if prefix.is_empty() {
+                    Some(no_ext)
+                } else {
+                    no_ext
+                        .strip_prefix(&prefix)
+                        .and_then(|rest| rest.strip_prefix('/'))
+                };
+                name.is_some_and(|n| self.names.contains(n))
+            },
+            |dir| self.aliases(dir),
+        )?;
+        let no_ext = resolved.strip_suffix(".luau").unwrap_or(&resolved);
+        let stripped = if prefix.is_empty() {
+            no_ext
+        } else {
+            no_ext
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_prefix('/'))?
+        };
+        Some(stripped.to_owned())
     }
 }
 
@@ -438,5 +412,93 @@ return Wallet
         assert!(at("wallet") < at("coin"));
         assert_eq!(order.len(), 5);
         assert_eq!(cycles, vec![vec![String::from("a"), String::from("b")]]);
+    }
+
+    /// Verifies exact parity between live Luau VM `ProjectRequire`, `Modules::resolve`, and
+    /// `engine_script::require::resolve_module_path` across `./`, `../`, `@self`, `init.luau`,
+    /// root `.luaurc`, nested `.luaurc`, relative aliases, and root-anchored aliases (ADR 0128 §2).
+    #[test]
+    fn runtime_luau_require_and_shared_resolver_agree() {
+        let dir =
+            std::env::temp_dir().join(format!("ofelia-require-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts/npc")).unwrap();
+        std::fs::create_dir_all(dir.join("scripts/shared")).unwrap();
+        std::fs::write(
+            dir.join(".luaurc"),
+            r#"{"aliases":{"Shared":"scripts/shared","RelShared":"./scripts/shared"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/.luaurc"),
+            r#"{"aliases":{"ParentCoin":"./coin","ChainedMath":"@shared/math"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/npc/.luaurc"),
+            r#"{"aliases":{"LocalGuard":"./guard","RootShared":"scripts/shared"}}"#,
+        )
+        .unwrap();
+
+        let names = ["coin", "wallet", "npc/init", "npc/guard", "shared/math"];
+        let modules = Rc::new(RefCell::new(Modules::new(
+            dir.clone(),
+            vec![String::from("scripts")],
+            names.iter().map(|s| (*s).to_owned()),
+        )));
+
+        let lua = Lua::new();
+        let req = require_function(&lua, Rc::clone(&modules)).unwrap();
+        lua.globals().set("require", req).unwrap();
+        for name in names {
+            let tbl = lua.create_table().unwrap();
+            tbl.set("id", name).unwrap();
+            ran(&lua, name, tbl).unwrap();
+        }
+
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            ("coin", "./wallet", Some("wallet")),
+            ("coin", "./npc", Some("npc/init")),
+            ("coin", "@shared/math", Some("shared/math")),
+            ("coin", "@relshared/math", Some("shared/math")),
+            ("coin", "@chainedmath", Some("shared/math")),
+            ("npc/guard", "../shared/math", Some("shared/math")),
+            ("npc/guard", "@localguard", Some("npc/guard")),
+            ("npc/guard", "@rootshared/math", Some("shared/math")),
+            ("npc/guard", "@shared/math", Some("shared/math")),
+            ("npc/guard", "@parentcoin", Some("coin")),
+            ("npc/guard", "./init", None),
+            ("npc/init", "./coin", Some("coin")),
+            ("npc/init", "@self/guard", Some("npc/guard")),
+            // `npc/init`'s logical path is `scripts/npc`; alias lookup begins at parent
+            // `scripts/.luaurc` (skips `scripts/npc/.luaurc`).
+            ("npc/init", "@localguard", None),
+            ("npc/init", "@parentcoin", Some("coin")),
+            ("npc/init", "@chainedmath", Some("shared/math")),
+            ("coin", "./missing", None),
+            ("coin", "wallet", None),
+        ];
+
+        for &(from, spec, expected) in cases {
+            let static_res = modules.borrow().resolve(from, spec);
+            let vm_res: Option<String> = lua
+                .load(format!(r#"return require("{spec}").id"#))
+                .set_name(format!("={from}"))
+                .eval()
+                .ok();
+            assert_eq!(
+                static_res.as_deref(),
+                expected,
+                "Modules::resolve({from}, {spec})"
+            );
+            assert_eq!(
+                vm_res.as_deref(),
+                expected,
+                "live Luau VM require({from}, {spec})"
+            );
+            assert_eq!(static_res, vm_res, "parity mismatch for ({from}, {spec})");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

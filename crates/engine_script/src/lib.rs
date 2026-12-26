@@ -50,6 +50,7 @@
 
 pub use mlua;
 
+pub mod require;
 mod shipped;
 pub use shipped::{SHIPPED_MAGIC, compile_shipped, requires, split_shipped};
 

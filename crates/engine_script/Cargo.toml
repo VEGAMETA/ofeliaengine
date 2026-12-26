@@ -16,6 +16,8 @@ engine_profiler.workspace = true
 # Luau (MIT) through mlua (MIT): vendored Luau sources built with cc; `luau-jit` enables
 # Luau's native code generator (x64). ADR 0032.
 mlua = { version = "0.12", features = ["luau", "luau-jit"] }
+# `.luaurc` aliases (already unified in engine_workspace_hack, ADR 0128).
+serde_json = "1"
 
 [dev-dependencies]
 # Fibers: the stops' tests run their calls on one, as the editor's player does.
