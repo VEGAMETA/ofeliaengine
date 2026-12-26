@@ -835,8 +835,20 @@ Keeping the scene and putting it back take milliseconds: 7 and 8 ms for 10,000 e
 What you change while playing goes away at Stop, unless you keep it. Changes the game
 made count too: a door it opened, a crate it pushed, the things it spawned.
 
+- **Live marks in the scene tree** show what differs from the pre-Play scene as the game
+  runs:
+  - an amber dot marks a scene entity whose saved components or hierarchy changed (and a
+    dim dot marks a collapsed parent whose descendants changed);
+  - entities spawned during Play appear with a **New** badge (dimmed when spawned without
+    a `SceneId`);
+  - despawned scene entities remain visible dimmed at their pre-Play spot with a
+    **Removed** badge;
+  - clicking a row's dot or badge toggles **Kept** (`Kept` / `Kept −`) directly;
+  - the summary strip above the tree counts live changes and offers **Changed** (filter
+    the tree to only Play changes, `Play: Show Only Changed in Scene Tree`) and
+    **Keep…** (`Ctrl+Shift+K`).
 - **Ctrl+K** (Unreal's K) keeps the selection's changes: at Stop they go into the scene,
-  and the tree shows "Kept" beside them meanwhile. Ctrl+K again on the same selection: not
+  and the tree shows **Kept** beside them meanwhile. Ctrl+K again on the same selection: not
   kept.
 - **Ctrl+Shift+K** ("Play: Keep Changes…") lists what changed since Play: the scene's
   entities with the components that differ, the entities made while playing, and those
@@ -1857,7 +1869,6 @@ as saved: save first.
 
 | Phase | What |
 |---|---|
-| E3 | Play: the tree's marks on what changed (the rest of Play is done) |
 | E7 | Luau: props of text, prefabs from a release's packs, script components in the network schema (the rest of v1 is done, ADR 0114) |
 | E12 | animation: a character's joints in the viewport and the tree, and attachments (E12-1c), ↑/↓ through clips, two side by side and the floor under root motion (E12-1b-3), the `Animator` (E12-2), the Animation tab (E12-3), keys (E12-4) and graphs (E12-5), as ADR 0124 decided |
 

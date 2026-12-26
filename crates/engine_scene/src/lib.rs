@@ -2368,14 +2368,31 @@ pub unsafe fn write_lines_with(
     assets: Option<&AssetPaths>,
     out: &mut String,
 ) {
+    thread_local! {
+        static WRITE_PATH: core::cell::RefCell<String> = const { core::cell::RefCell::new(String::new()) };
+    }
+    let mut path = WRITE_PATH.with(|cell| {
+        cell.try_borrow_mut()
+            .map_or_else(|_| String::new(), |mut buf| core::mem::take(&mut *buf))
+    });
+    path.clear();
     let mut writer = Writer {
         out,
-        path: String::new(),
+        path,
         refs: Refs::Ids(ids),
         assets,
     };
     // SAFETY: as the caller guarantees.
     unsafe { writer.value(info, ptr) };
+    let mut returned = writer.path;
+    returned.clear();
+    WRITE_PATH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut()
+            && returned.capacity() > buf.capacity()
+        {
+            *buf = returned;
+        }
+    });
 }
 
 /// Reads lines [`write_lines`] or [`write_lines_with`] wrote into the value at `ptr` (type

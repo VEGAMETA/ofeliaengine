@@ -143,6 +143,7 @@ fn item<'a>(depth: u16, icon: &'a str, name: &'a str, kind: &'a str) -> TreeItem
         disabled: false,
         off: false,
         script: false,
+        play_mark: engine_editor::shell::PlayTreeMark::None,
     }
 }
 
@@ -297,6 +298,8 @@ fn a_steady_shell_frame_does_not_allocate() {
         debugger: None,
         history: None,
         playing: false,
+        play_changes: "",
+        play_changed_only: false,
         paused: false,
         stopped: false,
         stop_error: false,

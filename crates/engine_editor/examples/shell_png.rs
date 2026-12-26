@@ -57,6 +57,7 @@ fn tree_item<'a>(
         disabled: false,
         off: false,
         script: false,
+        play_mark: engine_editor::shell::PlayTreeMark::None,
     }
 }
 
@@ -541,6 +542,8 @@ fn main() {
         debugger: None,
         history: None,
         playing,
+        play_changes: "",
+        play_changed_only: false,
         paused: false,
         stopped: false,
         stop_error: false,

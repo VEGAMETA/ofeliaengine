@@ -125,7 +125,40 @@ impl Codecs {
         let Some(info) = world.components().type_info(id) else {
             return false;
         };
-        !info.attrs.hidden && !info.attrs.skip && self.records(world, id)
+        if info.attrs.hidden || info.attrs.skip {
+            return false;
+        }
+        if world.components().is_pod(id) {
+            return true;
+        }
+        self.ensure_lines(world, id).is_some()
+    }
+
+    fn ensure_lines(&mut self, world: &World, id: ComponentId) -> Option<&LinesCodec> {
+        self.lines
+            .entry(id)
+            .or_insert_with(|| {
+                let reg = world.components();
+                if reg.is_pod(id) {
+                    return None;
+                }
+                let info = reg.type_info(id)?;
+                let layout = reg.layout(id)?;
+                if info.attrs.hidden
+                    || info.attrs.skip
+                    || layout.size() != info.size
+                    || layout.align() != info.align
+                {
+                    return None;
+                }
+                let default = engine_ecs::DefaultValue::of(info.name, Some(layout))?;
+                Some(LinesCodec {
+                    info,
+                    default: std::sync::Arc::new(default),
+                    entities: holds_entities(info),
+                })
+            })
+            .as_ref()
     }
 }
 
@@ -335,6 +368,142 @@ impl WorldSnapshot {
     /// The name scene entity `id` had then.
     pub fn name_of(&self, id: SceneId) -> Option<&str> {
         self.names.get(&id).map(String::as_str)
+    }
+
+    /// The parent scene id entity `id` had when the snapshot was taken.
+    pub(crate) fn parent_of(&self, id: SceneId) -> Option<SceneId> {
+        self.states
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.before.as_ref())
+            .and_then(|b| b.parent.map(|(pid, _)| pid))
+    }
+}
+
+/// Incremental, zero-steady-state-allocation Play-mode change tracker (ADR 0107 E3).
+///
+/// Tracks which pre-Play scene entities differ from [`WorldSnapshot`], which entities were
+/// spawned during Play (excluding `Derived` sub-entities and the editor camera), which
+/// pre-Play scene entities were despawned, and which live parents have descendants with
+/// Play-mode changes (for collapsed-branch indicators in the scene tree).
+pub(crate) struct PlayDiff {
+    play_start_tick: u64,
+    last_tick: u64,
+    last_epoch: u64,
+    force_refresh: bool,
+    id_to_snap: HashMap<SceneId, usize>,
+    snap_entity: Vec<Option<Entity>>,
+    /// Number of saved components in each `snapshot.states[idx].before`, cached once at Play start.
+    snap_saved_count: Vec<u16>,
+    /// Flat per-snapshot changed bit, avoiding HashSet hashing when an entity stays changed.
+    snap_changed: Vec<bool>,
+    /// Flat O(1) lookup from `Entity::index()` -> `(live_entity, snap_idx)` (zero hashing in hot loop).
+    slot_to_snap: Vec<(Entity, u32)>,
+    entity_to_snap: HashMap<Entity, usize>,
+    entities_with_refs: Vec<usize>,
+    changed: HashSet<Entity>,
+    made: Vec<Entity>,
+    made_set: HashSet<Entity>,
+    gone: Vec<SceneId>,
+    gone_set: HashSet<SceneId>,
+    ancestor_changed: HashSet<Entity>,
+    scratch_lines: String,
+    scratch_relevant_cols: Vec<ComponentId>,
+    scratch_saved_cols: Vec<ComponentId>,
+    scratch_recheck_children: Vec<Entity>,
+    dirty_ref_recheck: bool,
+    revision: u64,
+}
+
+impl PlayDiff {
+    /// Revision bumped whenever the set of changed, spawned, or despawned items changes.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Forces a full zero-alloc refresh on the next sync (after script relayout or
+    /// asset/bus line rewrites during Play).
+    pub(crate) fn mark_dirty(&mut self) {
+        self.force_refresh = true;
+    }
+
+    /// Records that `entity` lost its `SceneId` (despawned or component removed) via the
+    /// editor's `drain_removed::<SceneId>` hook so removals are caught in O(1).
+    pub(crate) fn notify_removed_scene_entity(&mut self, entity: Entity) {
+        if let Some(idx) = self.entity_to_snap.remove(&entity) {
+            if self.snap_entity.get(idx).copied().flatten() == Some(entity) {
+                self.snap_entity[idx] = None;
+            }
+            if let Some(slot) = self.slot_to_snap.get_mut(entity.index() as usize)
+                && slot.0 == entity
+            {
+                slot.1 = u32::MAX;
+            }
+            if let Some(flag) = self.snap_changed.get_mut(idx) {
+                *flag = false;
+            }
+            self.changed.remove(&entity);
+            self.dirty_ref_recheck = true;
+            // The corresponding `SceneId` will be moved to `gone` in `sync_play_diff`
+            // (which also handles the case where Play-mode Undo respawned it in the same frame).
+            self.force_refresh = true;
+        }
+        if self.made_set.remove(&entity) {
+            self.made.retain(|&e| e != entity);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Whether live scene entity `e` currently differs from its pre-Play snapshot.
+    pub(crate) fn is_changed(&self, e: Entity) -> bool {
+        self.changed.contains(&e)
+    }
+
+    /// Whether live entity `e` was spawned after Play started.
+    pub(crate) fn is_made(&self, e: Entity) -> bool {
+        self.made_set.contains(&e)
+    }
+
+    /// Whether pre-Play scene entity `id` is currently despawned.
+    pub(crate) fn is_gone(&self, id: SceneId) -> bool {
+        self.gone_set.contains(&id)
+    }
+
+    /// Whether `e` has any changed, spawned, or despawned descendant.
+    pub(crate) fn has_descendant_change(&self, e: Entity) -> bool {
+        self.ancestor_changed.contains(&e)
+    }
+
+    /// Entities spawned during Play, in deterministic spawn order.
+    pub(crate) fn made(&self) -> &[Entity] {
+        &self.made
+    }
+
+    /// Pre-Play scene entities currently despawned, in deterministic snapshot order.
+    pub(crate) fn gone(&self) -> &[SceneId] {
+        &self.gone
+    }
+
+    /// Live scene entities currently differing from the pre-Play snapshot.
+    pub(crate) fn changed_iter(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.changed.iter().copied()
+    }
+
+    /// Total number of changed, spawned, and despawned scene entities since Play started.
+    pub(crate) fn total_changes(&self) -> usize {
+        self.changed.len() + self.made.len() + self.gone.len()
+    }
+
+    /// Live `Entity` handle currently bound to pre-Play `id`, if still alive.
+    pub(crate) fn live_of(&self, id: SceneId) -> Option<Entity> {
+        let &idx = self.id_to_snap.get(&id)?;
+        self.snap_entity.get(idx).copied().flatten()
+    }
+
+    /// `(changed, made, gone)` counts.
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+        (self.changed.len(), self.made.len(), self.gone.len())
     }
 }
 
@@ -1349,10 +1518,466 @@ impl History {
         let mut q = QueryState::<Entity>::new(world);
         out.extend(
             q.iter_readonly(world)
-                .filter(|e| !snapshot.alive.contains_key(e))
+                .filter(|e| {
+                    !snapshot.alive.contains_key(e)
+                        && world.get::<engine_runtime::Derived>(*e).is_none()
+                })
                 .map(|entity| PlayChange::Made { entity }),
         );
         out
+    }
+
+    /// Builds an incremental Play-mode diff tracker initialized from `snapshot` and the
+    /// current `world` right as Play begins (ADR 0107 E3).
+    pub(crate) fn play_diff(&mut self, world: &World, snapshot: &WorldSnapshot) -> PlayDiff {
+        let n = snapshot.states.len();
+        let skip = Skip::of(world);
+        let mut id_to_snap = HashMap::with_capacity(n);
+        let mut snap_entity = vec![None; n];
+        let mut snap_saved_count = vec![0u16; n];
+        let mut entity_to_snap = HashMap::with_capacity(n);
+        let mut entities_with_refs = Vec::new();
+
+        for (idx, c) in snapshot.states.iter().enumerate() {
+            id_to_snap.insert(c.id, idx);
+            if let Some(before) = &c.before {
+                let mut saved_n = 0u16;
+                let mut has_refs = false;
+                for r in &before.components {
+                    if !skip.skips(r.id) && self.codecs.saved(world, r.id) {
+                        saved_n = saved_n.saturating_add(1);
+                    }
+                    match &r.value {
+                        Value::Bytes { refs, .. } if !refs.is_empty() => has_refs = true,
+                        Value::Lines(_)
+                            if self
+                                .codecs
+                                .ensure_lines(world, r.id)
+                                .is_some_and(|codec| codec.entities) =>
+                        {
+                            has_refs = true;
+                        }
+                        _ => {}
+                    }
+                }
+                snap_saved_count[idx] = saved_n;
+                if has_refs {
+                    entities_with_refs.push(idx);
+                }
+            }
+        }
+
+        let max_slot = snapshot
+            .alive
+            .keys()
+            .map(|e| e.index() as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut slot_to_snap = vec![(Entity::NULL, u32::MAX); max_slot];
+        for &e in snapshot.alive.keys() {
+            if let Some(&sid) = world.get::<SceneId>(e)
+                && let Some(&idx) = id_to_snap.get(&sid)
+            {
+                snap_entity[idx] = Some(e);
+                entity_to_snap.insert(e, idx);
+                slot_to_snap[e.index() as usize] = (e, idx as u32);
+            }
+        }
+
+        let start_tick = world.change_tick();
+        PlayDiff {
+            play_start_tick: start_tick,
+            last_tick: start_tick,
+            last_epoch: world.resync_epoch(),
+            force_refresh: false,
+            id_to_snap,
+            snap_entity,
+            snap_saved_count,
+            snap_changed: vec![false; n],
+            slot_to_snap,
+            entity_to_snap,
+            entities_with_refs,
+            changed: HashSet::with_capacity(n.min(256)),
+            made: Vec::with_capacity(64),
+            made_set: HashSet::with_capacity(64),
+            gone: Vec::with_capacity(32),
+            gone_set: HashSet::with_capacity(32),
+            ancestor_changed: HashSet::with_capacity(n.min(256)),
+            scratch_lines: String::with_capacity(512),
+            scratch_relevant_cols: Vec::with_capacity(32),
+            scratch_saved_cols: Vec::with_capacity(32),
+            scratch_recheck_children: Vec::with_capacity(64),
+            dirty_ref_recheck: false,
+            revision: 0,
+        }
+    }
+
+    /// Incrementally updates `diff` against `world` and `snapshot` using ECS chunk column
+    /// change ticks and zero-allocation in-place byte/line comparison.
+    pub(crate) fn sync_play_diff(
+        &mut self,
+        world: &World,
+        snapshot: &WorldSnapshot,
+        diff: &mut PlayDiff,
+        editor_camera: Option<Entity>,
+    ) {
+        engine_profiler::zone!("editor::sync_play_diff");
+        let now_tick = world.change_tick();
+        let now_epoch = world.resync_epoch();
+        if !diff.force_refresh && now_tick == diff.last_tick && now_epoch == diff.last_epoch {
+            return;
+        }
+
+        let skip = Skip::of(world);
+        let derived_cid = world.component_id::<engine_runtime::Derived>();
+        let full_scan = diff.force_refresh || now_epoch != diff.last_epoch;
+        let last_tick = diff.last_tick;
+        let play_start_tick = diff.play_start_tick;
+        let mut membership_changed = false;
+        let mut hierarchy_touched = full_scan;
+
+        // 1. Prune dead runtime-spawned entities (and never include editor camera).
+        let before_made = diff.made.len();
+        diff.made
+            .retain(|&e| Some(e) != editor_camera && world.contains(e));
+        if diff.made.len() != before_made {
+            diff.made_set.clear();
+            for &e in &diff.made {
+                diff.made_set.insert(e);
+            }
+            membership_changed = true;
+            hierarchy_touched = true;
+        }
+
+        // 2. Scan dirty chunks across archetypes (or all chunks on full refresh).
+        diff.scratch_recheck_children.clear();
+        let mut world_scene_count = 0usize;
+        let mut newly_made_with_scene_id = false;
+        let mut made_added = false;
+
+        for arch in world.archetypes() {
+            if arch.is_empty() {
+                continue;
+            }
+            if derived_cid.is_some_and(|d| arch.column_index(d).is_some()) {
+                continue;
+            }
+            let has_scene_id = skip
+                .scene_id
+                .is_some_and(|s| arch.column_index(s).is_some());
+            if has_scene_id {
+                world_scene_count += arch.len();
+            }
+
+            // Classify relevant and saved columns ONCE per archetype (O(cols), zero alloc).
+            diff.scratch_relevant_cols.clear();
+            diff.scratch_saved_cols.clear();
+            let cols = arch.components();
+            if has_scene_id {
+                for &cid in cols {
+                    let is_saved = !skip.skips(cid) && self.codecs.saved(world, cid);
+                    if is_saved {
+                        diff.scratch_saved_cols.push(cid);
+                        diff.scratch_relevant_cols.push(cid);
+                    } else if Some(cid) == skip.parent
+                        || Some(cid) == skip.children
+                        || Some(cid) == skip.scene_id
+                    {
+                        diff.scratch_relevant_cols.push(cid);
+                    }
+                }
+            } else {
+                diff.scratch_relevant_cols.extend_from_slice(cols);
+            }
+
+            let children_cid = skip.children;
+            let parent_cid = skip.parent;
+
+            for chunk in 0..arch.chunk_count() {
+                let chunk_dirty = full_scan
+                    || cols.is_empty()
+                    || diff.scratch_relevant_cols.iter().any(|&cid| {
+                        arch.chunk_version(chunk, cid)
+                            .is_some_and(|v| v > last_tick)
+                    });
+                if !chunk_dirty {
+                    continue;
+                }
+                let children_changed = children_cid
+                    .is_some_and(|c| arch.chunk_version(chunk, c).is_some_and(|v| v > last_tick));
+                if children_changed
+                    || parent_cid.is_some_and(|p| {
+                        arch.chunk_version(chunk, p).is_some_and(|v| v > last_tick)
+                    })
+                {
+                    hierarchy_touched = true;
+                }
+
+                for &e in arch.chunk_entities(chunk) {
+                    if Some(e) == editor_camera {
+                        continue;
+                    }
+                    // O(1) flat array lookup before falling back to SceneId HashMap (zero hashing
+                    // on the hot path for steady pre-Play entities).
+                    let fast_snap = if has_scene_id {
+                        diff.slot_to_snap
+                            .get(e.index() as usize)
+                            .filter(|&&(slot_e, idx)| slot_e == e && idx != u32::MAX)
+                            .map(|&(_, idx)| idx as usize)
+                    } else {
+                        None
+                    };
+                    let snap_lookup = fast_snap.or_else(|| {
+                        if !has_scene_id {
+                            return None;
+                        }
+                        let &sid = world.get::<SceneId>(e)?;
+                        let &snap_idx = diff.id_to_snap.get(&sid)?;
+                        let prev_handle = diff.snap_entity[snap_idx];
+                        if prev_handle != Some(e) {
+                            if let Some(old) = prev_handle {
+                                diff.entity_to_snap.remove(&old);
+                                if let Some(slot) = diff.slot_to_snap.get_mut(old.index() as usize)
+                                    && slot.0 == old
+                                {
+                                    slot.1 = u32::MAX;
+                                }
+                                diff.changed.remove(&old);
+                                diff.snap_changed[snap_idx] = false;
+                            }
+                            diff.snap_entity[snap_idx] = Some(e);
+                            diff.entity_to_snap.insert(e, snap_idx);
+                            let idx_u = e.index() as usize;
+                            if idx_u >= diff.slot_to_snap.len() {
+                                diff.slot_to_snap
+                                    .resize(idx_u + 1, (Entity::NULL, u32::MAX));
+                            }
+                            diff.slot_to_snap[idx_u] = (e, snap_idx as u32);
+                        }
+                        if diff.gone_set.remove(&sid) {
+                            diff.gone.retain(|&g| g != sid);
+                            membership_changed = true;
+                            hierarchy_touched = true;
+                            diff.dirty_ref_recheck = true;
+                        }
+                        Some(snap_idx)
+                    });
+
+                    if let Some(snap_idx) = snap_lookup {
+                        if let Some(before) = &snapshot.states[snap_idx].before {
+                            let differs = entity_differs_from_snapshot(
+                                world,
+                                Some((arch, chunk)),
+                                Some(&diff.scratch_saved_cols),
+                                Some(usize::from(diff.snap_saved_count[snap_idx])),
+                                e,
+                                before,
+                                &skip,
+                                play_start_tick,
+                                &mut self.codecs,
+                                &mut diff.scratch_lines,
+                            );
+                            if differs != diff.snap_changed[snap_idx] {
+                                diff.snap_changed[snap_idx] = differs;
+                                if differs {
+                                    diff.changed.insert(e);
+                                } else {
+                                    diff.changed.remove(&e);
+                                }
+                                membership_changed = true;
+                                hierarchy_touched = true;
+                            }
+                        }
+                        if children_changed {
+                            diff.scratch_recheck_children.push(e);
+                        }
+                    } else if !snapshot.alive.contains_key(&e) && diff.made_set.insert(e) {
+                        diff.made.push(e);
+                        made_added = true;
+                        membership_changed = true;
+                        hierarchy_touched = true;
+                        if has_scene_id {
+                            newly_made_with_scene_id = true;
+                        }
+                    } else if children_changed {
+                        diff.scratch_recheck_children.push(e);
+                    }
+                }
+            }
+        }
+
+        if made_added {
+            diff.made.sort_unstable_by_key(|e| e.index());
+        }
+
+        // 4. Re-check direct scene children of any parent whose `Children` column changed
+        //    (sibling reordering changes `child_index` without touching child columns).
+        for i in 0..diff.scratch_recheck_children.len() {
+            let parent = diff.scratch_recheck_children[i];
+            for child in scene_children(world, parent) {
+                if let Some(&sid) = world.get::<SceneId>(child)
+                    && let Some(&snap_idx) = diff.id_to_snap.get(&sid)
+                    && let Some(before) = &snapshot.states[snap_idx].before
+                {
+                    let differs = entity_differs_from_snapshot(
+                        world,
+                        None,
+                        None,
+                        Some(usize::from(diff.snap_saved_count[snap_idx])),
+                        child,
+                        before,
+                        &skip,
+                        play_start_tick,
+                        &mut self.codecs,
+                        &mut diff.scratch_lines,
+                    );
+                    if differs != diff.snap_changed[snap_idx] {
+                        diff.snap_changed[snap_idx] = differs;
+                        if differs {
+                            diff.changed.insert(child);
+                        } else {
+                            diff.changed.remove(&child);
+                        }
+                        membership_changed = true;
+                        hierarchy_touched = true;
+                    }
+                }
+            }
+        }
+
+        // 5. Detect despawned pre-Play scene entities (only scans `snap_entity` when count
+        //    diverged, a new SceneId entity appeared, or on full scan).
+        let live_snap_expected = snapshot.states.len().saturating_sub(diff.gone.len());
+        let made_scene_count = diff
+            .made
+            .iter()
+            .filter(|&&e| world.get::<SceneId>(e).is_some())
+            .count();
+        if full_scan
+            || newly_made_with_scene_id
+            || world_scene_count != live_snap_expected + made_scene_count
+        {
+            let mut gone_changed = false;
+            for (idx, c) in snapshot.states.iter().enumerate() {
+                let alive = diff.snap_entity[idx]
+                    .filter(|&e| world.contains(e) && world.get::<SceneId>(e) == Some(&c.id));
+                if alive.is_none() {
+                    if let Some(old) = diff.snap_entity[idx].take() {
+                        diff.entity_to_snap.remove(&old);
+                        if let Some(slot) = diff.slot_to_snap.get_mut(old.index() as usize)
+                            && slot.0 == old
+                        {
+                            slot.1 = u32::MAX;
+                        }
+                        diff.changed.remove(&old);
+                        diff.snap_changed[idx] = false;
+                    }
+                    if diff.gone_set.insert(c.id) {
+                        diff.gone.push(c.id);
+                        gone_changed = true;
+                        membership_changed = true;
+                        hierarchy_touched = true;
+                        diff.dirty_ref_recheck = true;
+                    }
+                }
+            }
+            if gone_changed {
+                let id_to_snap = &diff.id_to_snap;
+                diff.gone
+                    .sort_unstable_by_key(|sid| id_to_snap.get(sid).copied().unwrap_or(usize::MAX));
+            }
+        }
+
+        // 6. If any scene entity despawned or restored, re-check snapshot entities that hold
+        //    entity references (`Joint`, `Joint2d`, script refs) so dangling targets show up.
+        if diff.dirty_ref_recheck {
+            diff.dirty_ref_recheck = false;
+            for i in 0..diff.entities_with_refs.len() {
+                let snap_idx = diff.entities_with_refs[i];
+                let Some(e) = diff.snap_entity[snap_idx] else {
+                    continue;
+                };
+                if !world.contains(e) {
+                    continue;
+                }
+                if let Some(before) = &snapshot.states[snap_idx].before {
+                    let differs = entity_differs_from_snapshot(
+                        world,
+                        None,
+                        None,
+                        Some(usize::from(diff.snap_saved_count[snap_idx])),
+                        e,
+                        before,
+                        &skip,
+                        play_start_tick,
+                        &mut self.codecs,
+                        &mut diff.scratch_lines,
+                    );
+                    if differs != diff.snap_changed[snap_idx] {
+                        diff.snap_changed[snap_idx] = differs;
+                        if differs {
+                            diff.changed.insert(e);
+                        } else {
+                            diff.changed.remove(&e);
+                        }
+                        membership_changed = true;
+                        hierarchy_touched = true;
+                    }
+                }
+            }
+        }
+
+        // 7. Rebuild ancestor-change set for collapsed tree branch indicators (zero alloc).
+        if hierarchy_touched {
+            diff.ancestor_changed.clear();
+            for &e in &diff.changed {
+                let mut at = world.parent(e);
+                while let Some(p) = at {
+                    if !diff.ancestor_changed.insert(p) {
+                        break;
+                    }
+                    at = world.parent(p);
+                }
+            }
+            for &e in &diff.made {
+                let mut at = world.parent(e);
+                while let Some(p) = at {
+                    if !diff.ancestor_changed.insert(p) {
+                        break;
+                    }
+                    at = world.parent(p);
+                }
+            }
+            for &sid in &diff.gone {
+                let mut cur_sid = snapshot.parent_of(sid);
+                while let Some(pid) = cur_sid {
+                    if let Some(&pidx) = diff.id_to_snap.get(&pid) {
+                        if let Some(live_p) = diff.snap_entity[pidx]
+                            && world.contains(live_p)
+                        {
+                            let mut at = Some(live_p);
+                            while let Some(p) = at {
+                                if !diff.ancestor_changed.insert(p) {
+                                    break;
+                                }
+                                at = world.parent(p);
+                            }
+                            break;
+                        }
+                        cur_sid = snapshot.parent_of(pid);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if membership_changed {
+            diff.revision = diff.revision.wrapping_add(1);
+        }
+        diff.last_tick = now_tick;
+        diff.last_epoch = now_epoch;
+        diff.force_refresh = false;
     }
 
     /// The saved components and places of `entities` as they are now, and the scene
@@ -1856,5 +2481,352 @@ impl Drop for AlignedBuf {
     fn drop(&mut self) {
         // SAFETY: allocated in `new` with this layout.
         unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+/// Zero-allocation in-place comparison between live `entity` and its pre-Play baseline
+/// `before` (matching [`History::changes_since`] semantics identically).
+#[allow(clippy::too_many_arguments)]
+fn entity_differs_from_snapshot(
+    world: &World,
+    chunk_hint: Option<(&engine_ecs::Archetype, usize)>,
+    saved_cols_hint: Option<&[ComponentId]>,
+    before_saved_hint: Option<usize>,
+    entity: Entity,
+    before: &EntityState,
+    skip: &Skip,
+    play_start_tick: u64,
+    codecs: &mut Codecs,
+    scratch_lines: &mut String,
+) -> bool {
+    let now_parent = world.parent(entity).and_then(|p| {
+        let pid = *world.get::<SceneId>(p)?;
+        Some((pid, world.child_index(entity).unwrap_or(0) as u32))
+    });
+    if now_parent != before.parent {
+        return true;
+    }
+
+    // Check added/removed saved components first (hoisted per archetype on the hot path!).
+    let before_saved = before_saved_hint.unwrap_or_else(|| {
+        before
+            .components
+            .iter()
+            .filter(|r| !skip.skips(r.id) && codecs.saved(world, r.id))
+            .count()
+    });
+    if let Some(saved_cols) = saved_cols_hint {
+        if saved_cols.len() != before_saved {
+            return true;
+        }
+        for &cid in saved_cols {
+            if !before.components.iter().any(|r| r.id == cid) {
+                return true;
+            }
+        }
+    } else {
+        let Some(live_ids) = world.component_ids_of(entity) else {
+            return true;
+        };
+        let mut live_saved = 0usize;
+        for &cid in live_ids {
+            if skip.skips(cid) || !codecs.saved(world, cid) {
+                continue;
+            }
+            live_saved += 1;
+            if !before.components.iter().any(|r| r.id == cid) {
+                return true;
+            }
+        }
+        if live_saved != before_saved {
+            return true;
+        }
+    }
+
+    let reg = world.components();
+
+    // Pass A: POD saved components first (fast `memcmp`, zero allocations, short-circuits
+    // before touching any non-POD component).
+    for rec in &before.components {
+        let Value::Bytes { bytes, refs } = &rec.value else {
+            continue;
+        };
+        if let Some(saved_cols) = saved_cols_hint {
+            if !saved_cols.contains(&rec.id) {
+                continue;
+            }
+        } else if skip.skips(rec.id) || !codecs.saved(world, rec.id) {
+            continue;
+        }
+        if refs.is_empty()
+            && let Some((arch, chunk)) = chunk_hint
+            && arch
+                .chunk_version(chunk, rec.id)
+                .is_some_and(|v| v <= play_start_tick)
+        {
+            continue;
+        }
+        let Some(ptr) = world.get_raw(entity, rec.id) else {
+            return true;
+        };
+        let size = reg.layout(rec.id).map_or(0, |l| l.size());
+        if size != bytes.len() {
+            return true;
+        }
+        // SAFETY: `ptr` points to a live plain-data component of `size` bytes.
+        let live = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), size) };
+        if refs.is_empty() {
+            if live != &bytes[..] {
+                return true;
+            }
+            continue;
+        }
+        let mut cursor = 0usize;
+        let esize = core::mem::size_of::<Entity>();
+        for &(off_u32, expected_sid) in refs {
+            let off = off_u32 as usize;
+            if off > cursor && live[cursor..off] != bytes[cursor..off] {
+                return true;
+            }
+            if off + esize > live.len() {
+                return true;
+            }
+            // SAFETY: `off + esize <= live.len()`; reads unaligned `Entity` handle.
+            let target = unsafe { live.as_ptr().add(off).cast::<Entity>().read_unaligned() };
+            if world.get::<SceneId>(target).copied() != expected_sid {
+                return true;
+            }
+            cursor = off + esize;
+        }
+        if live[cursor..] != bytes[cursor..] {
+            return true;
+        }
+    }
+
+    // Pass B: non-POD saved components (`Name`, `Model`, `AudioSource`, etc.).
+    for rec in &before.components {
+        let Value::Lines(expected) = &rec.value else {
+            continue;
+        };
+        if skip.skips(rec.id) {
+            continue;
+        }
+        let Some(codec) = codecs.ensure_lines(world, rec.id) else {
+            continue;
+        };
+        if !codec.entities
+            && let Some((arch, chunk)) = chunk_hint
+            && arch
+                .chunk_version(chunk, rec.id)
+                .is_some_and(|v| v <= play_start_tick)
+        {
+            continue;
+        }
+        let info = codec.info;
+        let Some(ptr) = world.get_raw(entity, rec.id) else {
+            return true;
+        };
+        scratch_lines.clear();
+        let ids_fn = |e: Entity| world.get::<SceneId>(e).copied();
+        // SAFETY: `ptr` points to the live component value described by `info`.
+        unsafe {
+            engine_scene::write_lines_with(
+                info,
+                ptr.as_ptr().cast_const(),
+                &ids_fn,
+                None,
+                scratch_lines,
+            );
+        }
+        if scratch_lines.as_str() != expected.as_ref() {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
+mod play_diff_tests {
+    use super::*;
+    use engine_ecs::Transform;
+    use engine_scene::Name;
+
+    /// Runtime-only non-reflected tag component (must NOT mark an entity changed during Play).
+    #[derive(Clone, Copy)]
+    struct RuntimeTag;
+    impl engine_ecs::Component for RuntimeTag {}
+
+    #[test]
+    fn play_diff_matches_changes_since_across_edits_spawns_despawns_reorders_and_undo() {
+        let mut world = World::new();
+        let root_id = SceneId::new();
+        let child_a_id = SceneId::new();
+        let child_b_id = SceneId::new();
+        let gone_id = SceneId::new();
+
+        let root = world.spawn((root_id, Name::new("Root"), Transform::IDENTITY));
+        let child_a = world.spawn((
+            child_a_id,
+            Name::new("ChildA"),
+            Transform::from_xyz(1.0, 0.0, 0.0),
+        ));
+        let child_b = world.spawn((
+            child_b_id,
+            Name::new("ChildB"),
+            Transform::from_xyz(2.0, 0.0, 0.0),
+        ));
+        let doomed = world.spawn((
+            gone_id,
+            Name::new("Coin"),
+            Transform::from_xyz(3.0, 0.0, 0.0),
+        ));
+        world.set_parent(child_a, Some(root)).unwrap();
+        world.set_parent(child_b, Some(root)).unwrap();
+        world.set_parent(doomed, Some(root)).unwrap();
+
+        let mut history = History::new();
+        let mark = history.begin_play();
+        let snapshot = history.snapshot_world(&mut world);
+        let mut diff = history.play_diff(&world, &snapshot);
+
+        // Initial state: 0 changes.
+        history.sync_play_diff(&world, &snapshot, &mut diff, None);
+        assert_eq!(diff.counts(), (0, 0, 0));
+
+        // 1. Adding a non-saved runtime tag must NOT mark `child_a` changed.
+        world.insert(child_a, RuntimeTag);
+        history.sync_play_diff(&world, &snapshot, &mut diff, None);
+        assert!(
+            !diff.is_changed(child_a),
+            "non-saved tag must not mark changed"
+        );
+        assert_eq!(diff.counts(), (0, 0, 0));
+
+        // 2. Modifying POD `Transform` marks `child_a` changed AND `root` ancestor_changed.
+        world.get_mut::<Transform>(child_a).unwrap().translation.x = 9.0;
+        history.sync_play_diff(&world, &snapshot, &mut diff, None);
+        assert!(diff.is_changed(child_a));
+        assert!(diff.has_descendant_change(root));
+        assert!(!diff.is_changed(root));
+
+        // 3. Reverting `Transform` back to original clears the mark automatically!
+        world.get_mut::<Transform>(child_a).unwrap().translation.x = 1.0;
+        history.sync_play_diff(&world, &snapshot, &mut diff, None);
+        assert!(!diff.is_changed(child_a));
+        assert!(!diff.has_descendant_change(root));
+
+        // 4. Modifying non-POD `Name` marks `child_b` changed.
+        *world.get_mut::<Name>(child_b).unwrap() = Name::new("RenamedB");
+        history.sync_play_diff(&world, &snapshot, &mut diff, None);
+        assert!(diff.is_changed(child_b));
+
+        // 5. Runtime spawns: plain runtime entity (no SceneId), Derived (excluded), editor camera (excluded).
+        let bullet = world.spawn((Name::new("Bullet"), Transform::IDENTITY));
+        let derived = world.spawn((engine_runtime::Derived, Transform::IDENTITY));
+        let cam = world.spawn((Transform::IDENTITY,));
+        world.set_parent(bullet, Some(root)).unwrap();
+        history.sync_play_diff(&world, &snapshot, &mut diff, Some(cam));
+        assert!(diff.is_made(bullet));
+        assert!(!diff.is_made(derived), "Derived must be excluded");
+        assert!(!diff.is_made(cam), "editor camera must be excluded");
+        assert!(diff.has_descendant_change(root));
+
+        // 6. Despawn `doomed` via Play-mode undoable step -> marked `Gone`, `root` has descendant change.
+        history.begin("Delete", None);
+        history.touch(&mut world, doomed);
+        world.despawn(doomed);
+        assert!(history.commit(&mut world));
+        history.sync_play_diff(&world, &snapshot, &mut diff, Some(cam));
+        assert!(diff.is_gone(gone_id));
+        assert_eq!(snapshot.parent_of(gone_id), Some(root_id));
+
+        // Verify parity against `History::changes_since` (excluding `cam` which is editor-only).
+        let full = history.changes_since(&mut world, &snapshot);
+        let full_changed: HashSet<Entity> = full
+            .iter()
+            .filter_map(|c| match c {
+                PlayChange::Changed { entity, .. } => Some(*entity),
+                _ => None,
+            })
+            .collect();
+        let full_made: HashSet<Entity> = full
+            .iter()
+            .filter_map(|c| match c {
+                PlayChange::Made { entity } if *entity != cam => Some(*entity),
+                _ => None,
+            })
+            .collect();
+        let full_gone: HashSet<SceneId> = full
+            .iter()
+            .filter_map(|c| match c {
+                PlayChange::Gone { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diff.changed, full_changed);
+        assert_eq!(diff.made_set, full_made);
+        assert_eq!(diff.gone_set, full_gone);
+
+        // 7. Undo the delete during Play -> `doomed` comes back under a NEW Entity handle;
+        //    must clear `gone` and NOT appear in `made`!
+        assert!(history.undo(&mut world).is_some());
+        history.sync_play_diff(&world, &snapshot, &mut diff, Some(cam));
+        assert!(!diff.is_gone(gone_id), "undo must clear gone mark");
+        let restored = diff.live_of(gone_id).expect("restored handle tracked");
+        assert!(
+            !diff.is_made(restored),
+            "restored scene entity must not be marked Made"
+        );
+
+        // 8. Despawning runtime `bullet` removes it cleanly from `made`.
+        world.despawn(bullet);
+        history.sync_play_diff(&world, &snapshot, &mut diff, Some(cam));
+        assert!(!diff.is_made(bullet));
+
+        history.end_play(mark);
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_play_diff_10k() {
+        let mut world = World::new();
+        let mut entities = Vec::with_capacity(10_000);
+        for i in 0..10_000u32 {
+            let e = world.spawn((
+                SceneId::new(),
+                Name::new(format!("Entity {i}")),
+                Transform::from_xyz(i as f32, 0.0, 0.0),
+            ));
+            entities.push(e);
+        }
+        let mut history = History::new();
+        let mark = history.begin_play();
+        let snapshot = history.snapshot_world(&mut world);
+        let mut diff = history.play_diff(&world, &snapshot);
+
+        // Warm up.
+        history.sync_play_diff(&world, &snapshot, &mut diff, None);
+
+        for moving in [0usize, 100, 2_000] {
+            let mut samples = Vec::with_capacity(200);
+            for frame in 0..200u32 {
+                for &e in &entities[..moving] {
+                    world.get_mut::<Transform>(e).unwrap().translation.y = (frame + 1) as f32;
+                }
+                let t0 = std::time::Instant::now();
+                history.sync_play_diff(&world, &snapshot, &mut diff, None);
+                samples.push(t0.elapsed().as_nanos() as f64 / 1e3);
+            }
+            samples.sort_by(f64::total_cmp);
+            let p50 = samples[samples.len() / 2];
+            let p95 = samples[(samples.len() * 95) / 100];
+            println!(
+                "PlayDiff 10,000 entities ({moving} moving): p50={p50:.2} us, p95={p95:.2} us (changed={})",
+                diff.counts().0
+            );
+        }
+        history.end_play(mark);
     }
 }

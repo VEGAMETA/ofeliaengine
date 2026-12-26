@@ -88,14 +88,14 @@ use crate::session::{
 use crate::shell::{
     BreakOptionsView, CODE_LINE, CODE_TEXT, CodeRun, CodeSide, CodeView, Field, FieldAction,
     FieldEvent, FileItem, FileKind, MarkKind, MarkLook, MenuEntry, MenuItem, OpenFile, OutlineRow,
-    Palette, PaletteAction, PaletteRow, PaletteView, Section, ShellModel, ShellResponse, Token,
-    TreeItem, Widget, dismissed,
+    Palette, PaletteAction, PaletteRow, PaletteView, PlayTreeMark, Section, ShellModel,
+    ShellResponse, Token, TreeItem, Widget, dismissed,
 };
 use crate::snap::{Quantity, Snapping};
 use crate::sound_handles::{Shape, SoundChange, SoundDrag, SoundHandle, SoundHandles};
 use crate::thumbnails::{self, Subject, Thumbnails};
 use crate::transform::{self, KeyTransform};
-use crate::undo::{PlayChange, PlayMark, WorldSnapshot};
+use crate::undo::{PlayChange, PlayDiff, PlayMark, WorldSnapshot};
 use crate::{Chord, CommandId, Commands, Fuzzy, History, KeyContext, Keymap, Match};
 use core::any::TypeId;
 use engine_app::project_settings::{InputSettings, SETTINGS_FOLDER};
@@ -1430,10 +1430,18 @@ fn places_by_speed(
 #[derive(Default)]
 struct RowScratch {
     roots: Vec<Entity>,
-    stack: Vec<(Entity, u16)>,
+    stack: Vec<(RowTarget, u16)>,
     kids: Vec<Entity>,
     /// The prefab instances' roots ([`Editor::ensure_prefab_bases`]).
     instances: Vec<Entity>,
+    /// Reusable ancestor-filter set for text filter and Play "Changed only" filter.
+    keep_live: HashSet<Entity>,
+    /// Reusable set of despawned `SceneId`s passing active filters during Play.
+    keep_gone: HashSet<SceneId>,
+    /// Reusable scratch stack for text filter traversal.
+    filter_stack: Vec<Entity>,
+    /// Reusable scratch matches for text filter traversal.
+    filter_matches: Vec<Entity>,
 }
 
 /// `v` emptied, as a list of values of another lifetime, its room kept: a `collect` in
@@ -1447,12 +1455,29 @@ fn recycle<T, U>(mut v: Vec<T>) -> Vec<U> {
     v.into_iter().map(|_| unreachable!("emptied")).collect()
 }
 
+/// What a row of the scene tree represents: a live entity, or a pre-Play scene entity
+/// despawned during Play (shown dimmed at its original place so its deletion can be kept).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowTarget {
+    Live(Entity),
+    Gone(SceneId),
+}
+
 /// A row of the scene tree.
 #[derive(Debug, Clone, Copy)]
 struct Row {
-    entity: Entity,
+    target: RowTarget,
     depth: u16,
     children: bool,
+}
+
+impl Row {
+    fn entity(self) -> Option<Entity> {
+        match self.target {
+            RowTarget::Live(e) => Some(e),
+            RowTarget::Gone(_) => None,
+        }
+    }
 }
 
 /// The editor's commands.
@@ -1567,6 +1592,7 @@ struct CommandIds {
     /// Keeping changes made while playing (E3-3).
     keep: CommandId,
     keep_list: CommandId,
+    play_changed_only: CommandId,
     /// A stopped script's steps (ADR 0119 E9-1b-2): over a call, into it, out of the
     /// function.
     step_over: CommandId,
@@ -1878,6 +1904,11 @@ fn commands() -> (Commands, CommandIds) {
         ),
         keep: c.register("play.keep", "Play", "Keep the Selection's Changes"),
         keep_list: c.register("play.keep_list", "Play", "Keep Changes…"),
+        play_changed_only: c.register(
+            "play.changed_only",
+            "Play",
+            "Show Only Changed in Scene Tree",
+        ),
         step_over: c.register("debug.step_over", "Debug", "Step Over"),
         step_into: c.register("debug.step_into", "Debug", "Step Into"),
         step_out: c.register("debug.step_out", "Debug", "Step Out"),
@@ -6174,7 +6205,7 @@ impl Editor {
     fn collect_rows(&mut self, world: &mut World) {
         // Undo and Stop restore a despawned object under its SceneId, with a new Entity.
         // Consume this log even after the last row was expanded. No runtime reader owns it.
-        if self.collapsed_epoch.is_none() && !self.collapsed.is_empty() {
+        if self.collapsed_epoch.is_none() && (!self.collapsed.is_empty() || self.play.is_some()) {
             world.track_removals::<SceneId>();
             self.collapsed_epoch = Some(world.resync_epoch());
             self.collapsed.retain(|&e| world.contains(e));
@@ -6183,21 +6214,38 @@ impl Editor {
             if *epoch != world.resync_epoch() {
                 self.collapsed.retain(|&e| world.contains(e));
                 *epoch = world.resync_epoch();
+                if let Some(p) = self.play.as_mut() {
+                    p.diff.mark_dirty();
+                }
             }
+            let play = &mut self.play;
+            let collapsed = &mut self.collapsed;
             world.drain_removed::<SceneId>(|e| {
-                self.collapsed.remove(&e);
+                collapsed.remove(&e);
+                if let Some(p) = play.as_mut() {
+                    p.diff.notify_removed_scene_entity(e);
+                }
             });
+        }
+        if let Some(p) = self.play.as_mut() {
+            self.history
+                .sync_play_diff(world, &p.snapshot, &mut p.diff, self.camera);
+            p.keep.retain(|&e| world.contains(e));
+            p.keep_gone.retain(|&id| p.diff.is_gone(id));
+            p.refresh_summary();
         }
         self.live_holds.retain(|&(e, _)| world.contains(e));
         self.derived.get_or_insert_with(|| QueryState::new(world));
         // The roots by their order ([`RootOrder`]); those without one (a scene of format
         // 2, roots made by code) get one after the rest in spawn order, what the tree
-        // showed, kept by the next save.
+        // showed, kept by the next save. Never mutate `RootOrder` during Play so tree
+        // collection never dirties the running game's world.
         let mut roots = std::mem::take(&mut self.row_scratch.roots);
         self.roots_into(world, None, &mut roots);
-        if roots
-            .last()
-            .is_some_and(|&e| world.get::<RootOrder>(e).is_none())
+        if self.play.is_none()
+            && roots
+                .last()
+                .is_some_and(|&e| world.get::<RootOrder>(e).is_none())
         {
             let mut next = roots
                 .iter()
@@ -6214,66 +6262,178 @@ impl Editor {
             self.roots_into(world, None, &mut roots);
         }
         let world = &*world;
-        self.rows.clear();
-        // Filtered: the matching rows and their ancestors, open whatever was collapsed.
-        let filter = self.tree_filter.trim().to_lowercase();
-        let mut keep: HashSet<Entity> = HashSet::new();
-        if !filter.is_empty() {
-            let mut matches: Vec<Entity> = Vec::new();
-            let mut stack: Vec<Entity> = roots.clone();
-            while let Some(e) = stack.pop() {
-                let name = world.get::<Name>(e).map_or_else(
-                    || kind_of(world, e).1.to_lowercase(),
-                    |n| n.as_str().to_lowercase(),
-                );
-                if name.contains(&filter) {
-                    matches.push(e);
+        // During Play, include runtime-spawned entities (even without `SceneId`) in the tree:
+        // those parented to another runtime-spawned entity sit under it rather than at root,
+        // and unparented ones appear after scene roots in spawn order.
+        if let Some(p) = self.play.as_ref() {
+            roots.retain(|&e| world.parent(e).is_none_or(|par| !p.diff.is_made(par)));
+            for &e in p.diff.made() {
+                if world.get::<SceneId>(e).is_some() {
+                    continue;
                 }
-                stack.extend(
-                    world
-                        .children(e)
-                        .filter(|&c| world.get::<SceneId>(c).is_some()),
-                );
+                let parent_in_tree = world
+                    .parent(e)
+                    .is_some_and(|par| world.get::<SceneId>(par).is_some() || p.diff.is_made(par));
+                if !parent_in_tree {
+                    roots.push(e);
+                }
             }
-            for e in matches {
+        }
+        self.rows.clear();
+        let play = self.play.as_ref();
+        let in_tree = |e: Entity| {
+            world.get::<SceneId>(e).is_some() || play.is_some_and(|p| p.diff.is_made(e))
+        };
+        let gone_parent = |p: &Playing, sid: SceneId| -> Option<Entity> {
+            let mut cur = p.snapshot.parent_of(sid);
+            while let Some(pid) = cur {
+                if let Some(live_p) = p.diff.live_of(pid).filter(|&e| world.contains(e)) {
+                    return Some(live_p);
+                }
+                cur = p.snapshot.parent_of(pid);
+            }
+            None
+        };
+        let changed_only = play.is_some_and(|p| p.changed_only);
+        let text_filtered = !self.tree_filter.trim().is_empty();
+        let filtered = text_filtered || changed_only;
+        let mut keep_live = std::mem::take(&mut self.row_scratch.keep_live);
+        let mut keep_gone = std::mem::take(&mut self.row_scratch.keep_gone);
+        keep_live.clear();
+        keep_gone.clear();
+        if filtered {
+            let filter = if text_filtered {
+                self.tree_filter.trim().to_lowercase()
+            } else {
+                String::new()
+            };
+            let matches_text = |e: Entity| -> bool {
+                if !text_filtered {
+                    return true;
+                }
+                world
+                    .get::<Name>(e)
+                    .map_or_else(|| kind_of(world, e).1, Name::as_str)
+                    .to_lowercase()
+                    .contains(&filter)
+            };
+            let is_play_marked = |e: Entity| -> bool {
+                play.is_some_and(|p| {
+                    p.diff.is_changed(e) || p.diff.is_made(e) || p.keep.contains(&e)
+                })
+            };
+            let mut matches = std::mem::take(&mut self.row_scratch.filter_matches);
+            let mut fstack = std::mem::take(&mut self.row_scratch.filter_stack);
+            matches.clear();
+            fstack.clear();
+            if changed_only && !text_filtered {
+                if let Some(p) = play {
+                    matches.extend(p.diff.changed_iter());
+                    matches.extend(p.diff.made().iter().copied());
+                    matches.extend(p.keep.iter().copied());
+                }
+            } else {
+                fstack.extend_from_slice(&roots);
+                while let Some(e) = fstack.pop() {
+                    if (!changed_only || is_play_marked(e)) && matches_text(e) {
+                        matches.push(e);
+                    }
+                    fstack.extend(world.children(e).filter(|&c| in_tree(c)));
+                }
+            }
+            for &e in &matches {
                 let mut at = Some(e);
                 while let Some(x) = at {
-                    if !keep.insert(x) {
+                    if !keep_live.insert(x) {
                         break;
                     }
-                    at = world
-                        .parent(x)
-                        .filter(|&p| world.get::<SceneId>(p).is_some());
+                    at = world.parent(x).filter(|&par| in_tree(par));
                 }
             }
-            roots.retain(|e| keep.contains(e));
+            if let Some(p) = play {
+                for &sid in p.diff.gone() {
+                    let name = p.snapshot.name_of(sid).unwrap_or("Entity");
+                    let ok = !text_filtered || name.to_lowercase().contains(&filter);
+                    if ok {
+                        keep_gone.insert(sid);
+                        let mut at = gone_parent(p, sid);
+                        while let Some(x) = at {
+                            if !keep_live.insert(x) {
+                                break;
+                            }
+                            at = world.parent(x).filter(|&par| in_tree(par));
+                        }
+                    }
+                }
+            }
+            roots.retain(|e| keep_live.contains(e));
+            self.row_scratch.filter_matches = matches;
+            self.row_scratch.filter_stack = fstack;
         }
         let mut stack = std::mem::take(&mut self.row_scratch.stack);
         let mut kids = std::mem::take(&mut self.row_scratch.kids);
         stack.clear();
-        stack.extend(roots.iter().rev().map(|&e| (e, 0)));
-        while let Some((e, depth)) = stack.pop() {
-            let filtered = !filter.is_empty();
-            let mut children = world
-                .children(e)
-                .filter(|&c| world.get::<SceneId>(c).is_some())
-                .filter(|c| !filtered || keep.contains(c))
-                .peekable();
-            let has_children = children.peek().is_some();
-            self.rows.push(Row {
-                entity: e,
-                depth,
-                children: has_children,
-            });
-            if has_children && (filtered || !self.collapsed.contains(&e)) {
-                kids.clear();
-                kids.extend(children);
-                stack.extend(kids.iter().rev().map(|&c| (c, depth + 1)));
+        // Root-level despawned entities go at the bottom of roots (so push first onto LIFO stack).
+        if let Some(p) = play
+            && !p.diff.gone().is_empty()
+        {
+            for &sid in p.diff.gone().iter().rev() {
+                if (!filtered || keep_gone.contains(&sid)) && gone_parent(p, sid).is_none() {
+                    stack.push((RowTarget::Gone(sid), 0));
+                }
+            }
+        }
+        stack.extend(roots.iter().rev().map(|&e| (RowTarget::Live(e), 0)));
+        while let Some((target, depth)) = stack.pop() {
+            match target {
+                RowTarget::Gone(sid) => {
+                    self.rows.push(Row {
+                        target: RowTarget::Gone(sid),
+                        depth,
+                        children: false,
+                    });
+                }
+                RowTarget::Live(e) => {
+                    let mut children = world
+                        .children(e)
+                        .filter(|&c| in_tree(c))
+                        .filter(|c| !filtered || keep_live.contains(c))
+                        .peekable();
+                    let has_gone_child = play.is_some_and(|p| {
+                        !p.diff.gone().is_empty()
+                            && p.diff.gone().iter().any(|&sid| {
+                                (!filtered || keep_gone.contains(&sid))
+                                    && gone_parent(p, sid) == Some(e)
+                            })
+                    });
+                    let has_children = children.peek().is_some() || has_gone_child;
+                    self.rows.push(Row {
+                        target: RowTarget::Live(e),
+                        depth,
+                        children: has_children,
+                    });
+                    if has_children && (filtered || !self.collapsed.contains(&e)) {
+                        if has_gone_child && let Some(p) = play {
+                            for &sid in p.diff.gone().iter().rev() {
+                                if (!filtered || keep_gone.contains(&sid))
+                                    && gone_parent(p, sid) == Some(e)
+                                {
+                                    stack.push((RowTarget::Gone(sid), depth + 1));
+                                }
+                            }
+                        }
+                        kids.clear();
+                        kids.extend(children);
+                        stack.extend(kids.iter().rev().map(|&c| (RowTarget::Live(c), depth + 1)));
+                    }
+                }
             }
         }
         self.row_scratch.roots = roots;
         self.row_scratch.stack = stack;
         self.row_scratch.kids = kids;
+        self.row_scratch.keep_live = keep_live;
+        self.row_scratch.keep_gone = keep_gone;
     }
 
     /// The editor's camera entity, made on first use.
@@ -7833,25 +7993,71 @@ impl Editor {
                 self.selection.contains(&e)
             }
         };
+        let active_entity = self.active();
+        let renaming_entity = self.renaming;
+        let play_ref = self.play.as_ref();
+        let collapsed = &self.collapsed;
+        let script_files = &self.script_files;
         let mut items: Vec<TreeItem<'_>> = recycle(std::mem::take(&mut self.lists.tree));
-        items.extend(self.rows.iter().map(|row| {
-            let (icon, kind) = kind_of(world, row.entity);
-            let kind = match &self.play {
-                Some(p) if p.keep.contains(&row.entity) => "Kept",
-                _ => kind,
-            };
-            TreeItem {
-                depth: row.depth,
-                icon,
-                name: world.get::<Name>(row.entity).map_or(kind, Name::as_str),
-                kind,
-                expanded: row.children.then(|| !self.collapsed.contains(&row.entity)),
-                selected: in_selection(row.entity),
-                active: Some(row.entity) == self.active(),
-                renaming: Some(row.entity) == self.renaming,
-                disabled: world.get::<Disabled>(row.entity).is_some(),
-                off: is_off(world, row.entity),
-                script: self.script_files.first_of(world, row.entity).is_some(),
+        items.extend(self.rows.iter().map(|row| match row.target {
+            RowTarget::Live(e) => {
+                let (icon, kind) = kind_of(world, e);
+                let play_mark = match play_ref {
+                    Some(p) if p.keep.contains(&e) => PlayTreeMark::Kept,
+                    Some(p) if p.diff.is_made(e) => PlayTreeMark::Spawned,
+                    Some(p) if p.diff.is_changed(e) => PlayTreeMark::Changed,
+                    Some(p)
+                        if row.children
+                            && collapsed.contains(&e)
+                            && p.diff.has_descendant_change(e) =>
+                    {
+                        PlayTreeMark::DescendantChanged
+                    }
+                    _ => PlayTreeMark::None,
+                };
+                // Entities spawned by the game without a `SceneId` are dimmed in the tree
+                // (`docs/research/ux/scene-tree.md` §9).
+                let runtime_dim = play_ref.is_some() && world.get::<SceneId>(e).is_none();
+                TreeItem {
+                    depth: row.depth,
+                    icon,
+                    name: world.get::<Name>(e).map_or(kind, Name::as_str),
+                    kind,
+                    expanded: row.children.then(|| !collapsed.contains(&e)),
+                    selected: in_selection(e),
+                    active: Some(e) == active_entity,
+                    renaming: Some(e) == renaming_entity,
+                    disabled: world.get::<Disabled>(e).is_some(),
+                    off: is_off(world, e) || runtime_dim,
+                    script: script_files.first_of(world, e).is_some(),
+                    play_mark,
+                }
+            }
+            RowTarget::Gone(sid) => {
+                let (name, kept) = play_ref.map_or(("Entity", false), |p| {
+                    (
+                        p.snapshot.name_of(sid).unwrap_or("Entity"),
+                        p.keep_gone.contains(&sid),
+                    )
+                });
+                TreeItem {
+                    depth: row.depth,
+                    icon: icons::NODE_3D,
+                    name,
+                    kind: "",
+                    expanded: None,
+                    selected: false,
+                    active: false,
+                    renaming: false,
+                    disabled: false,
+                    off: true,
+                    script: false,
+                    play_mark: if kept {
+                        PlayTreeMark::KeptRemoved
+                    } else {
+                        PlayTreeMark::Removed
+                    },
+                }
             }
         }));
         self.selection_label.clear();
@@ -7889,7 +8095,7 @@ impl Editor {
         let reveal_row = self
             .reveal
             .take()
-            .and_then(|e| self.rows.iter().position(|r| r.entity == e));
+            .and_then(|e| self.rows.iter().position(|r| r.entity() == Some(e)));
         let leaf = |k: usize| MenuEntry {
             icon: ADD[k].2,
             label: ADD[k].1,
@@ -8140,7 +8346,7 @@ impl Editor {
         }
         // The tree's row a dragged file would drop onto, or dragged rows go into; the line
         // where they would go beside a row.
-        let row_of = |e: Entity| self.rows.iter().position(|r| r.entity == e);
+        let row_of = |e: Entity| self.rows.iter().position(|r| r.entity() == Some(e));
         let (drop_row, drop_line) = match (
             self.asset_drag.as_ref().map(|d| d.over),
             self.row_drag.as_ref().and_then(|d| d.to),
@@ -8173,6 +8379,7 @@ impl Editor {
             disabled: false,
             off: false,
             script: false,
+            play_mark: PlayTreeMark::None,
         }));
         // The tiles, the thumbnails of those on screen (by last frame's scroll area).
         let columns = self
@@ -9187,6 +9394,8 @@ impl Editor {
             animation: animation_view,
             debugger: debugger_view,
             playing,
+            play_changes: self.play.as_ref().map_or("", |p| p.summary.as_str()),
+            play_changed_only: self.play.as_ref().is_some_and(|p| p.changed_only),
             paused: self.play.as_ref().is_some_and(|p| p.paused),
             stopped: self.stop.is_some(),
             stop_error: self
@@ -10117,35 +10326,59 @@ impl Editor {
         if let Some(text) = self.ui.take_copied() {
             self.input.clipboard.set_text(&text);
         }
-        if let Some(row) = response.tree_toggle.and_then(|i| self.rows.get(i).copied())
-            && !self.collapsed.remove(&row.entity)
+        if let Some(e) = response
+            .tree_toggle
+            .and_then(|i| self.rows.get(i).and_then(|r| r.entity()))
+            && !self.collapsed.remove(&e)
         {
-            self.collapsed.insert(row.entity);
+            self.collapsed.insert(e);
         }
-        if let Some(row) = response.tree_eye.and_then(|i| self.rows.get(i).copied()) {
-            let on = world.get::<Disabled>(row.entity).is_none();
-            self.set_disabled(world, &[row.entity], on);
+        if let Some(e) = response
+            .tree_eye
+            .and_then(|i| self.rows.get(i).and_then(|r| r.entity()))
+        {
+            let on = world.get::<Disabled>(e).is_none();
+            self.set_disabled(world, &[e], on);
         }
-        if let Some(row) = response.tree_script.and_then(|i| self.rows.get(i).copied()) {
-            self.open_scripts_of(world, row.entity);
+        if let Some(e) = response
+            .tree_script
+            .and_then(|i| self.rows.get(i).and_then(|r| r.entity()))
+        {
+            self.open_scripts_of(world, e);
+        }
+        if let Some(row) = response.tree_keep.and_then(|i| self.rows.get(i).copied()) {
+            self.toggle_keep_row(world, row.target);
+        }
+        if response.toggle_play_changed_only {
+            self.toggle_play_changed_only();
+        }
+        if response.open_keep_changes {
+            self.keep_list(world);
         }
         if let Some(row) = response.tree_row.and_then(|i| self.rows.get(i).copied()) {
-            if self.input.shift() {
-                self.select_range(row.entity, self.input.ctrl());
-                self.last_click = None;
-            } else if self.input.ctrl() {
-                self.toggle(row.entity);
-                self.last_click = None;
-            } else {
-                // A second click on the same row soon after renames it.
-                let now = Instant::now();
-                let double = self.last_click.is_some_and(|(e, at)| {
-                    e == row.entity && now.duration_since(at).as_secs_f32() < 0.45
-                });
-                self.last_click = (!double).then_some((row.entity, now));
-                self.select_only(row.entity);
-                if double {
-                    self.renaming = Some(row.entity);
+            match row.target {
+                RowTarget::Live(e) => {
+                    if self.input.shift() {
+                        self.select_range(e, self.input.ctrl());
+                        self.last_click = None;
+                    } else if self.input.ctrl() {
+                        self.toggle(e);
+                        self.last_click = None;
+                    } else {
+                        // A second click on the same row soon after renames it.
+                        let now = Instant::now();
+                        let double = self.last_click.is_some_and(|(prev, at)| {
+                            prev == e && now.duration_since(at).as_secs_f32() < 0.45
+                        });
+                        self.last_click = (!double).then_some((e, now));
+                        self.select_only(e);
+                        if double {
+                            self.renaming = Some(e);
+                        }
+                    }
+                }
+                RowTarget::Gone(sid) => {
+                    self.toggle_keep_row(world, RowTarget::Gone(sid));
                 }
             }
         }
@@ -12279,15 +12512,15 @@ impl Editor {
         let before = self.active();
         let anchor = self.anchor.unwrap_or(to);
         let rows = &self.rows;
-        let at = |e: Entity| rows.iter().position(|r| r.entity == e);
+        let at = |e: Entity| rows.iter().position(|r| r.entity() == Some(e));
         let Some(b) = at(to) else {
             return self.select_only(to);
         };
         let a = at(anchor).unwrap_or(b);
         let range: Vec<Entity> = if a <= b {
-            (a..=b).map(|i| rows[i].entity).collect()
+            (a..=b).filter_map(|i| rows[i].entity()).collect()
         } else {
-            (b..=a).rev().map(|i| rows[i].entity).collect()
+            (b..=a).rev().filter_map(|i| rows[i].entity()).collect()
         };
         if !add {
             self.selection.clear();
@@ -12323,13 +12556,24 @@ impl Editor {
         }
         let at = self
             .active()
-            .and_then(|e| self.rows.iter().position(|r| r.entity == e));
-        let next = match at {
+            .and_then(|e| self.rows.iter().position(|r| r.entity() == Some(e)));
+        let mut next = match at {
             Some(i) => (i as i64 + by).clamp(0, last),
             None if by > 0 => 0,
             None => last,
         };
-        let e = self.rows[next as usize].entity;
+        // Skip despawned (non-selectable) rows when stepping with keyboard arrows.
+        let dir = if by >= 0 { 1i64 } else { -1 };
+        while next >= 0 && next <= last && self.rows[next as usize].entity().is_none() {
+            next += dir;
+        }
+        let Some(e) = (0..=last)
+            .contains(&next)
+            .then(|| self.rows[next as usize].entity())
+            .flatten()
+        else {
+            return;
+        };
         if extend {
             self.select_range(e, false);
         } else {
@@ -16398,8 +16642,10 @@ impl Editor {
         let resources = world.resource_types().collect();
         let mark = self.history.begin_play();
         let snapshot = self.history.snapshot_world(world);
+        let diff = self.history.play_diff(world, &snapshot);
         Playing {
             snapshot,
+            diff,
             resources,
             mark,
             selection,
@@ -16407,6 +16653,10 @@ impl Editor {
             entered: Duration::ZERO,
             from_here,
             paused: false,
+            changed_only: false,
+            summary_rev: u64::MAX,
+            summary_kept: usize::MAX,
+            summary: String::with_capacity(64),
             keep: Vec::new(),
             keep_gone: Vec::new(),
             ejected: None,
@@ -16414,6 +16664,70 @@ impl Editor {
             freed_mouse: None,
             ticks0: 0,
         }
+    }
+
+    /// Toggles keeping Play-mode changes on a single tree row (live entity or despawned
+    /// scene entity), matching `Ctrl+K` / `Keep Changes…`.
+    fn toggle_keep_row(&mut self, world: &World, target: RowTarget) {
+        let Some(p) = self.play.as_mut() else {
+            return;
+        };
+        match target {
+            RowTarget::Live(e) => {
+                let kept_now = match p.keep.iter().position(|k| *k == e) {
+                    Some(i) => {
+                        p.keep.swap_remove(i);
+                        false
+                    }
+                    None => {
+                        p.keep.push(e);
+                        true
+                    }
+                };
+                let what = label_of(world, e);
+                self.say(if kept_now {
+                    format!("{what}: changes kept at Stop")
+                } else {
+                    format!("{what}: changes not kept")
+                });
+            }
+            RowTarget::Gone(sid) => {
+                let kept_now = match p.keep_gone.iter().position(|k| *k == sid) {
+                    Some(i) => {
+                        p.keep_gone.swap_remove(i);
+                        false
+                    }
+                    None => {
+                        p.keep_gone.push(sid);
+                        true
+                    }
+                };
+                let what = p
+                    .snapshot
+                    .name_of(sid)
+                    .map_or_else(|| format!("entity ({sid})"), str::to_owned);
+                self.say(if kept_now {
+                    format!("{what}: deletion kept at Stop")
+                } else {
+                    format!("{what}: deletion not kept")
+                });
+            }
+        }
+    }
+
+    /// Toggles filtering the scene tree to only Play-changed, spawned, or removed entities.
+    fn toggle_play_changed_only(&mut self) {
+        let Some(p) = self.play.as_mut() else {
+            self.say(String::from("Nothing is playing (F5 plays the scene)"));
+            return;
+        };
+        p.changed_only = !p.changed_only;
+        let on = p.changed_only;
+        self.say(String::from(if on {
+            "Scene tree: showing only Play changes"
+        } else {
+            "Scene tree: showing full hierarchy"
+        }));
     }
 
     /// Ctrl+K while playing (Unreal's K): the selection's changes kept at Stop, or not
@@ -22818,6 +23132,7 @@ impl Editor {
             self.history.relayout(relayout);
             if let Some(play) = &mut self.play {
                 play.snapshot.relayout(relayout);
+                play.diff.mark_dirty();
                 play.mark.relayout(relayout);
             }
         }
@@ -25224,6 +25539,8 @@ impl Editor {
             self.keep_selection(world);
         } else if id == ids.keep_list {
             self.keep_list(world);
+        } else if id == ids.play_changed_only {
+            self.toggle_play_changed_only();
         } else if id == ids.view_2d {
             self.collider_edit = None;
             self.camera_move = None;
@@ -28266,6 +28583,7 @@ impl Editor {
                     .and_then(|info| marked.rename_in_lines(info, text, bus, to))
             };
             play.snapshot.rewrite_lines(&mut rewrite);
+            play.diff.mark_dirty();
             play.mark.rewrite_lines(&mut rewrite);
         }
         let mut message = format!("Mixer: {bus} \u{2192} {to}");
@@ -31009,15 +31327,17 @@ impl Editor {
             && self.asset_drag.is_none()
             && self.draw.is_none()
             && self.key_transform.is_none()
-            && let Some(row) = response.tree_drag.and_then(|i| self.rows.get(i).copied())
+            && let Some(e) = response
+                .tree_drag
+                .and_then(|i| self.rows.get(i).and_then(|r| r.entity()))
         {
             // With a character's joints showing (Tab, ADR 0124's E12-1c), a row is dragged
             // alone, the character staying selected: its joints are where it can go.
             let entities = if self.joint_edit.is_some() {
-                vec![row.entity]
+                vec![e]
             } else {
-                if !self.selection.contains(&row.entity) {
-                    self.select_only(row.entity);
+                if !self.selection.contains(&e) {
+                    self.select_only(e);
                 }
                 self.dragged_rows(world)
             };
@@ -31106,7 +31426,7 @@ impl Editor {
         let mut order: Vec<Entity> = self
             .rows
             .iter()
-            .map(|r| r.entity)
+            .filter_map(|r| r.entity())
             .filter(|e| roots.contains(e))
             .collect();
         // Those not shown (in a collapsed branch, filtered out) after, as selected.
@@ -31129,6 +31449,7 @@ impl Editor {
             return response.tree_hovered.then_some(RowPlace::End);
         };
         let row = self.rows[k];
+        let row_entity = row.entity()?;
         let scale = self.scale.max(0.5);
         let part = match (
             response.tree_under_id.and_then(|id| self.ui.rect_of(id)),
@@ -31138,16 +31459,18 @@ impl Editor {
             _ => 0.5,
         };
         let place = if part < 0.25 {
-            RowPlace::Before(row.entity)
+            RowPlace::Before(row_entity)
         } else if part > 0.75 {
             match self.rows.get(k + 1) {
-                Some(next) if row.children && next.depth > row.depth => {
-                    RowPlace::Before(next.entity)
-                }
-                _ => RowPlace::After(row.entity),
+                Some(Row {
+                    target: RowTarget::Live(next_e),
+                    depth,
+                    ..
+                }) if row.children && *depth > row.depth => RowPlace::Before(*next_e),
+                _ => RowPlace::After(row_entity),
             }
         } else {
-            RowPlace::Into(row.entity)
+            RowPlace::Into(row_entity)
         };
         // Below a dragged entity (or it) nothing goes, and beside one nothing moves.
         let below_dragged = |e: Entity| {
@@ -31464,7 +31787,11 @@ impl Editor {
             _ if response.folder_under.is_some() => {
                 DropTarget::FolderRow(response.folder_under.unwrap_or(0))
             }
-            Some(row) => DropTarget::Row(row.entity),
+            Some(Row {
+                target: RowTarget::Live(e),
+                ..
+            }) => DropTarget::Row(*e),
+            Some(_) => DropTarget::Tree,
             None if response.tree_hovered => DropTarget::Tree,
             None => match response.hovered_field {
                 Some((section, field)) => DropTarget::Field(section, field),
@@ -32699,14 +33026,17 @@ impl Editor {
         self.entity_choices
             .push((Entity::NULL, String::from("none")));
         for row in &self.rows {
-            if !world.contains(row.entity) {
+            let Some(entity) = row.entity() else {
+                continue;
+            };
+            if !world.contains(entity) {
                 continue;
             }
-            let label = match world.get::<Name>(row.entity) {
+            let label = match world.get::<Name>(entity) {
                 Some(name) => name.as_str().to_owned(),
-                None => format!("entity {}", row.entity.index()),
+                None => format!("entity {}", entity.index()),
             };
-            self.entity_choices.push((row.entity, label));
+            self.entity_choices.push((entity, label));
         }
     }
 
@@ -33259,6 +33589,7 @@ impl Editor {
             self.history.rewrite_lines(&mut rewrite);
             if let Some(play) = &mut self.play {
                 play.snapshot.rewrite_lines(&mut rewrite);
+                play.diff.mark_dirty();
                 play.mark.rewrite_lines(&mut rewrite);
             }
         }
@@ -39013,6 +39344,9 @@ fn mark_kind(act: Act) -> MarkKind {
 /// Playing (ADR 0107 E3): the scene's world as Play found it, to put back at Stop.
 struct Playing {
     snapshot: WorldSnapshot,
+    /// Incremental, zero-steady-state-allocation tracker of Play-mode changes for the
+    /// scene tree (ADR 0107 E3).
+    diff: PlayDiff,
     /// The world's resources then: those the game adds go at Stop.
     resources: Vec<TypeId>,
     /// The history then.
@@ -39026,6 +39360,12 @@ struct Playing {
     from_here: bool,
     /// The world's time stands; the game's hooks are not called.
     paused: bool,
+    /// Filter the scene tree down to only Play-changed, spawned, removed, or kept entities.
+    changed_only: bool,
+    /// Last `(diff.revision(), kept_count)` formatted into `summary` (zero alloc per frame).
+    summary_rev: u64,
+    summary_kept: usize,
+    summary: String,
     /// The entities whose changes Stop keeps (made while playing: kept as new ones), and
     /// the scene entities whose going it keeps.
     keep: Vec<Entity>,
@@ -39043,6 +39383,33 @@ struct Playing {
     freed_mouse: Option<bool>,
     /// The player's ticks run when Play began: a stop's tick is counted from it.
     ticks0: u64,
+}
+
+impl Playing {
+    /// Refreshes the pre-formatted summary label (`"3 changed · 1 kept"`) only when counts
+    /// change, avoiding per-frame formatting or heap allocation.
+    fn refresh_summary(&mut self) {
+        let rev = self.diff.revision();
+        let kept = self.keep.len() + self.keep_gone.len();
+        if rev == self.summary_rev && kept == self.summary_kept {
+            return;
+        }
+        self.summary_rev = rev;
+        self.summary_kept = kept;
+        self.summary.clear();
+        let total = self.diff.total_changes();
+        if total == 0 && kept == 0 {
+            return;
+        }
+        if total > 0 {
+            let _ = write!(self.summary, "{total} changed");
+            if kept > 0 {
+                let _ = write!(self.summary, " \u{b7} {kept} kept");
+            }
+        } else {
+            let _ = write!(self.summary, "{kept} kept");
+        }
+    }
 }
 
 /// Whether `key` is one of F1 to F12 (the editor's keys while playing).
@@ -41153,12 +41520,8 @@ mod tests {
         let items: Vec<(bool, bool)> = ed
             .rows
             .iter()
-            .map(|r| {
-                (
-                    world.get::<Disabled>(r.entity).is_some(),
-                    is_off(&world, r.entity),
-                )
-            })
+            .filter_map(|r| r.entity())
+            .map(|e| (world.get::<Disabled>(e).is_some(), is_off(&world, e)))
             .collect();
         assert!(
             items.contains(&(true, true)) && items.contains(&(false, true)),
@@ -46490,7 +46853,7 @@ mod tests {
         assert!(labels[0].1.contains("Model.material"), "{labels:?}");
         assert_eq!(labels[1], ("level.scene", "2 on disk"));
         // Enter on the box selects it.
-        ed.select_only(ed.rows[0].entity);
+        ed.select_only(ed.rows[0].entity().unwrap());
         ed.palette_action(&mut world, PaletteAction::Run(0));
         assert_eq!(ed.active(), Some(boxed));
         let _ = std::fs::remove_dir_all(&dir);
@@ -46747,12 +47110,13 @@ mod tests {
         let names = |world: &World, ed: &Editor| -> Vec<String> {
             ed.rows
                 .iter()
-                .map(|r| world.get::<Name>(r.entity).unwrap().as_str().to_owned())
+                .filter_map(|r| r.entity())
+                .map(|e| world.get::<Name>(e).unwrap().as_str().to_owned())
                 .collect()
         };
         // Crate under Lamp.
-        let lamp = ed.rows[1].entity;
-        let crate_ = ed.rows[2].entity;
+        let lamp = ed.rows[1].entity().unwrap();
+        let crate_ = ed.rows[2].entity().unwrap();
         world.set_parent(crate_, Some(lamp)).unwrap();
         ed.update(&mut world);
         click_row(&mut ed, &mut world, "Lamp", &[]);
@@ -46811,9 +47175,9 @@ mod tests {
         let lamp = ed
             .rows
             .iter()
-            .find(|r| world.get::<Name>(r.entity).unwrap().as_str() == "Lamp")
-            .unwrap()
-            .entity;
+            .filter_map(|r| r.entity())
+            .find(|&e| world.get::<Name>(e).unwrap().as_str() == "Lamp")
+            .unwrap();
         let cube = ed.active().unwrap();
         world.set_parent(cube, Some(lamp)).unwrap();
         ed.selection = vec![lamp, cube];
@@ -49337,7 +49701,8 @@ return Coin
     fn row_names(ed: &Editor, world: &World) -> Vec<String> {
         ed.rows
             .iter()
-            .map(|r| world.get::<Name>(r.entity).unwrap().as_str().to_owned())
+            .filter_map(|r| r.entity())
+            .map(|e| world.get::<Name>(e).unwrap().as_str().to_owned())
             .collect()
     }
 
@@ -56291,6 +56656,179 @@ return Coin
             !ed.references.has_rename_preview(),
             "hard semantic blocker must never open Preview"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn play_tree_marks_changed_spawned_removed_collapsed_ancestors_click_keep_and_filter() {
+        let dir = folder("play-tree-marks");
+        let mut world = World::new();
+        let parent_id = SceneId::new();
+        let child_id = SceneId::new();
+        let coin_id = SceneId::new();
+        let static_id = SceneId::new();
+
+        let parent = world.spawn((
+            parent_id,
+            Name::new("Room"),
+            Transform::IDENTITY,
+            GlobalTransform::default(),
+        ));
+        let child = world.spawn((
+            child_id,
+            Name::new("Door"),
+            Transform::from_xyz(1.0, 0.0, 0.0),
+            GlobalTransform::default(),
+        ));
+        let coin = world.spawn((
+            coin_id,
+            Name::new("Coin"),
+            Transform::from_xyz(2.0, 0.0, 0.0),
+            GlobalTransform::default(),
+        ));
+        let rock = world.spawn((
+            static_id,
+            Name::new("Rock"),
+            Transform::from_xyz(-3.0, 0.0, 0.0),
+            GlobalTransform::default(),
+        ));
+        world.set_parent(child, Some(parent)).unwrap();
+        world.set_parent(coin, Some(parent)).unwrap();
+
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            Some(PathBuf::from("main.scene")),
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.update(&mut world);
+        // Collapse `Room` before Play to verify collapsed-ancestor change indicator.
+        ed.collapsed.insert(parent);
+        ed.update(&mut world);
+
+        // Start Play!
+        let playing = ed.prepare_play(&mut world, false);
+        ed.play = Some(playing);
+        ed.update(&mut world);
+        assert!(
+            ed.play.as_ref().unwrap().summary.is_empty(),
+            "no Play changes initially"
+        );
+        assert!(texts(&ed, "Keep\u{2026}").is_empty());
+
+        // 1. Move `Door` (inside collapsed `Room`) -> `Room` shows collapsed-ancestor dot,
+        //    summary says "1 changed".
+        world.get_mut::<Transform>(child).unwrap().translation.y = 4.0;
+        ed.update(&mut world);
+        assert!(ed.play.as_ref().unwrap().diff.is_changed(child));
+        assert!(ed.play.as_ref().unwrap().diff.has_descendant_change(parent));
+        assert_eq!(ed.play.as_ref().unwrap().summary, "1 changed");
+        assert!(!texts(&ed, "1 changed").is_empty());
+        assert!(!texts(&ed, "Keep\u{2026}").is_empty());
+
+        // Expand `Room`, despawn `Coin`, and spawn a runtime `Bullet` (no SceneId!).
+        ed.collapsed.remove(&parent);
+        world.despawn(coin);
+        let bullet = world.spawn((
+            Name::new("Bullet"),
+            Transform::from_xyz(0.0, 5.0, 0.0),
+            GlobalTransform::default(),
+        ));
+        // Also spawn a `Derived` sub-entity (must stay hidden from tree and PlayDiff).
+        let derived = world.spawn((
+            engine_runtime::Derived,
+            Name::new("InternalPart"),
+            Transform::IDENTITY,
+        ));
+        ed.update(&mut world);
+        assert!(ed.play.as_ref().unwrap().diff.is_made(bullet));
+        assert!(!ed.play.as_ref().unwrap().diff.is_made(derived));
+        assert!(ed.play.as_ref().unwrap().diff.is_gone(coin_id));
+        assert_eq!(ed.play.as_ref().unwrap().summary, "3 changed");
+
+        // All 3 kinds appear right in the scene tree:
+        // `Door` (Changed), `Coin` (Removed under Room), `Bullet` (New root), while
+        // `InternalPart` (Derived) never appears.
+        assert!(
+            ed.rows.iter().any(|r| r.target == RowTarget::Live(bullet)),
+            "runtime-spawned entity without SceneId must appear in Play tree"
+        );
+        assert!(
+            !ed.rows.iter().any(|r| r.target == RowTarget::Live(derived)),
+            "Derived entity must never appear in Play tree"
+        );
+        let coin_row = ed
+            .rows
+            .iter()
+            .find(|r| r.target == RowTarget::Gone(coin_id))
+            .expect("despawned scene entity must appear as Removed row");
+        assert_eq!(
+            coin_row.depth, 1,
+            "despawned child must appear nested under its live pre-Play parent"
+        );
+        assert!(!texts(&ed, "New").is_empty());
+        assert!(!texts(&ed, "Removed").is_empty());
+
+        // 2. Toggle "Changed" filter (`play.changed_only`): hides unchanged `Rock`, keeps
+        //    ancestor `Room` + `Door` + `Coin` (Removed) + `Bullet` (New)!
+        let cmd_filter = ed.ids.play_changed_only;
+        ed.run(&mut world, cmd_filter);
+        ed.update(&mut world);
+        assert!(ed.play.as_ref().unwrap().changed_only);
+        assert!(
+            !ed.rows.iter().any(|r| r.target == RowTarget::Live(rock)),
+            "unchanged Rock must be filtered out when Changed-only is active"
+        );
+        assert!(ed.rows.iter().any(|r| r.target == RowTarget::Live(parent)));
+        assert!(ed.rows.iter().any(|r| r.target == RowTarget::Live(child)));
+        assert!(ed.rows.iter().any(|r| r.target == RowTarget::Gone(coin_id)));
+        assert!(ed.rows.iter().any(|r| r.target == RowTarget::Live(bullet)));
+
+        // Turn Changed-only off again -> `Rock` returns.
+        ed.run(&mut world, cmd_filter);
+        ed.update(&mut world);
+        assert!(ed.rows.iter().any(|r| r.target == RowTarget::Live(rock)));
+
+        // 3. Click/toggle Keep on `Door` (changed), `Bullet` (spawned), and `Coin` (removed)!
+        ed.toggle_keep_row(&world, RowTarget::Live(child));
+        ed.toggle_keep_row(&world, RowTarget::Live(bullet));
+        ed.toggle_keep_row(&world, RowTarget::Gone(coin_id));
+        ed.update(&mut world);
+        assert_eq!(ed.play.as_ref().unwrap().summary, "3 changed \u{b7} 3 kept");
+        assert!(!texts(&ed, "Kept").is_empty());
+        assert!(!texts(&ed, "Kept \u{2212}").is_empty());
+
+        // 4. Stop Play: kept changes enter the Edit world as one "Keep Changes" undo step!
+        let playing = ed.play.take().unwrap();
+        ed.finish_play(&mut world, playing, None);
+        ed.update(&mut world);
+
+        // `Door` kept its y=4.0, `Bullet` became a real scene entity with `SceneId`, `Coin`
+        // stays deleted, and all Play tree marks/summary are gone!
+        let door_after = engine_scene::find_named(&mut world, "Door").unwrap();
+        assert_eq!(
+            world.get::<Transform>(door_after).unwrap().translation.y,
+            4.0
+        );
+        let bullet_after = engine_scene::find_named(&mut world, "Bullet").unwrap();
+        assert!(world.get::<SceneId>(bullet_after).is_some());
+        assert!(engine_scene::find_named(&mut world, "Coin").is_none());
+        assert!(texts(&ed, "Removed").is_empty());
+        assert!(texts(&ed, "Keep\u{2026}").is_empty());
+
+        // Single Ctrl+Z undoes ALL 3 kept changes back to pre-Play scene!
+        let undo_id = ed.ids.undo;
+        ed.run(&mut world, undo_id);
+        let door_undone = engine_scene::find_named(&mut world, "Door").unwrap();
+        assert_eq!(
+            world.get::<Transform>(door_undone).unwrap().translation.y,
+            0.0
+        );
+        assert!(engine_scene::find_named(&mut world, "Bullet").is_none());
+        assert!(engine_scene::find_named(&mut world, "Coin").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

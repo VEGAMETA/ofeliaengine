@@ -342,6 +342,26 @@ pub struct OutputRow<'a> {
     pub link: bool,
 }
 
+/// Play-mode scene change indicator shown on a scene tree row (ADR 0107 E3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlayTreeMark {
+    /// No Play-mode change on this row (or not playing).
+    #[default]
+    None,
+    /// Collapsed parent whose descendants have Play-mode changes.
+    DescendantChanged,
+    /// Existing scene entity whose saved components or hierarchy changed during Play.
+    Changed,
+    /// Entity spawned during Play (not present in the pre-Play snapshot).
+    Spawned,
+    /// Pre-Play scene entity despawned during Play (shown dimmed at its original spot).
+    Removed,
+    /// Live changed or spawned entity marked to keep at Stop (`Ctrl+K` or row badge click).
+    Kept,
+    /// Despawned scene entity whose deletion is marked to keep at Stop.
+    KeptRemoved,
+}
+
 /// A row of the scene tree or of the folder tree.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TreeItem<'a> {
@@ -368,6 +388,8 @@ pub struct TreeItem<'a> {
     /// It has a script component: the script's mark at its end, a click on which opens
     /// the script.
     pub script: bool,
+    /// Play-mode scene change badge on this row (`None` outside Play).
+    pub play_mark: PlayTreeMark,
 }
 
 /// A code tab's panel (`code-editor.md`, "The code's side panel"): the open files and the
@@ -1399,6 +1421,10 @@ pub struct ShellModel<'a> {
     pub active_bottom: Option<usize>,
     /// The game is running.
     pub playing: bool,
+    /// Summary of Play-mode scene changes shown above the tree while playing (empty when none).
+    pub play_changes: &'a str,
+    /// Whether the scene tree is filtered to only Play-changed, spawned, or removed entities.
+    pub play_changed_only: bool,
     /// The game is paused.
     pub paused: bool,
     /// A script is stopped at a breakpoint (ADR 0119).
@@ -1774,6 +1800,12 @@ pub struct ShellResponse {
     pub pause: bool,
     /// Stop (F8).
     pub stop: bool,
+    /// A scene tree row's Play change/Kept mark was clicked to toggle Keep at Stop.
+    pub tree_keep: Option<usize>,
+    /// The Scene dock's Play changes strip "Keep…" button was clicked (`Ctrl+Shift+K`).
+    pub open_keep_changes: bool,
+    /// The Scene dock's Play changes strip "Changed" filter chip was clicked.
+    pub toggle_play_changed_only: bool,
     /// An inspector field was used.
     pub field: Option<FieldEvent>,
     /// The scene dock's add button.
@@ -5156,6 +5188,7 @@ struct RowsResponse {
     toggled: Option<usize>,
     eye: Option<usize>,
     script: Option<usize>,
+    keep: Option<usize>,
     rename: Option<bool>,
 }
 
@@ -5255,6 +5288,64 @@ fn tree_rows(
                     return;
                 }
                 ui.spacer("fill");
+                // Play-mode change indicator (ADR 0107 E3): dot/badge right on the row;
+                // clicking a changed, spawned, removed, or kept badge toggles Keep at Stop.
+                match item.play_mark {
+                    PlayTreeMark::None => {}
+                    PlayTreeMark::DescendantChanged => {
+                        text(ui, "play_desc", icons::UNSAVED, ICON, p.text_dim);
+                    }
+                    PlayTreeMark::Changed => {
+                        let mark = ui.container(
+                            "play_keep",
+                            Style {
+                                size: [Size::Fixed(ICON + 4.0), Size::Fit],
+                                align_main: Align::Center,
+                                ..Style::default()
+                            },
+                            |ui| {
+                                text(ui, "dot", icons::UNSAVED, ICON, p.warning);
+                            },
+                        );
+                        if ui.sense(mark, false).clicked {
+                            out.keep = Some(i);
+                        }
+                    }
+                    PlayTreeMark::Spawned
+                    | PlayTreeMark::Removed
+                    | PlayTreeMark::Kept
+                    | PlayTreeMark::KeptRemoved => {
+                        let (label, color) = match item.play_mark {
+                            PlayTreeMark::Spawned => ("New", p.accent),
+                            PlayTreeMark::Removed => ("Removed", p.error),
+                            PlayTreeMark::Kept => ("Kept", p.playing),
+                            PlayTreeMark::KeptRemoved => ("Kept \u{2212}", p.playing),
+                            _ => ("", p.text_dim),
+                        };
+                        let badge = ui.container(
+                            "play_keep",
+                            Style {
+                                padding: [4.0, 1.0, 4.0, 1.0],
+                                radius: 3.0,
+                                background: Some(p.field),
+                                align_cross: Align::Center,
+                                ..Style::default()
+                            },
+                            |ui| {
+                                text(ui, "badge", label, SMALL, color);
+                            },
+                        );
+                        if ui.sense(badge, false).clicked {
+                            out.keep = Some(i);
+                        }
+                    }
+                }
+                if matches!(
+                    item.play_mark,
+                    PlayTreeMark::Removed | PlayTreeMark::KeptRemoved
+                ) {
+                    return;
+                }
                 // A script's mark (Godot's): a click opens the script.
                 if item.script {
                     let mark = ui.container(
@@ -5298,6 +5389,7 @@ fn tree_rows(
             && out.toggled != Some(i)
             && out.eye != Some(i)
             && out.script != Some(i)
+            && out.keep != Some(i)
         {
             out.clicked = Some(i);
         }
@@ -5479,6 +5571,75 @@ fn scene_dock(
             return;
         }
         out.tree_filter = filter(ui, model.tree_filter, "Filter nodes", p);
+        if model.playing && (!model.play_changes.is_empty() || model.play_changed_only) {
+            ui.row(
+                "play changes bar",
+                Style {
+                    size: [Size::Grow(1.0), Size::Fixed(24.0)],
+                    padding: [8.0, 0.0, 6.0, 0.0],
+                    gap: 6.0,
+                    align_cross: Align::Center,
+                    background: Some(p.header),
+                    ..Style::default()
+                },
+                |ui| {
+                    let summary = if model.play_changes.is_empty() {
+                        "No play changes"
+                    } else {
+                        model.play_changes
+                    };
+                    text(
+                        ui,
+                        "dot",
+                        icons::UNSAVED,
+                        ICON,
+                        if model.play_changes.is_empty() {
+                            p.text_dim
+                        } else {
+                            p.warning
+                        },
+                    );
+                    text(ui, "summary", summary, SMALL, p.text);
+                    ui.spacer("fill");
+                    let filter_btn = ui.container(
+                        "changed_only",
+                        Style {
+                            padding: [6.0, 2.0, 6.0, 2.0],
+                            radius: 3.0,
+                            background: Some(if model.play_changed_only {
+                                p.accent
+                            } else {
+                                p.field
+                            }),
+                            align_cross: Align::Center,
+                            ..Style::default()
+                        },
+                        |ui| {
+                            text(ui, "label", "Changed", SMALL, p.text);
+                        },
+                    );
+                    if ui.sense(filter_btn, false).clicked {
+                        out.toggle_play_changed_only = true;
+                    }
+                    let keep_btn = ui.container(
+                        "keep_list",
+                        Style {
+                            padding: [6.0, 2.0, 6.0, 2.0],
+                            radius: 3.0,
+                            background: Some(p.field),
+                            align_cross: Align::Center,
+                            ..Style::default()
+                        },
+                        |ui| {
+                            text(ui, "label", "Keep\u{2026}", SMALL, p.text);
+                        },
+                    );
+                    if ui.sense(keep_btn, false).clicked {
+                        out.open_keep_changes = true;
+                    }
+                },
+            );
+        }
         let tree = ui.scroll_column("tree", |ui| {
             let rows = tree_rows(
                 ui,
@@ -5497,6 +5658,7 @@ fn scene_dock(
             out.tree_toggle = rows.toggled;
             out.tree_eye = rows.eye;
             out.tree_script = rows.script;
+            out.tree_keep = rows.keep;
             out.rename = rows.rename;
         });
         ui.mark_region(tree);
