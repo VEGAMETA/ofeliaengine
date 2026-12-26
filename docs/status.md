@@ -1927,7 +1927,7 @@ Left in the core: recording on the job system.
   - **E14.3** Physics joints and constraints implemented for Jolt and Box2D, including scene bindings, save/load, inspector and viewport handles (#567, #568, #572, #573).
   - **E14.4** Lighting and GI authoring, probe controls, Player lighting API and per-viewport GPU diagnostics implemented (#574, #576).
   - **E14.5** Camera and post-processing *(#578, #579). Camera and global PostProcess overrides, exposure, bloom, grading, depth of field, color vision preview, camera pilot and alignment, focus picking and frame guides.*
-  - **E14.6** Video
+  - **E14.6** Video *(#581, #582, #583). Asynchronous loading, shared cache, decoder budget, VideoSource and Luau playback, Video Screen, drag-and-drop, inspector diagnostics, silent posters and file preview with scrubbing.*
   - **E14.7** [Localization table](dev-guide/localization.md#editing-in-the-editor) implemented with Fluent diagnostics, language creation and undo.
   - **E14.8** [Save inspector](dev-guide/saves.md#inspect-saves-without-loading-a-level) implemented with backups, field comparisons and an in-memory cloud test. Steamworks configuration remains game-specific.
   - **E14.9** [Multiplayer and network simulation](dev-guide/networking.md#9-multiplayer-preview) implemented with 2–4 isolated players, link presets, stepping, per-guest diagnostics and a project scenario hook. Uses headless simulation worlds.

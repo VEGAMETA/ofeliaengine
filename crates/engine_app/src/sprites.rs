@@ -537,6 +537,7 @@ impl Sprites {
         alpha: f32,
         view: Option<ViewRect>,
         lit: bool,
+        video_sprite: impl Fn(Entity) -> Option<(u32, [u32; 2])>,
     ) -> &Canvas {
         engine_profiler::zone!("app::Sprites::record");
         self.frame = self.frame.wrapping_add(1).max(1);
@@ -578,19 +579,37 @@ impl Sprites {
         let mut seq = 0u32;
         drawn.for_each_chunk_readonly(world, |(entities, sprites, globals)| {
             for ((&e, sprite), global) in entities.iter().zip(sprites).zip(globals) {
-                if sprite.hidden != 0 || sprite.image.is_none() {
+                if sprite.hidden != 0 {
                     continue;
                 }
                 let entry = Self::entry(entries, e);
-                if entry.image != sprite.image || entry.slot == u32::MAX {
-                    entry.image = sprite.image;
-                    entry.slot = assets.sprite_slot(sprite.image);
-                }
-                if lit && sprite.unlit == 0 {
-                    assets.request_sprite_normal(entry.slot);
-                }
-                let Some(image) = assets.sprite_frame(entry.slot, sprite.frame) else {
-                    continue;
+                let video = video_sprite(e);
+                let image = if let Some((tex_idx, [vw, vh])) = video {
+                    SpriteImage {
+                        index: tex_idx,
+                        normal_index: u32::MAX,
+                        size: Vec2::new(vw.max(1) as f32, vh.max(1) as f32),
+                        pixels_per_unit: 16.0,
+                        pivot: Vec2::splat(0.5),
+                        sampler: engine_rhi::SamplerKind::LinearClamp,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        border: [0.0; 4],
+                    }
+                } else {
+                    if sprite.image.is_none() {
+                        continue;
+                    }
+                    if entry.image != sprite.image || entry.slot == u32::MAX {
+                        entry.image = sprite.image;
+                        entry.slot = assets.sprite_slot(sprite.image);
+                    }
+                    if lit && sprite.unlit == 0 {
+                        assets.request_sprite_normal(entry.slot);
+                    }
+                    let Some(image) = assets.sprite_frame(entry.slot, sprite.frame) else {
+                        continue;
+                    };
+                    image
                 };
                 // Not placed by a tick yet (its world transform may not be propagated).
                 let Some(pose) = pose_at(entry, e, &global.0, tick, alpha) else {

@@ -578,6 +578,10 @@ pub struct Player {
     gi_rays: Option<RayScene>,
     /// The game's videos (ADR 0100).
     videos: Videos,
+    /// ECS `VideoSource` synchronization, private materials, Sprite & Fullscreen targets (E14.6b).
+    scene_videos: crate::video_ecs::SceneVideos,
+    /// Most recent frame number submitted (for deferred material retirement on `end_run` / load).
+    last_frame: u64,
     /// Sound (ADR 0105): the mixer, its device, the sources' voices; the videos' sound
     /// plays through it.
     sound: Sound,
@@ -1301,6 +1305,7 @@ impl Player {
 
         let bg_jobs = crate::loading::BackgroundJobs::default();
         let scene_lighting = SceneLighting::new(&mut runtime.world);
+        let scene_videos = crate::video_ecs::SceneVideos::new(&mut runtime.world);
         let mut player = Self {
             runtime,
             cameras,
@@ -1316,6 +1321,8 @@ impl Player {
             gi: None,
             gi_rays: None,
             videos: Videos::new(),
+            scene_videos,
+            last_frame: 0,
             sound,
             net,
             text,
@@ -1837,6 +1844,12 @@ impl Player {
     pub fn end_run(&mut self) {
         // A stage stopped halfway ends first (ADR 0119).
         self.end_script_stop();
+        self.scene_videos.clear_live(
+            &mut self.runtime,
+            &mut self.videos,
+            &mut self.scene,
+            self.last_frame,
+        );
         self.videos.close_all();
         self.sound.stop_all();
         if let Some(input) = self.runtime.world.resource_mut::<engine_input::Input>() {
@@ -1866,6 +1879,7 @@ impl Player {
     /// again ([`crate::Assets::reload`]): after the file was written anew.
     pub fn reload_asset(&mut self, file: engine_scene::AssetId) {
         self.assets.reload(&mut self.runtime.world, file);
+        self.videos.invalidate_asset(file);
     }
 
     /// Asset file `file` at `path` (under the project) was written anew, as a watcher of
@@ -1874,6 +1888,12 @@ impl Player {
     /// the glTF files that use it again.
     pub fn asset_changed(&mut self, file: engine_scene::AssetId, path: &str) {
         self.assets.changed(&mut self.runtime.world, file, path);
+        if Path::new(path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
+        {
+            self.videos.invalidate_asset(file);
+        }
         // The mixer's layout written anew: the mixer follows it, what plays goes on.
         if Path::new(path) == self.settings.audio.layout {
             self.reload_mixer_layout();
@@ -2603,6 +2623,74 @@ impl Player {
             environment: &mut self.environment,
             videos: &mut self.videos,
         }
+    }
+
+    /// Opens a `.webm` video asset asynchronously by [`engine_scene::AssetRef`] (E14.6a),
+    /// resolving its project path through [`Self::assets`] and sharing prepared data/indices
+    /// across players.
+    ///
+    /// Returns `None` if `asset` is empty or has no known path in [`Self::assets`].
+    pub fn open_video_asset(
+        &mut self,
+        asset: engine_scene::AssetRef,
+        desc: engine_video::player::VideoDesc,
+    ) -> Option<crate::VideoId> {
+        if asset.is_none() {
+            return None;
+        }
+        let rel = self.assets.paths().get(asset)?;
+        let rel_path = rel.split('#').next().unwrap_or(rel);
+        let full_path = self.assets.root().join(rel_path);
+        let rev = self.videos.asset_revision(asset.file);
+        Some(self.videos.open_asset(asset.file, full_path, rev, desc))
+    }
+
+    /// Invalidates a cached video asset on hot reload, bumping its generation so stale
+    /// cached data and in-flight preparations are discarded (E14.6a).
+    pub fn invalidate_video_asset(&mut self, id: engine_scene::AssetId) -> u64 {
+        self.videos.invalidate_asset(id)
+    }
+
+    /// Read-only access to the player's video manager (cache stats, decoder status, etc.).
+    pub fn videos(&self) -> &Videos {
+        &self.videos
+    }
+
+    /// Mutable access to the player's video manager.
+    pub fn videos_mut(&mut self) -> &mut Videos {
+        &mut self.videos
+    }
+
+    /// Live playback/load status of a [`crate::VideoSource`] entity (E14.6b).
+    pub fn video_status(&self, entity: Entity) -> crate::VideoStatus {
+        self.scene_videos.status_of(&self.runtime.world, entity)
+    }
+
+    /// Detailed read-only diagnostics for a [`crate::VideoSource`] entity (status, active
+    /// GPU/CPU decoder, fallback reason, time, duration, size, audio track; E14.6c).
+    pub fn video_diagnostics(&self, entity: Entity) -> crate::VideoDiagnostics<'_> {
+        self.scene_videos
+            .diagnostics_of(&self.runtime.world, entity)
+    }
+
+    /// Number of poster frames currently held in the shared Edit-mode poster cache (E14.6c).
+    pub fn poster_cache_entries(&self) -> usize {
+        self.scene_videos.poster_cache_entries()
+    }
+
+    /// Sets the byte budget of the shared Edit-mode poster-frame cache (E14.6c).
+    pub fn set_poster_cache_budget(&mut self, max_bytes: usize) {
+        self.scene_videos.set_poster_cache_budget(
+            max_bytes,
+            &mut self.textures,
+            &self.bindless,
+            self.last_frame,
+        );
+    }
+
+    /// Runtime [`crate::VideoId`] managed for a [`crate::VideoSource`] entity, if any.
+    pub fn video_id(&self, entity: Entity) -> Option<crate::VideoId> {
+        self.scene_videos.video_id_of(entity)
     }
 
     /// What the pack's scene holds.
@@ -4289,7 +4377,23 @@ impl Player {
             self.simulating,
         );
         report.sound = us(t);
-        // Videos: their clocks, decoding ahead, the pictures due (ADR 0100).
+        // Videos: ECS VideoSource sync, clocks, decoding ahead, pictures due, private materials (ADR 0100, E14.6b).
+        self.last_frame = frame.number;
+        self.scene_videos.sync_before_update(
+            &mut self.runtime,
+            &self.assets,
+            &mut self.videos,
+            &self.sound,
+            &self.device,
+            &mut self.allocator,
+            &mut self.textures,
+            &self.bindless,
+            &mut self.materials,
+            &mut self.scene,
+            frame.number,
+            self.frames.in_flight(),
+            self.simulating,
+        );
         self.videos.update(
             &self.device,
             &mut self.allocator,
@@ -4300,6 +4404,15 @@ impl Player {
             self.frames.in_flight(),
             elapsed,
             &mut self.sound,
+        );
+        self.scene_videos.sync_after_update(
+            &mut self.runtime,
+            &self.videos,
+            &self.textures,
+            &mut self.materials,
+            &mut self.scene,
+            frame.number,
+            self.simulating,
         );
         marker(
             &mut self.latency,
@@ -4409,6 +4522,11 @@ impl Player {
                 unsafe { view.destroy(&mut self.allocator, &self.bindless) };
             }
         }
+        // Ensure the UI renderer exists before borrowing `self.view` when a fullscreen video
+        // will draw after post-processing and before game UI (ADR 0100, E14.6b).
+        if self.scene_videos.has_fullscreen() && self.ui.is_none() {
+            let _ = self.ui_mut()?;
+        }
         let view = self
             .view
             .get_or_insert_with(|| View::new(&self.device, needed.next_power_of_two()));
@@ -4496,22 +4614,52 @@ impl Player {
         }
         report.compose = us(t);
         let lod_bias = self.materials.texture_lod_bias();
-        // The UI layer's canvases, in an array (no allocation).
+        // Fullscreen video quad (after post-processing, before game UI; ADR 0100, E14.6b).
+        let fs_rect = match if view_image.is_some() {
+            None
+        } else {
+            view_rect
+        } {
+            Some(r) => [
+                r.offset.x as f32,
+                r.offset.y as f32,
+                r.extent.width as f32,
+                r.extent.height as f32,
+            ],
+            None => [
+                0.0,
+                0.0,
+                view_extent.width as f32,
+                view_extent.height as f32,
+            ],
+        };
+        let has_fs = self.scene_videos.prepare_fullscreen(fs_rect);
+        let fullscreen_video = has_fs.then(|| self.scene_videos.fullscreen_canvas());
+        // The UI layer's canvases, in an array (no allocation), with fullscreen video first.
         let ui_canvases = self.ui.as_ref().and_then(|ui| {
-            let (canvas, placement) = ui.canvases.first()?;
             let mut layer = [UiCanvas {
-                canvas,
-                placement: *placement,
-            }; MAX_UI_CANVASES];
+                canvas: fullscreen_video.or_else(|| ui.canvases.first().map(|(c, _)| c))?,
+                placement: engine_frame::Placement::Screen,
+            }; MAX_UI_CANVASES + 1];
             let mut count = 0;
-            for (slot, (canvas, placement)) in layer.iter_mut().zip(&ui.canvases) {
-                *slot = UiCanvas {
+            if let Some(video_canvas) = fullscreen_video {
+                layer[0] = UiCanvas {
+                    canvas: video_canvas,
+                    placement: engine_frame::Placement::Screen,
+                };
+                count = 1;
+            }
+            for (canvas, placement) in &ui.canvases {
+                if count >= layer.len() {
+                    break;
+                }
+                layer[count] = UiCanvas {
                     canvas,
                     placement: *placement,
                 };
                 count += 1;
             }
-            Some((layer, count))
+            (count > 0).then_some((layer, count))
         });
         let layer: &[UiCanvas<'_>] = match &ui_canvases {
             Some((layer, count)) => &layer[..*count],
@@ -4782,6 +4930,7 @@ impl Player {
                         alpha,
                         crate::sprites::ViewRect::of(&camera, prepared.render),
                         lit,
+                        |e| self.scene_videos.sprite_video(e),
                     );
                     report.sprites = us(t);
                     self.renderer
@@ -5478,6 +5627,8 @@ impl Drop for Player {
             self.ring.destroy(&mut self.allocator);
             self.geometry.destroy(&mut self.allocator);
             self.materials.destroy(&mut self.allocator);
+            self.scene_videos
+                .clear_posters(&mut self.textures, &self.bindless, self.last_frame);
             self.textures.destroy(&mut self.allocator, &self.bindless);
             if let Some(offscreen) = &mut self.offscreen
                 && let Some(memory) = offscreen.memory.take()
@@ -5694,6 +5845,9 @@ impl Player {
         if let Some(scripts) = self.scripts.as_deref_mut() {
             scripts.before_save(&mut self.runtime.world);
         }
+        // Flush live video playback clocks into `VideoSource.position` before capture (E14.6b).
+        self.scene_videos
+            .before_save(&mut self.runtime.world, &self.videos);
         let world = &self.runtime.world;
         let options = engine_save::CaptureOptions {
             level: Some(&self.saves.level_ids),
@@ -5780,6 +5934,14 @@ impl Player {
         cameras.for_each(world, |camera| camera.cut());
         // Every sound starts again where the save had it (ADR 0105).
         self.sound.after_load(world);
+        // Every video resets its runtime binding and resumes at `position` (or 0 if restart_on_load).
+        self.scene_videos.after_load(
+            &mut self.runtime,
+            &mut self.videos,
+            &mut self.scene,
+            self.last_frame,
+        );
+        let world = &mut self.runtime.world;
         // Asynchronous navigation tickets from before the save load are invalidated (MT-5).
         if let Some(queue) = world.resource_mut::<engine_nav::NavPathQueue>() {
             queue.reset_for_world_restore();

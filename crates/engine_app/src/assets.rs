@@ -140,6 +140,17 @@ engine_ecs::component!(Split);
 struct ModelPart(u32);
 engine_ecs::component!(ModelPart);
 
+/// Resolves the entity carrying the `MeshRenderer` for material slot `slot` of `entity`
+/// (`0` is `entity` itself; `k >= 1` is its derived [`ModelPart`] child for primitive `k`).
+pub(crate) fn model_part_entity(world: &World, entity: Entity, slot: u32) -> Option<Entity> {
+    if slot == 0 {
+        return world.contains(entity).then_some(entity);
+    }
+    world
+        .children(entity)
+        .find(|&child| world.get::<ModelPart>(child).is_some_and(|p| p.0 == slot))
+}
+
 /// The engine's built-in assets: one library of parts, written as `builtin#<part>`.
 pub mod builtin {
     use engine_scene::{AssetId, AssetRef};

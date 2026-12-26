@@ -657,6 +657,28 @@ pub struct SoundPanel<'a> {
     pub silence: [f32; 2],
 }
 
+/// The inspector's video file preview (ADR 0100, E14.6c): live video texture, scrub bar,
+/// Play/Pause + Loop buttons, and time display under its section's header.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoPanel<'a> {
+    /// The section it shows under.
+    pub section: usize,
+    /// Live GPU video texture (`UiImage`), or `None` while loading / on failure.
+    pub image: Option<UiImage>,
+    /// Aspect ratio (`width / height`) for sizing the preview box.
+    pub aspect: f32,
+    /// Note shown when `image` is `None` (loading or error message).
+    pub note: &'a str,
+    /// Actively playing.
+    pub playing: bool,
+    /// Normalized playhead `[0, 1]`, when duration is known.
+    pub playhead: Option<f32>,
+    /// Looping toggle state.
+    pub looping: bool,
+    /// Time readout: `"0:01.20 / 0:03.20"`.
+    pub time: &'a str,
+}
+
 /// The inspector's material preview (E10-4d): the material shown, drawn by the engine on a
 /// sphere or on the selected object's mesh, under its section's header; a drag on it turns
 /// what it shows.
@@ -987,6 +1009,8 @@ pub enum FileKind {
     Mesh,
     /// Sound.
     Audio,
+    /// Video (`.webm`).
+    Video,
     /// Anything else.
     Other,
 }
@@ -1290,6 +1314,8 @@ pub struct ShellModel<'a> {
     pub movable: [usize; 2],
     /// A sound file's waveform and its controls, under one of them (E11-3c).
     pub sound: Option<SoundPanel<'a>>,
+    /// A video file's live preview and scrub controls, under its section (E14.6c).
+    pub video: Option<VideoPanel<'a>>,
     /// The shown material's preview, under its section's header (E10-4d).
     pub material_preview: Option<MaterialPanel<'a>>,
     /// The inspected blend's clips on a line or a plane, under its section's header (ADR
@@ -1488,6 +1514,12 @@ pub struct ShellResponse {
     pub sound_loop: bool,
     /// Its waveform was pressed, dragged along or let go.
     pub sound_wave: Option<WaveUse>,
+    /// The inspector's video preview (E14.6c): Play/Pause was clicked.
+    pub video_play: bool,
+    /// The video preview's loop button was toggled.
+    pub video_loop: bool,
+    /// The video preview's scrub bar was pressed, dragged along, or released.
+    pub video_scrub: Option<WaveUse>,
     /// The material preview was pressed, dragged or let go (E10-4d): it turns.
     pub material_turn: Option<WaveUse>,
     /// The blend panel (ADR 0124's E12-5d-2a): a clip's dot pressed, dragged or let go (its
@@ -4516,6 +4548,114 @@ fn clips_panel(ui: &mut Ui, panel: &ClipsPanel<'_>, p: &Palette, out: &mut Shell
     out.clips_hovered = ui.in_region(clips);
 }
 
+fn video_panel(ui: &mut Ui, panel: &VideoPanel<'_>, p: &Palette, out: &mut ShellResponse) {
+    let aspect = panel.aspect.clamp(0.4, 2.5);
+    let height = (SOUND_WIDTH / aspect).clamp(96.0, 220.0).round();
+    ui.column(
+        "video",
+        Style {
+            size: [Size::Grow(1.0), Size::Fit],
+            padding: [SOUND_PAD, 6.0, SOUND_PAD, 4.0],
+            gap: 6.0,
+            ..Style::default()
+        },
+        |ui| {
+            ui.container(
+                "frame",
+                Style {
+                    size: [Size::Fixed(SOUND_WIDTH), Size::Fixed(height)],
+                    radius: 3.0,
+                    clip: true,
+                    background: Some([0.04, 0.04, 0.05, 1.0]),
+                    image: panel.image,
+                    align_main: Align::Center,
+                    align_cross: Align::Center,
+                    ..Style::default()
+                },
+                |ui| {
+                    if panel.image.is_none() {
+                        text(ui, "note", panel.note, SMALL, p.text_dim);
+                    }
+                },
+            );
+            // Scrub bar: click or drag to coalesce seeks to the latest position.
+            let scrub_h = 14.0;
+            let scrub_id = ui.container(
+                "scrub",
+                Style {
+                    size: [Size::Fixed(SOUND_WIDTH), Size::Fixed(scrub_h)],
+                    radius: 3.0,
+                    clip: true,
+                    background: Some(p.field),
+                    ..Style::default()
+                },
+                |ui| {
+                    if let Some(at) = panel.playhead {
+                        let frac = at.clamp(0.0, 1.0);
+                        let fill_w = (frac * SOUND_WIDTH).round();
+                        if fill_w >= 1.0 {
+                            ui.container(
+                                "fill",
+                                Style {
+                                    size: [Size::Fixed(fill_w), Size::Fixed(scrub_h)],
+                                    background: Some([p.accent[0], p.accent[1], p.accent[2], 0.35]),
+                                    placed: Some([0.0, 0.0]),
+                                    ..Style::default()
+                                },
+                                |_| {},
+                            );
+                        }
+                        let x = (fill_w - 2.0).clamp(0.0, SOUND_WIDTH - 4.0);
+                        ui.container(
+                            "head",
+                            Style {
+                                size: [Size::Fixed(4.0), Size::Fixed(scrub_h)],
+                                background: Some(p.accent),
+                                placed: Some([x, 0.0]),
+                                ..Style::default()
+                            },
+                            |_| {},
+                        );
+                    }
+                },
+            );
+            let used = ui.sense(scrub_id, false);
+            if used.pressed || used.active || used.released {
+                out.video_scrub = Some(WaveUse {
+                    node: scrub_id,
+                    pressed: used.pressed,
+                    held: used.active,
+                    released: used.released,
+                });
+            }
+            ui.row(
+                "controls",
+                Style {
+                    size: [Size::Grow(1.0), Size::Fixed(24.0)],
+                    gap: 4.0,
+                    align_cross: Align::Center,
+                    ..Style::default()
+                },
+                |ui| {
+                    let glyph = if panel.playing {
+                        icons::PAUSE
+                    } else {
+                        icons::PLAY
+                    };
+                    if panel_button(ui, "play", glyph, false, p) {
+                        out.video_play = true;
+                    }
+                    if panel_button(ui, "loop", icons::REPEAT, panel.looping, p) {
+                        out.video_loop = true;
+                    }
+                    ui.spacer("fill");
+                    text(ui, "time", panel.time, SMALL, p.text_dim);
+                },
+            );
+        },
+    );
+}
+
 fn sound_panel(ui: &mut Ui, panel: &SoundPanel<'_>, p: &Palette, out: &mut ShellResponse) {
     let bands = f32::from(panel.channels.clamp(1, 2));
     let height = SOUND_BAND * bands;
@@ -4803,6 +4943,7 @@ fn file_icon(kind: FileKind, p: &Palette) -> (&'static str, Color) {
         FileKind::Texture => (icons::TEXTURE, srgb(110, 190, 130)),
         FileKind::Mesh => (icons::MESH, srgb(222, 140, 90)),
         FileKind::Audio => (icons::AUDIO, srgb(180, 130, 220)),
+        FileKind::Video => (icons::VIDEO, srgb(225, 145, 95)),
         FileKind::Other => (icons::FILE, p.text_dim),
     }
 }
@@ -5912,6 +6053,10 @@ fn inspector_dock(
                     // A sound file's waveform and controls under its section's header.
                     if let Some(panel) = model.sound.filter(|panel| panel.section == s) {
                         sound_panel(ui, &panel, p, out);
+                    }
+                    // A video file's live preview and scrub controls under its section's header.
+                    if let Some(panel) = model.video.filter(|panel| panel.section == s) {
+                        video_panel(ui, &panel, p, out);
                     }
                     // The material's preview under its section's header (E10-4d).
                     if let Some(panel) = model.material_preview.filter(|panel| panel.section == s) {

@@ -1,28 +1,50 @@
-//! Videos in the player (ADR 0100): the game opens them from its bytes (an AV1 WebM file),
-//! controls them by id, and shows them in materials ([`Videos::show_in`]) or the UI (a
-//! sprite of [`Videos::texture_index`]). The player plays them every frame: decoding
-//! ahead, the clock (the sound's while it plays), and the conversion of each new picture
-//! into the video's texture, declared before every pass that may sample it.
+//! Videos in the player (ADR 0100, E14.6a): opens AV1 WebM clips from raw bytes or
+//! asynchronously by [`AssetId`] / file path, caches shared immutable [`PreparedVideo`]
+//! data and frame indices under a bounded memory budget, enforces a shared CPU decoding
+//! thread budget (MT-2 / MT-10), controls playback by [`VideoId`], and displays frames in
+//! materials ([`Videos::show_in`]) or the UI (a sprite of [`Videos::texture_index`]).
 //!
-//! Everything the game calls takes effect at the next frame, so it can be called from any
-//! hook ([`crate::Setup`], [`crate::FrameParts`]). The sound plays through the player's
-//! mixer (ADR 0105), its device opened with the first video that has sound.
+//! Preparation (reading file bytes, building the WebM frame index, and parsing the AV1
+//! sequence header) runs on a lazily spawned background worker thread so the render thread
+//! only creates GPU resources when ready. Everything the game calls takes effect at the
+//! next frame, so it can be called from any hook ([`crate::Setup`], [`crate::FrameParts`]).
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 
-use engine_audio::Audio;
+use engine_audio::{Audio, BusId};
 use engine_render::graph::FrameGraph;
 use engine_render::material::{MaterialDesc, MaterialId, MaterialTable, TextureRef};
 use engine_render::texture_pool::{TextureId, TexturePool};
 use engine_rhi::{Allocator, Bindless, Device};
+use engine_scene::AssetId;
 use engine_video::convert::Converter;
-use engine_video::player::{Tick, VideoDesc, VideoEvent, VideoPlayer};
+use engine_video::player::{
+    PreparedVideo, Tick, VideoDecoderKind, VideoDesc, VideoEvent, VideoPlayer,
+};
 
 /// Events kept for a video the game does not read ([`Videos::events`]).
 const EVENTS_KEPT: usize = 32;
 
-/// A video the game opened ([`Videos::open`]). Ids of closed videos are stale.
+/// Default memory budget for cached prepared video clips (256 MiB).
+pub const DEFAULT_VIDEO_CACHE_BYTES: usize = 256 << 20;
+
+/// High-level load state of a [`VideoId`] slot (E14.6a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoLoadStatus {
+    /// Background preparation or initial GPU open is in progress.
+    Loading,
+    /// Open on the GPU (ready, playing, paused, or ended).
+    Open,
+    /// File read, WebM/AV1 parsing, or decoder initialization failed.
+    Failed,
+}
+
+/// A video the game opened ([`Videos::open`], [`Videos::open_asset`]). Ids of closed
+/// videos are stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VideoId {
     index: u32,
@@ -38,10 +60,211 @@ pub enum MaterialSlot {
     Emissive,
 }
 
+struct PrepJob {
+    video_id: VideoId,
+    token: u64,
+    asset: AssetId,
+    revision: u64,
+    path: PathBuf,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct PrepResult {
+    video_id: VideoId,
+    token: u64,
+    asset: AssetId,
+    revision: u64,
+    result: Result<Arc<PreparedVideo>, String>,
+}
+
+/// Lazily spawned background worker that reads `.webm` files and runs
+/// [`PreparedVideo::prepare`] off the render thread (ADR 0100, E14.6a).
+struct PrepWorker {
+    tx: Option<mpsc::Sender<PrepJob>>,
+    rx: mpsc::Receiver<PrepResult>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PrepWorker {
+    fn start() -> Result<Self, String> {
+        let (job_tx, job_rx) = mpsc::channel::<PrepJob>();
+        let (res_tx, res_rx) = mpsc::channel::<PrepResult>();
+        let thread = std::thread::Builder::new()
+            .name(String::from("video-prep"))
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    if job.cancelled.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let result = std::fs::read(&job.path)
+                        .map_err(|e| format!("{}: {e}", job.path.display()))
+                        .and_then(|bytes| {
+                            if job.cancelled.load(Ordering::Relaxed) {
+                                return Err(String::from("cancelled"));
+                            }
+                            let data: Arc<[u8]> = bytes.into();
+                            PreparedVideo::prepare(data)
+                                .map(Arc::new)
+                                .map_err(|e| e.to_string())
+                        });
+                    if job.cancelled.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let _ = res_tx.send(PrepResult {
+                        video_id: job.video_id,
+                        token: job.token,
+                        asset: job.asset,
+                        revision: job.revision,
+                        result,
+                    });
+                }
+            })
+            .map_err(|e| format!("video preparation thread failed to start: {e}"))?;
+        Ok(Self {
+            tx: Some(job_tx),
+            rx: res_rx,
+            thread: Some(thread),
+        })
+    }
+
+    fn submit(&self, job: PrepJob) -> Result<(), String> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| String::from("video preparation worker stopped"))?
+            .send(job)
+            .map_err(|_| String::from("video preparation worker stopped"))
+    }
+}
+
+impl Drop for PrepWorker {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct CachedClip {
+    revision: u64,
+    prepared: Arc<PreparedVideo>,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of immutable [`PreparedVideo`] clips shared across playback instances,
+/// with hot-reload generation tracking (E14.6a).
+struct VideoCache {
+    entries: HashMap<AssetId, CachedClip>,
+    /// Minimum accepted revision per asset (bumped by [`Videos::invalidate_asset`]).
+    min_revision: HashMap<AssetId, u64>,
+    max_bytes: usize,
+    total_bytes: usize,
+}
+
+impl VideoCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            min_revision: HashMap::new(),
+            max_bytes,
+            total_bytes: 0,
+        }
+    }
+
+    fn current_revision(&self, asset: AssetId) -> u64 {
+        self.min_revision.get(&asset).copied().unwrap_or(0)
+    }
+
+    fn invalidate(&mut self, asset: AssetId) -> u64 {
+        let next = self
+            .min_revision
+            .entry(asset)
+            .and_modify(|r| *r = r.saturating_add(1))
+            .or_insert(1);
+        let rev = *next;
+        if let Some(old) = self.entries.remove(&asset) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        rev
+    }
+
+    fn get(&mut self, asset: AssetId, min_rev: u64, frame: u64) -> Option<Arc<PreparedVideo>> {
+        let required = min_rev.max(self.current_revision(asset));
+        let entry = self.entries.get_mut(&asset)?;
+        if entry.revision < required {
+            return None;
+        }
+        entry.last_used = frame;
+        Some(Arc::clone(&entry.prepared))
+    }
+
+    fn insert(&mut self, asset: AssetId, revision: u64, prepared: Arc<PreparedVideo>, frame: u64) {
+        if asset.is_none() || revision < self.current_revision(asset) {
+            return;
+        }
+        let bytes = prepared.byte_len();
+        if let Some(old) = self.entries.remove(&asset) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        // Single clip larger than the cache budget still plays via its own Arc, but is not
+        // retained in the cache once closed.
+        if bytes > self.max_bytes {
+            return;
+        }
+        self.evict_for(bytes, Some(asset));
+        if self.total_bytes + bytes <= self.max_bytes {
+            self.total_bytes += bytes;
+            self.entries.insert(
+                asset,
+                CachedClip {
+                    revision,
+                    prepared,
+                    bytes,
+                    last_used: frame,
+                },
+            );
+        }
+    }
+
+    fn set_budget(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        self.evict_for(0, None);
+    }
+
+    fn evict_for(&mut self, incoming: usize, keep: Option<AssetId>) {
+        while self.total_bytes.saturating_add(incoming) > self.max_bytes {
+            // Evict only clips with no active players referencing them (strong_count == 1).
+            let victim = self
+                .entries
+                .iter()
+                .filter(|&(&id, clip)| Some(id) != keep && Arc::strong_count(&clip.prepared) == 1)
+                .min_by_key(|(_, clip)| clip.last_used)
+                .map(|(&id, _)| id);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
 /// What a video is.
 enum State {
-    /// Opened at the next frame.
+    /// Raw bytes supplied directly via [`Videos::open`]; prepared & opened on next frame.
     Pending(Arc<[u8]>, VideoDesc),
+    /// Background worker is reading the file & preparing its [`PreparedVideo`].
+    Loading {
+        token: u64,
+        revision: u64,
+        desc: VideoDesc,
+        cancelled: Arc<AtomicBool>,
+    },
+    /// [`PreparedVideo`] is ready on the CPU; GPU resources open on the next frame.
+    Prepared(Arc<PreparedVideo>, VideoDesc),
+    /// Open on the GPU and ready for playback.
     Open(Box<VideoPlayer>),
     /// It could not open or play on.
     Failed(String),
@@ -54,6 +277,9 @@ struct Controls {
     seek: Option<f64>,
     looping: Option<bool>,
     speed: Option<f64>,
+    gain: Option<f32>,
+    bus: Option<BusId>,
+    sound: Option<bool>,
 }
 
 /// A material showing a video, and what it was before.
@@ -65,6 +291,8 @@ struct Binding {
 struct Entry {
     state: State,
     controls: Controls,
+    /// Shared prepared clip metadata (kept alive while open so the cache tracks live usage).
+    prepared: Option<Arc<PreparedVideo>>,
     /// The pool's texture naming the video's (external), once open.
     texture: Option<TextureId>,
     /// Materials to show it in, not bound yet.
@@ -81,7 +309,6 @@ struct Slot {
 }
 
 /// The game's videos (see the module).
-#[derive(Default)]
 pub struct Videos {
     slots: Vec<Slot>,
     free: Vec<u32>,
@@ -91,6 +318,19 @@ pub struct Videos {
     retired: Vec<(Box<VideoPlayer>, u64)>,
     /// Why the player has no sound, if it has none.
     sound_error: Option<String>,
+    /// Background preparation worker (lazily started on first [`Self::open_asset`]).
+    prep_worker: Option<PrepWorker>,
+    next_token: u64,
+    cache: VideoCache,
+    /// Shared CPU thread budget across concurrent software (`rav1d`) decoders (MT-2 / MT-10).
+    sw_thread_budget: u32,
+    last_frame: u64,
+}
+
+impl Default for Videos {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl core::fmt::Debug for Videos {
@@ -100,29 +340,99 @@ impl core::fmt::Debug for Videos {
                 "open",
                 &self.slots.iter().filter(|s| s.entry.is_some()).count(),
             )
+            .field("cache_entries", &self.cache.entries.len())
+            .field("cache_bytes", &self.cache.total_bytes)
+            .field("sw_thread_budget", &self.sw_thread_budget)
             .finish_non_exhaustive()
     }
 }
 
 impl Videos {
-    /// No videos yet.
+    /// No videos yet, with default cache budget ([`DEFAULT_VIDEO_CACHE_BYTES`]) and shared
+    /// CPU decoding thread budget aligned with MT-10 (`clamp(P / 2, 1, 4)`).
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            converter: None,
+            retired: Vec::new(),
+            sound_error: None,
+            prep_worker: None,
+            next_token: 1,
+            cache: VideoCache::new(DEFAULT_VIDEO_CACHE_BYTES),
+            sw_thread_budget: (crate::loading::default_background_workers() as u32).max(1),
+            last_frame: 0,
+        }
     }
 
-    /// Opens the WebM file `data` at the next frame and plays it as `desc` says (decoded
-    /// on the GPU when the player asked for its decode queue,
-    /// `PlayerSettings::video_decode`).
-    pub fn open(&mut self, data: Arc<[u8]>, desc: VideoDesc) -> VideoId {
-        let entry = Entry {
-            state: State::Pending(data, desc),
-            controls: Controls::default(),
-            texture: None,
-            wanted: Vec::new(),
-            bindings: Vec::new(),
-            events: VecDeque::with_capacity(EVENTS_KEPT),
-            closing: false,
-        };
+    /// Sets the maximum memory footprint in bytes for cached [`PreparedVideo`] clips.
+    /// Evicts unreferenced LRU entries immediately if the cache exceeds `max_bytes`.
+    pub fn set_cache_budget(&mut self, max_bytes: usize) {
+        self.cache.set_budget(max_bytes);
+    }
+
+    /// Current cached prepared clip bytes.
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.total_bytes
+    }
+
+    /// Number of clips currently held in the prepared clip cache.
+    pub fn cache_entries(&self) -> usize {
+        self.cache.entries.len()
+    }
+
+    /// Sets the shared CPU decoding thread budget across concurrent `rav1d` software
+    /// decoders (minimum 1).
+    pub fn set_software_thread_budget(&mut self, threads: u32) {
+        self.sw_thread_budget = threads.max(1);
+    }
+
+    /// Configured shared CPU decoding thread budget across concurrent `rav1d` decoders.
+    pub fn software_thread_budget(&self) -> u32 {
+        self.sw_thread_budget
+    }
+
+    /// Number of currently open players using software (`rav1d`) decoding.
+    pub fn active_software_decoders(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|s| s.entry.as_ref())
+            .filter(|e| {
+                matches!(
+                    &e.state,
+                    State::Open(p) if p.decoder_kind() == VideoDecoderKind::Software
+                )
+            })
+            .count()
+    }
+
+    /// Total `rav1d` worker threads allocated across all currently open software decoders.
+    pub fn total_software_threads(&self) -> u32 {
+        self.slots
+            .iter()
+            .filter_map(|s| s.entry.as_ref())
+            .filter_map(|e| match &e.state {
+                State::Open(p) if p.decoder_kind() == VideoDecoderKind::Software => {
+                    Some(p.software_threads())
+                }
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Invalidates a cached video asset (for hot reload): bumps its accepted generation,
+    /// evicts the cached [`PreparedVideo`], and causes any stale in-flight preparation for
+    /// older generations to be discarded.
+    pub fn invalidate_asset(&mut self, asset: AssetId) -> u64 {
+        self.cache.invalidate(asset)
+    }
+
+    /// Current hot-reload revision for `asset`.
+    pub fn asset_revision(&self, asset: AssetId) -> u64 {
+        self.cache.current_revision(asset)
+    }
+
+    fn alloc_slot(&mut self, entry: Entry) -> VideoId {
         let index = match self.free.pop() {
             Some(index) => index,
             None => {
@@ -141,9 +451,120 @@ impl Videos {
         }
     }
 
-    /// Closes a video at the next frame: its materials show what they did before.
+    /// Opens the WebM file `data` at the next frame and plays it as `desc` says (decoded
+    /// on the GPU when the player asked for its decode queue,
+    /// `PlayerSettings::video_decode`).
+    pub fn open(&mut self, data: Arc<[u8]>, desc: VideoDesc) -> VideoId {
+        self.alloc_slot(Entry {
+            state: State::Pending(data, desc),
+            controls: Controls::default(),
+            prepared: None,
+            texture: None,
+            wanted: Vec::new(),
+            bindings: Vec::new(),
+            events: VecDeque::with_capacity(EVENTS_KEPT),
+            closing: false,
+        })
+    }
+
+    /// Opens an already-prepared [`PreparedVideo`] on the next frame without re-reading or
+    /// re-indexing the file, sharing its immutable bytes and frame index across players.
+    pub fn open_prepared(&mut self, prepared: Arc<PreparedVideo>, desc: VideoDesc) -> VideoId {
+        self.alloc_slot(Entry {
+            state: State::Prepared(Arc::clone(&prepared), desc),
+            controls: Controls::default(),
+            prepared: Some(prepared),
+            texture: None,
+            wanted: Vec::new(),
+            bindings: Vec::new(),
+            events: VecDeque::with_capacity(EVENTS_KEPT),
+            closing: false,
+        })
+    }
+
+    /// Returns a cached [`PreparedVideo`] for `asset` at `revision` if already prepared
+    /// (zero disk I/O), bumping its LRU timestamp to `frame`.
+    pub(crate) fn cached_prepared(
+        &mut self,
+        asset: AssetId,
+        revision: u64,
+        frame: u64,
+    ) -> Option<Arc<PreparedVideo>> {
+        let effective_rev = revision.max(self.cache.current_revision(asset));
+        self.cache.get(asset, effective_rev, frame)
+    }
+
+    /// Opens a WebM file asynchronously by [`AssetId`] and disk `path` (E14.6a).
+    ///
+    /// - On cache hit (matching `asset` and at least `revision`), reuses the shared
+    ///   [`PreparedVideo`] immediately and creates only per-player GPU resources next frame.
+    /// - On cache miss, reads the file and builds its frame index on a background worker
+    ///   thread without blocking the render thread; controls issued while loading are queued.
+    pub fn open_asset(
+        &mut self,
+        asset: AssetId,
+        path: PathBuf,
+        revision: u64,
+        desc: VideoDesc,
+    ) -> VideoId {
+        let effective_rev = revision.max(self.cache.current_revision(asset));
+        if !asset.is_none()
+            && let Some(prepared) = self.cache.get(asset, effective_rev, self.last_frame)
+        {
+            return self.open_prepared(prepared, desc);
+        }
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let video_id = self.alloc_slot(Entry {
+            state: State::Loading {
+                token,
+                revision: effective_rev,
+                desc,
+                cancelled: Arc::clone(&cancelled),
+            },
+            controls: Controls::default(),
+            prepared: None,
+            texture: None,
+            wanted: Vec::new(),
+            bindings: Vec::new(),
+            events: VecDeque::with_capacity(EVENTS_KEPT),
+            closing: false,
+        });
+        if self.prep_worker.is_none() {
+            match PrepWorker::start() {
+                Ok(worker) => self.prep_worker = Some(worker),
+                Err(why) => {
+                    if let Some(entry) = self.entry_mut(video_id) {
+                        entry.state = State::Failed(why);
+                    }
+                    return video_id;
+                }
+            }
+        }
+        if let Some(worker) = &self.prep_worker
+            && let Err(why) = worker.submit(PrepJob {
+                video_id,
+                token,
+                asset,
+                revision: effective_rev,
+                path,
+                cancelled,
+            })
+            && let Some(entry) = self.entry_mut(video_id)
+        {
+            entry.state = State::Failed(why);
+        }
+        video_id
+    }
+
+    /// Closes a video at the next frame: cancels any in-flight background preparation and
+    /// restores bound materials.
     pub fn close(&mut self, id: VideoId) {
         if let Some(entry) = self.entry_mut(id) {
+            if let State::Loading { cancelled, .. } = &entry.state {
+                cancelled.store(true, Ordering::Relaxed);
+            }
             entry.closing = true;
         }
     }
@@ -152,6 +573,9 @@ impl Videos {
     pub(crate) fn close_all(&mut self) {
         for slot in &mut self.slots {
             if let Some(entry) = slot.entry.as_mut() {
+                if let State::Loading { cancelled, .. } = &entry.state {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
                 entry.closing = true;
             }
         }
@@ -186,6 +610,25 @@ impl Videos {
         self.control(id, |p| p.set_speed(speed), |c| c.speed = Some(speed));
     }
 
+    /// Sets linear audio gain without restarting decoding or resetting playback position (E14.6b).
+    pub fn set_gain(&mut self, id: VideoId, gain: f32) {
+        self.control(id, |p| p.set_gain(gain), |c| c.gain = Some(gain));
+    }
+
+    /// Routes video audio to `bus` without restarting decoding or resetting position (E14.6b).
+    pub fn set_bus(&mut self, id: VideoId, bus: BusId) {
+        self.control(id, |p| p.set_bus(bus), |c| c.bus = Some(bus));
+    }
+
+    /// Enables or disables video audio without restarting decoding or resetting position (E14.6b).
+    pub fn set_sound_enabled(&mut self, id: VideoId, enabled: bool) {
+        self.control(
+            id,
+            |p| p.set_sound_enabled(enabled),
+            |c| c.sound = Some(enabled),
+        );
+    }
+
     /// Shows the video in `material`'s `slot` (its texture replaced; the rest of the
     /// material stays). Until the first picture, the material shades with its factors
     /// alone; once the video closes, it is as it was.
@@ -193,6 +636,39 @@ impl Videos {
         if let Some(entry) = self.entry_mut(id) {
             entry.wanted.push((material, slot));
         }
+    }
+
+    /// Load status of `id` (`None` if closed/invalid).
+    pub fn status(&self, id: VideoId) -> Option<VideoLoadStatus> {
+        let entry = self.entry(id)?;
+        Some(match &entry.state {
+            State::Pending(..) | State::Loading { .. } | State::Prepared(..) => {
+                VideoLoadStatus::Loading
+            }
+            State::Open(_) => VideoLoadStatus::Open,
+            State::Failed(_) => VideoLoadStatus::Failed,
+        })
+    }
+
+    /// Active decoder backend (`Gpu` or `Software`) once open.
+    pub fn decoder_kind(&self, id: VideoId) -> Option<VideoDecoderKind> {
+        match &self.entry(id)?.state {
+            State::Open(player) => Some(player.decoder_kind()),
+            _ => None,
+        }
+    }
+
+    /// Fallback reason if software decoding is active, `None` while GPU decoding or before open.
+    pub fn fallback_reason(&self, id: VideoId) -> Option<&str> {
+        match &self.entry(id)?.state {
+            State::Open(player) => player.fallback_reason(),
+            _ => None,
+        }
+    }
+
+    /// Shared [`PreparedVideo`] metadata once prepared or open.
+    pub fn prepared(&self, id: VideoId) -> Option<&Arc<PreparedVideo>> {
+        self.entry(id)?.prepared.as_ref()
     }
 
     /// The texture pool's texture showing the video, once it is open: for materials of the
@@ -212,11 +688,12 @@ impl Videos {
         }
     }
 
-    /// The video's size in pixels, once open.
+    /// The video's size in pixels, once prepared or open.
     pub fn size(&self, id: VideoId) -> Option<[u32; 2]> {
-        match &self.entry(id)?.state {
+        let entry = self.entry(id)?;
+        match &entry.state {
             State::Open(player) => Some(player.texture().size()),
-            _ => None,
+            _ => entry.prepared.as_ref().map(|p| p.size()),
         }
     }
 
@@ -228,11 +705,12 @@ impl Videos {
         }
     }
 
-    /// Its length in seconds, once open.
+    /// Its length in seconds, once prepared or open.
     pub fn duration(&self, id: VideoId) -> Option<f64> {
-        match &self.entry(id)?.state {
+        let entry = self.entry(id)?;
+        match &entry.state {
             State::Open(player) => Some(player.duration()),
-            _ => None,
+            _ => entry.prepared.as_ref().map(|p| p.duration()),
         }
     }
 
@@ -290,14 +768,77 @@ impl Videos {
         if let Some(entry) = self.entry_mut(id) {
             match &mut entry.state {
                 State::Open(player) => open(player),
-                State::Pending(..) => pending(&mut entry.controls),
+                State::Pending(..) | State::Loading { .. } | State::Prepared(..) => {
+                    pending(&mut entry.controls);
+                }
                 State::Failed(_) => {}
             }
         }
     }
 
-    /// The frame's work before the frame graph is built (the player's): opens, closes,
-    /// binds materials, and advances every video by `dt` seconds of the frame.
+    /// Drains finished background preparation jobs without blocking.
+    fn poll_prepared(&mut self, frame: u64) {
+        let Some(worker) = &self.prep_worker else {
+            return;
+        };
+        while let Ok(done) = worker.rx.try_recv() {
+            // Reject stale hot-reload results before touching the cache or slot.
+            let min_rev = self.cache.current_revision(done.asset);
+            if done.revision < min_rev {
+                continue;
+            }
+            let Some(slot) = self.slots.get_mut(done.video_id.index as usize) else {
+                continue;
+            };
+            if slot.generation != done.video_id.generation {
+                continue;
+            }
+            let Some(entry) = slot.entry.as_mut() else {
+                continue;
+            };
+            if entry.closing {
+                continue;
+            }
+            let State::Loading {
+                token,
+                revision,
+                desc,
+                ..
+            } = &entry.state
+            else {
+                continue;
+            };
+            if *token != done.token || done.revision < *revision {
+                continue;
+            }
+            let desc = *desc;
+            match done.result {
+                Ok(prepared) => {
+                    self.cache
+                        .insert(done.asset, done.revision, Arc::clone(&prepared), frame);
+                    entry.prepared = Some(Arc::clone(&prepared));
+                    entry.state = State::Prepared(prepared, desc);
+                }
+                Err(why) => {
+                    entry.state = State::Failed(why);
+                }
+            }
+        }
+    }
+
+    /// Computes how many `rav1d` threads a newly opening player should receive under the
+    /// shared MT-10 CPU decode budget when `desc.threads == 0`.
+    fn choose_sw_threads(&self, requested: u32, remaining_opens: usize) -> u32 {
+        if requested > 0 {
+            return requested;
+        }
+        let used = self.total_software_threads();
+        let remaining_budget = self.sw_thread_budget.saturating_sub(used);
+        (remaining_budget / (remaining_opens.max(1) as u32)).max(1)
+    }
+
+    /// The frame's work before the frame graph is built (the player's): polls background
+    /// preparations, opens, closes, binds materials, and advances every video by `dt`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update(
         &mut self,
@@ -311,10 +852,12 @@ impl Videos {
         dt: f64,
         sound: &mut crate::sound::Sound,
     ) {
+        self.last_frame = frame;
         if self.slots.is_empty() && self.retired.is_empty() {
             return;
         }
         engine_profiler::zone!("app::Videos::update");
+        self.poll_prepared(frame);
         if self.sound_error.as_deref() != sound.error() {
             self.sound_error = sound.error().map(str::to_owned);
         }
@@ -329,9 +872,15 @@ impl Videos {
                 i += 1;
             }
         }
+        let mut remaining_opens = self
+            .slots
+            .iter()
+            .filter_map(|s| s.entry.as_ref())
+            .filter(|e| !e.closing && matches!(e.state, State::Pending(..) | State::Prepared(..)))
+            .count();
         let latency = sound.latency();
         for index in 0..self.slots.len() {
-            let Some(entry) = self.slots[index].entry.as_mut() else {
+            let Some(entry) = self.slots[index].entry.as_ref() else {
                 continue;
             };
             if entry.closing {
@@ -346,26 +895,51 @@ impl Videos {
                 }
                 continue;
             }
-            if let State::Pending(data, desc) = &entry.state {
-                let (data, desc) = (data.clone(), *desc);
+            let opening = match &entry.state {
+                State::Pending(data, desc) => Some((None, Some(Arc::clone(data)), *desc)),
+                State::Prepared(prepared, desc) => Some((Some(Arc::clone(prepared)), None, *desc)),
+                _ => None,
+            };
+            if let Some((prepared_opt, raw_opt, desc)) = opening {
+                let threads = self.choose_sw_threads(desc.threads, remaining_opens);
+                remaining_opens = remaining_opens.saturating_sub(1);
                 if desc.sound {
-                    // Its sound starts once the device is open.
                     sound.want_output();
                 }
                 if self.converter.is_none() {
                     match Converter::new(device, bindless) {
                         Ok(converter) => self.converter = Some(converter),
                         Err(e) => {
-                            entry.state = State::Failed(e.to_string());
+                            if let Some(entry) = self.slots[index].entry.as_mut() {
+                                entry.state = State::Failed(e.to_string());
+                            }
                             continue;
                         }
                     }
                 }
+                let prepared = match (prepared_opt, raw_opt) {
+                    (Some(p), _) => Ok(p),
+                    (None, Some(data)) => PreparedVideo::prepare(data).map(Arc::new),
+                    (None, None) => unreachable!(),
+                };
+                let Some(entry) = self.slots[index].entry.as_mut() else {
+                    continue;
+                };
+                let prepared = match prepared {
+                    Ok(p) => p,
+                    Err(e) => {
+                        entry.state = State::Failed(e.to_string());
+                        continue;
+                    }
+                };
                 let desc = VideoDesc {
                     sound: desc.sound && sound.available(),
+                    threads,
                     ..desc
                 };
-                match VideoPlayer::open(device, allocator, bindless, data, &desc, in_flight) {
+                match VideoPlayer::open_prepared(
+                    device, allocator, bindless, &prepared, &desc, in_flight,
+                ) {
                     Ok(mut player) => {
                         let c = core::mem::take(&mut entry.controls);
                         if let Some(looping) = c.looping {
@@ -373,6 +947,15 @@ impl Videos {
                         }
                         if let Some(speed) = c.speed {
                             player.set_speed(speed);
+                        }
+                        if let Some(gain) = c.gain {
+                            player.set_gain(gain);
+                        }
+                        if let Some(bus) = c.bus {
+                            player.set_bus(bus);
+                        }
+                        if let Some(enabled) = c.sound {
+                            player.set_sound_enabled(enabled && sound.available());
                         }
                         if let Some(time) = c.seek {
                             player.seek(time);
@@ -382,12 +965,16 @@ impl Videos {
                             Some(false) => player.pause(),
                             None => {}
                         }
+                        entry.prepared = Some(prepared);
                         entry.texture = Some(textures.add_external());
                         entry.state = State::Open(Box::new(player));
                     }
                     Err(e) => entry.state = State::Failed(e.to_string()),
                 }
             }
+            let Some(entry) = self.slots[index].entry.as_mut() else {
+                continue;
+            };
             if let (Some(texture), false) = (entry.texture, entry.wanted.is_empty()) {
                 for (material, slot) in entry.wanted.drain(..) {
                     let original = materials.get(material).copied();
@@ -405,6 +992,9 @@ impl Videos {
             let State::Open(player) = &mut entry.state else {
                 continue;
             };
+            if player.sound_enabled() && player.is_playing() && sound.available() {
+                sound.want_output();
+            }
             let tick = Tick {
                 frame,
                 in_flight: in_flight as u64,
@@ -487,7 +1077,7 @@ impl Videos {
         }
     }
 
-    /// Destroys every video and stops the sound.
+    /// Destroys every video, joins the background preparation worker, and stops the sound.
     ///
     /// # Safety
     ///
@@ -501,19 +1091,24 @@ impl Videos {
         mut audio: Option<&mut Audio>,
     ) {
         for slot in &mut self.slots {
-            if let Some(Entry {
-                state: State::Open(player),
-                ..
-            }) = slot.entry.take()
-            {
-                self.retired.push((player, frame));
+            if let Some(entry) = slot.entry.take() {
+                match entry.state {
+                    State::Open(player) => self.retired.push((player, frame)),
+                    State::Loading { cancelled, .. } => {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
             }
         }
+        self.prep_worker = None;
         for (player, _) in self.retired.drain(..) {
             // SAFETY: the device is idle (the caller's contract).
             unsafe { (*player).destroy(device, allocator, bindless, audio.as_deref_mut(), frame) };
         }
         self.converter = None;
+        self.cache.entries.clear();
+        self.cache.total_bytes = 0;
     }
 }
 
@@ -549,5 +1144,81 @@ fn unbind(
     if let Some(texture) = entry.texture.take() {
         // An external texture: the video's player keeps its image and index.
         textures.remove(texture, frame, bindless);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLIP: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../engine_video/tests/clips/svt_8bit_320x180.webm"
+    );
+
+    #[test]
+    fn prepared_video_cache_shares_data_enforces_budget_and_invalidates_generation() {
+        let bytes: Arc<[u8]> = std::fs::read(CLIP).unwrap().into();
+        let prep_a = Arc::new(PreparedVideo::prepare(Arc::clone(&bytes)).unwrap());
+        let prep_b = Arc::new(PreparedVideo::prepare(Arc::clone(&bytes)).unwrap());
+        assert_eq!(prep_a.size(), [320, 180]);
+        assert!(prep_a.duration() > 0.0);
+        assert_eq!(prep_a.bit_depth(), 8);
+        assert!(prep_a.byte_len() >= bytes.len());
+
+        let id_a = AssetId::new();
+        let id_b = AssetId::new();
+        // Budget fits one clip, not two.
+        let one_clip = prep_a.byte_len();
+        let mut cache = VideoCache::new(one_clip + 64);
+
+        cache.insert(id_a, 0, Arc::clone(&prep_a), 1);
+        assert_eq!(cache.entries.len(), 1);
+        // Active reference (strong_count > 1) prevents eviction while in use.
+        let live_ref = cache.get(id_a, 0, 2).unwrap();
+        assert!(Arc::ptr_eq(&live_ref, &prep_a));
+        // Drop external clones except cache + live_ref -> strong_count == 2 -> cannot evict A.
+        drop(prep_a);
+        cache.insert(id_b, 0, Arc::clone(&prep_b), 3);
+        assert!(
+            cache.get(id_a, 0, 4).is_some(),
+            "in-use clip must not be evicted"
+        );
+        // Release live_ref -> A now has strong_count == 1 -> inserting B evicts A cleanly.
+        drop(live_ref);
+        cache.insert(id_b, 0, Arc::clone(&prep_b), 5);
+        assert!(
+            cache.get(id_a, 0, 6).is_none(),
+            "LRU unreferenced clip evicted"
+        );
+        assert!(cache.get(id_b, 0, 6).is_some());
+        assert!(cache.total_bytes <= one_clip + 64);
+
+        // Hot-reload invalidation bumps revision and rejects stale preparations.
+        let rev = cache.invalidate(id_b);
+        assert_eq!(rev, 1);
+        assert!(cache.get(id_b, 0, 7).is_none());
+        cache.insert(id_b, 0, Arc::clone(&prep_b), 8);
+        assert!(
+            cache.get(id_b, 0, 9).is_none(),
+            "stale generation must not re-enter cache"
+        );
+        cache.insert(id_b, rev, Arc::clone(&prep_b), 10);
+        assert!(cache.get(id_b, rev, 11).is_some());
+    }
+
+    #[test]
+    fn software_thread_budget_divides_cleanly_without_oversubscription() {
+        let mut videos = Videos::new();
+        videos.set_software_thread_budget(4);
+        assert_eq!(videos.choose_sw_threads(0, 1), 4);
+        assert_eq!(videos.choose_sw_threads(0, 2), 2);
+        assert_eq!(videos.choose_sw_threads(0, 4), 1);
+        assert_eq!(videos.choose_sw_threads(0, 8), 1);
+        assert_eq!(
+            videos.choose_sw_threads(3, 4),
+            3,
+            "explicit threads respected"
+        );
     }
 }

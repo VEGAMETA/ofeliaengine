@@ -47,6 +47,12 @@ pub fn run<G: Game>(
             .and_then(|exe| Some(exe.parent()?.join("data")))
             .filter(|data| data.is_dir())
     {
+        // E14.6a (3A): built games automatically enable Vulkan Video decode when the final
+        // build plan included `.webm` clips (`data/build.manifest`); `ENGINE_VIDEO_DECODE=0`
+        // still retains priority inside `engine_rhi`.
+        if !settings.video_decode && build_manifest_video_decode(&data) {
+            settings.video_decode = true;
+        }
         let _ = std::env::set_current_dir(&data);
         settings.project = Some(data);
     }
@@ -54,6 +60,20 @@ pub fn run<G: Game>(
     let mut game = start(&mut player)?;
     player.run(&mut game)?;
     Ok(())
+}
+
+/// Reads `data/build.manifest` (emitted by `engine_build` when `.webm` files are in the
+/// build plan) to check whether `video_decode = true` is requested (E14.6a).
+pub(crate) fn build_manifest_video_decode(data_dir: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(data_dir.join("build.manifest")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let mut parts = line.splitn(2, '=');
+        let key = parts.next().map(str::trim);
+        let val = parts.next().map(str::trim);
+        key == Some("video_decode") && val == Some("true")
+    })
 }
 
 /// A game's `main` (ADR 0107 §1): `engine_app::main!(settings, start);`, where `settings`
@@ -102,4 +122,23 @@ macro_rules! main {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_manifest_enables_video_decode_only_when_present_and_true() {
+        let dir =
+            std::env::temp_dir().join(format!("ofelia-build-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!build_manifest_video_decode(&dir));
+        std::fs::write(dir.join("build.manifest"), "video_decode = false\n").unwrap();
+        assert!(!build_manifest_video_decode(&dir));
+        std::fs::write(dir.join("build.manifest"), "video_decode = true\n").unwrap();
+        assert!(build_manifest_video_decode(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

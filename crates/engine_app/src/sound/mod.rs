@@ -1862,6 +1862,11 @@ impl Sound {
         self.error.as_deref()
     }
 
+    /// Resolves a mixer bus by name (`None` when the bus is not in the current layout).
+    pub(crate) fn bus_id(&self, name: &str) -> Option<BusId> {
+        self.buses.iter().find(|b| b.name == name).map(|b| b.id)
+    }
+
     /// The mixer, once the device is open (videos' sound).
     pub(crate) fn live(&mut self) -> Option<&mut Audio> {
         if self.manual || self.output.is_some() {

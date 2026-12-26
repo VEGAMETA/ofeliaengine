@@ -276,6 +276,7 @@ fn a_steady_shell_frame_does_not_allocate() {
         files: &files,
         auto_play: true,
         sound: None,
+        video: None,
         material_preview: None,
         blend: None,
         mask: None,
