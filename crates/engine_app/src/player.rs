@@ -4142,7 +4142,14 @@ impl Player {
                     if simulating { alpha } else { 1.0 },
                 );
                 // Brushes (ADR 0110): their groups evaluated again where they changed.
-                blockout.sync(world, geometry, materials, frame_number, extracted.get());
+                blockout.sync_with_pack(
+                    world,
+                    geometry,
+                    materials,
+                    frame_number,
+                    extracted.get(),
+                    assets.borrow().derived_pack(),
+                );
             };
             match net.as_mut() {
                 // Joined: the client runs the frame's ticks (its predictions, and past ones

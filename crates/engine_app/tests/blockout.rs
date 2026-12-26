@@ -147,13 +147,34 @@ fn brushes_in_a_scene_file_draw_their_group() {
     }
     assert!(!text.contains("MeshRenderer"), "{text}");
     std::fs::write(dir.join("scenes/main.scene"), &text).unwrap();
+    // Build through the normal scene walk, then launch without the builder's cache.
+    let mut plan = engine_build::plan(
+        &dir,
+        &engine_build::BuildFile::for_game(&dir, "Room", "scenes/main.scene"),
+    );
+    plan.made.insert(engine_assets::DERIVED_PACK.to_owned());
+    let folder = dir.join("out/Room");
+    let data = folder.join("data");
+    let pack = data.join(engine_assets::DERIVED_PACK);
+    let cache = dir.join(engine_build::derived::EDITOR_CACHE);
+    let report = engine_build::derived::derived_pack(&dir, &plan, &cache, &pack, None).unwrap();
+    assert_eq!(report.brush_groups, 1);
+    assert!(report.written);
+    let again = engine_build::derived::derived_pack(&dir, &plan, &cache, &pack, None).unwrap();
+    assert!(!again.written);
+    // The test binary hosts the player. Only the data folder under out/ is used.
+    let stub = dir.join("program.stub");
+    std::fs::write(&stub, b"test").unwrap();
+    engine_build::write_folder(&dir, &plan, &stub, "Room", &folder, &mut |_| {}).unwrap();
+    std::fs::remove_dir_all(cache).unwrap();
+    std::fs::remove_file(dir.join("scenes/main.scene")).unwrap();
 
     let (width, height) = (640u32, 360u32);
     let settings = PlayerSettings {
         title: String::from("blockout test"),
         window: Window::Offscreen { width, height },
         scene: Some("scenes/main.scene".into()),
-        project: Some(dir.clone()),
+        project: Some(data),
         process_setup: false,
         pipeline_cache: Some(None),
         warm_up: false,
@@ -176,6 +197,7 @@ fn brushes_in_a_scene_file_draw_their_group() {
     }
     // Every brush shows something: the room's walls, the cuts' insides, the shapes.
     assert_eq!(player.blockout().meshes(), 6);
+    assert_eq!(player.blockout().cooked_groups(), 1);
     let lamp = named(player.world_mut(), "Spare lamp");
     assert!(
         player.world_mut().get::<Disabled>(lamp).is_some(),
@@ -210,6 +232,19 @@ fn brushes_in_a_scene_file_draw_their_group() {
         .fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)));
     assert!(hi - lo > 12.0, "the wall's row {row:?}");
 
+    // A changed tint does not invalidate the packed geometry.
+    let room = named(player.world_mut(), "Room");
+    let material = player.world().get::<MeshRenderer>(room).unwrap().material;
+    let tint = player.world().get::<Brush>(room).unwrap().tint;
+    player.world_mut().get_mut::<Brush>(room).unwrap().tint[0] = 0.1;
+    player.frame(&mut game).unwrap();
+    assert_ne!(
+        player.world().get::<MeshRenderer>(room).unwrap().material,
+        material
+    );
+    assert_eq!(player.blockout().cooked_groups(), 1);
+    player.world_mut().get_mut::<Brush>(room).unwrap().tint = tint;
+
     // The door moved 1.5 m along x: its mesh is made again, the hole follows.
     let world = player.world_mut();
     let door_e = named(world, "Door");
@@ -220,6 +255,7 @@ fn brushes_in_a_scene_file_draw_their_group() {
     }
     let world = player.world_mut();
     let after = world.get::<MeshRenderer>(door_e).copied().unwrap();
+    assert_eq!(player.blockout().cooked_groups(), 0);
     assert_ne!(before.mesh, after.mesh);
     let rgba = player.capture(&mut game).unwrap().unwrap();
     let lum = |x: u32, y: u32| {
@@ -230,6 +266,12 @@ fn brushes_in_a_scene_file_draw_their_group() {
         lum(width / 2, height / 2) > 0.8 * wall,
         "the old hole is wall again"
     );
+
+    // A collision-only change also invalidates the static body.
+    let epoch = player.blockout().groups().next().unwrap().1;
+    player.world_mut().get_mut::<Brush>(room).unwrap().collides = false;
+    player.frame(&mut game).unwrap();
+    assert_ne!(player.blockout().groups().next().unwrap().1, epoch);
 
     // A cut taken out takes its walls with it.
     let world = player.world_mut();
@@ -254,6 +296,19 @@ fn brushes_in_a_scene_file_draw_their_group() {
         player.frame(&mut game).unwrap();
     }
     assert_eq!(player.blockout().meshes(), 5);
+    // Reparent the whole group. Its old key is retired after the new group claims it.
+    let world = player.world_mut();
+    let next = world.spawn((Transform::IDENTITY, BrushGroup::default()));
+    let children: Vec<_> = world.children(group).collect();
+    for child in children {
+        world.set_parent(child, Some(next)).unwrap();
+    }
+    for _ in 0..4 {
+        player.frame(&mut game).unwrap();
+    }
+    assert_eq!(player.blockout().meshes(), 5);
+    assert!(player.world().get::<MeshRenderer>(room).is_some());
+    drop(player);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

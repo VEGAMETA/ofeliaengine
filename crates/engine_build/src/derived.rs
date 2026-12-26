@@ -40,6 +40,8 @@ pub struct Derived {
     pub textures: usize,
     /// Models whose colliders were cooked.
     pub models: usize,
+    /// Brush groups resolved across the planned scenes, including cache hits.
+    pub brush_groups: usize,
     /// Entries packed.
     pub entries: usize,
     /// The pack's bytes.
@@ -51,6 +53,72 @@ pub struct Derived {
     /// The images (by their paths under the game's folder) the pack stands in for: left
     /// out of the build.
     pub left_out: BTreeSet<String>,
+}
+
+// A projection only. Register locally so the cooker can also link into the editor,
+// where the runtime's Disabled component is already in the program registry.
+#[derive(Default, engine_reflect::Reflect)]
+struct Disabled {}
+engine_ecs::component!(Disabled);
+
+fn inactive(world: &engine_ecs::World, e: engine_ecs::Entity) -> bool {
+    let mut at = Some(e);
+    while let Some(entity) = at {
+        if world.get::<Disabled>(entity).is_some() {
+            return true;
+        }
+        at = world.parent(entity);
+    }
+    false
+}
+
+fn cook_groups(root: &Path, file: &str, cache: &DerivedDataCache) -> Result<usize, BuildError> {
+    use engine_blockout::{
+        Brush, BrushGroup, Cooked, KIND, collect, group_key, group_of, hosts_of, input,
+    };
+    let failed = |message: String| BuildError::new(format!("{file}: {message}"));
+    let text = std::fs::read_to_string(root.join(file)).map_err(|e| failed(e.to_string()))?;
+    let mut registry = engine_scene::SceneRegistry::with_engine_types().projection();
+    registry
+        .register::<Brush>()
+        .register::<BrushGroup>()
+        .register::<Disabled>();
+    let mut world = engine_ecs::World::new();
+    let options = engine_scene::LoadOptions {
+        prefabs: Some(&engine_scene::PrefabFiles(root)),
+    };
+    let scene = engine_scene::load_with(&mut world, &registry, &text, &options)
+        .map_err(|e| failed(e.to_string()))?;
+    let mut groups = Vec::new();
+    for e in scene.entities {
+        if world.get::<Brush>(e).is_some() && !inactive(&world, e) {
+            groups.push(group_of(&world, e));
+        }
+    }
+    groups.sort_unstable_by_key(|e| e.to_bits());
+    groups.dedup();
+    for &group in &groups {
+        let mut entities = Vec::new();
+        if world.get::<BrushGroup>(group).is_some() {
+            collect(&world, group, &mut entities, inactive);
+        } else {
+            entities.push(group);
+        }
+        let inputs: Vec<_> = entities.iter().map(|&e| input(&world, group, e)).collect();
+        let hosts = hosts_of(&world, &entities);
+        let key = group_key(&inputs, &hosts);
+        if cache
+            .get(key, KIND)
+            .and_then(|b| Cooked::decode(&b, key, inputs.len()))
+            .is_none()
+        {
+            let bytes = Cooked::evaluate(&inputs, &hosts).encode(key);
+            cache
+                .put(key, KIND, &bytes)
+                .map_err(|e| failed(e.to_string()))?;
+        }
+    }
+    Ok(groups.len())
 }
 
 /// Whether `path` names an image file the player decodes.
@@ -68,7 +136,7 @@ fn uncompressed(image: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// A model or an image that cannot be read or decoded (named), a material file that does
+/// A scene, model or image that cannot be read or decoded (named), a material file that does
 /// not resolve, or the pack not written.
 pub fn derived_pack(
     root: &Path,
@@ -205,6 +273,9 @@ pub fn derived_pack(
             image(&path, TextureUsage::Color, &mut derived)?;
         }
     }
+    for file in plan.files.iter().filter(|f| extension(f) == "scene") {
+        derived.brush_groups += cook_groups(root, file, &cache)?;
+    }
     let entries = cache.used();
     derived.entries = entries.len();
     if DerivedDataCache::pack_entries(pack).as_ref() == Some(&entries) {
@@ -224,6 +295,59 @@ pub fn derived_pack(
 mod tests {
     use super::*;
     use crate::tests::{project, write};
+
+    #[test]
+    fn cook_expands_prefabs_skips_disabled_brushes_and_keys_overrides() {
+        let root = project("brushes");
+        write(
+            &root,
+            "prop.scene",
+            r#"[scene version=4 id=00000000000000000000000000000001]
+[entity 00000000000000000000000000000010]
+BrushGroup = {}
+GameOnly.id = 42
+
+[entity 00000000000000000000000000000011]
+parent = 00000000000000000000000000000010
+Brush = {}
+
+[entity 00000000000000000000000000000012]
+parent = 00000000000000000000000000000011
+Brush.op = Cut
+Brush.size = (1, 1, 1)
+"#,
+        );
+        let scene = r#"[scene version=4 id=00000000000000000000000000000002]
+[instance 00000000000000000000000000000020]
+prefab = asset("prop.scene", 00000000000000000000000000000001)
+Transform.translation = (3, 0, 0)
+
+[entity 00000000000000000000000000000021]
+Disabled = {}
+[entity 00000000000000000000000000000022]
+parent = 00000000000000000000000000000021
+Brush = {}
+"#;
+        write(&root, "main.scene", scene);
+        let mut plan = Plan::default();
+        plan.files
+            .extend(["prop.scene".to_owned(), "main.scene".to_owned()]);
+        let pack = root.join("out/derived.pack");
+        let build = || derived_pack(&root, &plan, &root.join(EDITOR_CACHE), &pack, None).unwrap();
+        let same = build();
+        assert_eq!((same.brush_groups, same.entries), (2, 1));
+        write(
+            &root,
+            "main.scene",
+            &format!(
+                "{scene}\n[override 00000000000000000000000000000020/00000000000000000000000000000012]\nBrush.size = (0.25, 1, 1)\n"
+            ),
+        );
+        let changed = build();
+        assert_eq!((changed.brush_groups, changed.entries), (2, 2));
+        assert!(changed.written);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn png(width: u32, rgb: [u8; 3]) -> Vec<u8> {
         let mut bytes = Vec::new();

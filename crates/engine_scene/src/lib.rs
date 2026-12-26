@@ -388,6 +388,7 @@ impl Drop for Scratch {
 /// The component types scenes may contain, by their reflected name.
 #[derive(Default)]
 pub struct SceneRegistry {
+    projection: bool,
     entries: Vec<Entry>,
     by_name: HashMap<&'static str, usize>,
 }
@@ -396,6 +397,15 @@ impl SceneRegistry {
     /// An empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Load only the registered components, including in prefabs. For offline tools
+    /// that need the resolved hierarchy without linking every game component.
+    /// The default registry still rejects unknown components.
+    #[must_use]
+    pub fn projection(mut self) -> Self {
+        self.projection = true;
+        self
     }
 
     /// The engine's own scene types: [`Transform`] (loaded entities also get a
@@ -2010,6 +2020,10 @@ fn spawn(
                 })
                 .unwrap_or(start);
             let Some(&entry_index) = registry.by_name.get(component) else {
+                if registry.projection {
+                    start = end;
+                    continue;
+                }
                 // The scene's own unknown component fails the load; a prefab's was refused
                 // before it was placed.
                 let l = line(from);

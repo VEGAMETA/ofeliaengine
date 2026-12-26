@@ -586,9 +586,35 @@ Proposed (question 3):
   boxes in two tints, 48,000 triangles, 3.5 MB: written in 3.0 ms; on its first use in
   the player imported in 2.9 ms, its meshes merged in 0.5 ms, the grid (256², 9 levels)
   decoded in 1.4 ms: about 5 ms of the first frame that draws it, then nothing.
-- **Left:** the cook's path (a shipped game's groups evaluated by the cook, with the
-  one-button build, ADR 0107 E14), colliders for models from scenes (with E4 and ADR
+- **Left at that point:** the cook's path (now implemented below),
+  colliders for models from scenes (with E4 and ADR
   0101), reading files off the frame's thread and compressing their textures (E4).
+
+
+## As built (2026-12-26) — group cooking
+
+The one-button build runs the group evaluator once per distinct set of inputs. Both
+sides use `engine_blockout` for component definitions, group space, order and nested
+operands. `engine_app` re-exports the components. The build resolves prefab instances
+and overrides through the scene loader with an explicit component projection and
+skips disabled subtrees. Normal scene loads still reject unknown components.
+
+The `csg` entry in `derived.pack` is keyed by the format and evaluator version,
+ordered shape inputs, relative transforms, nesting and collision flags. Group placement,
+entity handles and tints are independent of geometry. Each entry contains the meshes
+including the small expansion at seams, convex face loops for colliders, and the
+unexpanded visible surface for navigation. ADR 0127 S5 governs navigation tiles.
+Only the editor has the complete bake input including static models and agent settings.
+The build carries its saved scene sidecar. A brushes-only bake would lose model geometry.
+
+The player reads the pack when first seeing a group. Its input comparison still runs
+on edits. A miss, a malformed record or a change that has no packed result uses the
+existing live evaluator. The player retains no editable spatial index for a cache hit.
+A version bump in `group_key` is required for changes to evaluation or encoding.
+
+The lifetime of a tint follows all meshes that reference it, including retired meshes
+until the next extraction. The last release returns the material slot to the table.
+See [the lifetime audit](../research/blockout-lifetime.md).
 
 ## As built (2026-10-22, the owner's note): brushes edited between ticks
 

@@ -4,9 +4,15 @@ Where the engine stands and how work on it is run. A new session (coordinator or
 reads this after `CLAUDE.md` and `docs/agent-rules.md`. Keep it current: whoever merges a
 PR that changes the picture updates this file in the same PR.
 
-Last updated: 2026-12-21.
+Last updated: 2026-12-26.
 
-## 0. Now (2026-12-21)
+## 0. Now (2026-12-26)
+
+- **CSG cooking** (ADR 0110). The game build packs brush meshes, convex pieces
+  and visible surfaces per group. The player falls back to live evaluation on
+  edits. Navigation tiles keep the ADR 0127 S5 scene sidecar. The first
+  [lifetime audit](research/blockout-lifetime.md) covers brush materials and
+  repeated sprite graph creation across 100 Play/Stop cycles.
 
 - **Jolt 5.7.0** (ADR 0018). The JoltC ABI and scene components are unchanged.
   Re-cook packs with baked colliders, especially meshes without source triangles.
@@ -306,7 +312,7 @@ Last updated: 2026-12-21.
   - **E2b-6c, Bake to Mesh** (#299): a group written beside the scene as `<group>.glb` and
     drawn from it by a model per tint under the group, as one undo step; its brushes, not
     drawn, keep colliding and making the navigation; Blockout: Unbake brings them back.
-    E2b is done but for the cook's path, which waits for the one-button build (E14).
+    The one-button build now cooks the groups automatically (ADR 0110).
   - **E3-1, Play and Stop** (#300, ADR 0107's addendum: Play runs on the scene's world and
     Stop puts it back, measured 7.3 and 8.4 ms for 10,000 entities): F5 makes the game
     with its `start` on the scene, F8 puts everything back (spawned entities, added
