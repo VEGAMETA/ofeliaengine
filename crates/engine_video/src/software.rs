@@ -231,9 +231,12 @@ impl SoftwareDecoder {
         // SAFETY: the context is open; `picture` is valid for rav1d to fill.
         let result =
             unsafe { dav1d_get_picture(Some(self.context), Some(NonNull::from(&mut picture))) }.0;
+        // rav1d 1.1 writes an owned output even on EAGAIN or a decode error.
+        // Let the same guard release both real frames and empty outputs.
+        let picture = Picture { picture };
         match result {
             AGAIN => Ok(None),
-            0 => Ok(Some(Picture { picture })),
+            0 => Ok(Some(picture)),
             error => Err(DecodeError(error)),
         }
     }
@@ -350,5 +353,13 @@ impl Drop for Picture {
     fn drop(&mut self) {
         // SAFETY: the picture came from dav1d_get_picture and is released once.
         unsafe { dav1d_picture_unref(Some(NonNull::from(&mut self.picture))) };
+        // rav1d 1.1 replaces the released picture with a default Rav1dPicture.
+        // Conversion back to the C representation transfers an owning RawArc
+        // even for the empty ITU-T T.35 list. RawArc itself has no destructor.
+        if let Some(empty) = self.picture.itut_t35_ref.take() {
+            // SAFETY: rav1d created this replacement with RawArc::from_arc.
+            // We take it exactly once from the unique output after unref.
+            drop(unsafe { empty.into_arc() });
+        }
     }
 }

@@ -894,6 +894,7 @@ impl VideoPlayer {
             (Picture::Software(picture), Decoding::Software(software)) => {
                 let planes = crate::convert::Planes::from(&picture);
                 let source = software.upload.stage(slot, &planes)?;
+                software.recycle(picture);
                 converter.add_pass(fg, bindless, &mut self.texture, &source, &self.conversion);
             }
             // A picture of a decoder replaced since (it goes with it).
@@ -1256,8 +1257,12 @@ fn nanoseconds(seconds: f64) -> i64 {
 
 /// Drops a picture not shown (a GPU one goes back to its decoder).
 fn discard(decoding: &mut Decoding, picture: Picture) {
-    if let (Picture::Gpu(picture), Decoding::Gpu(gpu)) = (&picture, decoding) {
-        gpu.decoder.release(picture);
+    match (picture, decoding) {
+        (Picture::Gpu(picture), Decoding::Gpu(gpu)) => gpu.decoder.release(&picture),
+        #[cfg(feature = "software")]
+        (Picture::Software(picture), Decoding::Software(software)) => software.recycle(picture),
+        #[allow(unreachable_patterns)]
+        _ => {}
     }
 }
 
@@ -1409,6 +1414,7 @@ mod software {
     struct Worker {
         commands: Sender<Command>,
         pictures: Option<Receiver<(u32, Message)>>,
+        recycle: SyncSender<crate::software::Picture>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -1447,10 +1453,23 @@ mod software {
             )?;
             let (commands, command_rx) = mpsc::channel();
             let (picture_tx, pictures) = mpsc::sync_channel(ahead.max(1));
+            // At most a full queue, the player's lookahead and a due picture can
+            // come back between sends. Never block the frame waiting for a worker.
+            let (recycle, returned) = mpsc::sync_channel(2 * ahead.max(1) + 2);
             let (data, units) = (data.clone(), units.clone());
             let thread = std::thread::Builder::new()
                 .name(String::from("video decode"))
-                .spawn(move || work(&data, &units, from, threads, &command_rx, &picture_tx));
+                .spawn(move || {
+                    work(
+                        &data,
+                        &units,
+                        from,
+                        threads,
+                        &command_rx,
+                        &picture_tx,
+                        &returned,
+                    )
+                });
             let thread = match thread {
                 Ok(thread) => thread,
                 Err(e) => {
@@ -1463,6 +1482,7 @@ mod software {
                 worker: Worker {
                     commands,
                     pictures: Some(pictures),
+                    recycle,
                     thread: Some(thread),
                 },
                 upload,
@@ -1483,6 +1503,12 @@ mod software {
                 .map_err(|_| VideoError::Software(String::from("the decoding thread stopped")))
         }
 
+        /// rav1d 1.1 allocates inside dav1d_picture_unref. Release on its thread.
+        /// If that worker has exited, the failed send drops the picture locally.
+        pub(super) fn recycle(&self, picture: crate::software::Picture) {
+            let _ = self.worker.recycle.try_send(picture);
+        }
+
         /// Takes the pictures decoded, up to `limit` ahead.
         pub(super) fn receive(
             &mut self,
@@ -1496,13 +1522,21 @@ mod software {
             };
             while ahead.len() < limit {
                 match pictures.try_recv() {
-                    Ok((generation, _)) if generation != self.generation => {}
+                    Ok((generation, message)) if generation != self.generation => {
+                        if let Message::Picture(picture) = message {
+                            self.recycle(picture);
+                        }
+                    }
                     Ok((_, Message::Picture(picture))) => {
                         let picture = Ahead {
                             time: picture.timestamp() as f64 * 1e-9,
                             picture: Picture::Software(picture),
                         };
-                        push(ahead, clock, picture, drop);
+                        push(ahead, clock, picture, |late| {
+                            if let Picture::Software(p) = late.picture {
+                                self.recycle(p);
+                            }
+                        });
                     }
                     Ok((_, Message::End)) => *drained = true,
                     Ok((_, Message::Error(e))) => return Err(VideoError::Software(e)),
@@ -1545,6 +1579,7 @@ mod software {
         threads: u32,
         commands: &Receiver<Command>,
         pictures: &SyncSender<(u32, Message)>,
+        returned: &Receiver<crate::software::Picture>,
     ) {
         let settings = Settings {
             threads,
@@ -1612,6 +1647,9 @@ mod software {
                 continue;
             }
             for picture in ready.drain(..) {
+                while let Ok(used) = returned.try_recv() {
+                    drop(used);
+                }
                 if pictures
                     .send((generation, Message::Picture(picture)))
                     .is_err()

@@ -17,6 +17,15 @@ use std::time::{Duration, Instant};
 pub struct CountingAllocator;
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static LOCAL_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Per-thread counter for measuring a frame that consumes an allocating external codec.
+pub fn local_allocations() -> usize {
+    LOCAL_ALLOCATIONS.with(Cell::get)
+}
 /// While set, the threads that allocate are noted (the first few).
 static NOTING: AtomicBool = AtomicBool::new(false);
 static THREADS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
@@ -72,6 +81,7 @@ fn count() {
         return;
     }
     ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    let _ = LOCAL_ALLOCATIONS.try_with(|n| n.set(n.get().wrapping_add(1)));
     if NOTING.load(Ordering::Relaxed) {
         // SAFETY: a plain query.
         let id = unsafe { GetCurrentThreadId() };

@@ -209,8 +209,17 @@ loading screen), as its owner chooses.
   `status` (`Empty | Loading | Ready | Playing | Paused | Ended | Failed`), and `error`
   backed by a zero-allocation `VideoBridge` resource; commands sent during `Loading` queue
   until open, `play` after `Ended` restarts from `0.0`, and read/decode errors are reported
-  without crashing. Verified `0` steady-state allocations on RTX 4060 Ti (`1,449` frames)
-  and Radeon 2-CU (`1,076` frames).
+  without crashing. Hardware playback verified `0` steady-state process allocations
+  on RTX 4060 Ti (`1,449` frames) and Radeon 2-CU (`1,076` frames).
+- **Software playback and lifetime checks.** rav1d allocates as it decodes. Even
+  `dav1d_picture_unref` allocates an empty metadata list in rav1d 1.1. Return staged
+  and skipped pictures to the decoder over a bounded channel so the frame thread
+  can stay allocation-free. The forced software test checks that thread separately
+  and reports the process count. The normal test still checks every thread.
+  The C API writes a picture even on EAGAIN and leaves an owning T.35 reference
+  after unref. Release both, and recheck this contract when upgrading rav1d.
+  The isolated `video_memory` test decodes and drops eight 60-picture clips.
+  Retained Rust bytes after warmup dropped from 46,464 to zero.
 
 ## Addendum (2026-12-25, E14.6c): Editor tooling, Edit-mode poster cache & `.webm` preview
 
