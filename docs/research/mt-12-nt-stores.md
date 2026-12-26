@@ -24,14 +24,15 @@ Checked 2026-12-26. No third-party code was carried over; GPL/LGPL sources (glib
 | **FFmpeg `libswscale` / `libavutil`** | LGPL-2.1 (ideas only) | Uses `movntq`/`movntdq` selectively in planar-to-packed pixel conversions targeting cached system RAM when frames exceed cache working sets; avoids NT stores on small tiles or when outputs feed immediately into another CPU filter. |
 | **Windows 11 `C:\Windows\System32\vcruntime140.dll` (`memcpy`, MSVC 14.51)** | OS runtime (inspected via `dumpbin /disasm` on `ref-1`, 2026-12-26) | Every Rust `copy_from_slice` / `copy_nonoverlapping` on `x86_64-pc-windows-msvc` imports `memcpy` from `VCRUNTIME140.dll`. Direct disassembly of `0x18001DC50..0x18001DF40` on `ref-1` shows three size tiers: (1) `len <= 8 KiB` (`0x2000`): AVX2 temporal `vmovdqu`+`vmovdqa`; (2) `8 KiB < len <= 1.5 MiB` (`0x180000`): ERMS `rep movsb` (cached on WB, WC on WC); (3) **`len > 1.5 MiB` (`cmp r8, 180000h; ja 18001DE10`)**: **256-byte unrolled AVX2 `vmovdqu` + `vmovntdq` non-temporal streaming stores followed by `sfence` + `vzeroupper`**, with no software `prefetchnta`. |
 
-### Critical Platform Discovery (`VCRUNTIME140.dll`)
+### Critical Platform Discovery (`VCRUNTIME140.dll`) & Scope Boundaries
 
-Because Rust on Windows 11 dynamically calls `VCRUNTIME140.dll!memcpy`:
-- Any contiguous copy **larger than 1.5 MiB** (`1,572,864 B`) ALREADY executes AVX2 non-temporal stores (`vmovntdq`) + `sfence` automatically!
-- The **only** region where custom NT-store intrinsics differ behaviorally from `memcpy` is:
-  1. Write-Back (`HOST_CACHED` / process RAM) copies in the **`<= 1.5 MiB`** band (where `VCRUNTIME140.dll` uses cached ERMS `rep movsb`), or
+Because Rust on `x86_64-pc-windows-msvc` dynamically imports `VCRUNTIME140.dll!memcpy` (verified on `ref-1` with MSVC CRT 14.51):
+- Contiguous copies **larger than 1.5 MiB** (`1,572,864 B`) already execute AVX2 non-temporal stores (`vmovntdq`) + `sfence` automatically in this CRT build.
+- **Applicability boundary:** this exact `1.5 MiB` cutoff and instruction sequence are specific to Windows 11 x64 dynamic `VCRUNTIME140.dll` (MSVC 14.51) observed on our Zen 4 host (`ref-1`). Static CRT links (`+crt-static`), future/older CRT revisions, or CPUs without ERMS/AVX2 may select different thresholds or loops.
+- The **only** region where custom NT-store intrinsics differ behaviorally from `VCRUNTIME140.dll!memcpy` on `ref-1` is:
+  1. Write-Back (`HOST_CACHED` / process RAM) copies in the **`<= 1.5 MiB`** band (where this CRT uses cached ERMS `rep movsb`), or
   2. Non-contiguous / transforming loops (such as row-strided `PlaneUpload::stage` chroma interleaving) that do not call `memcpy` with a `> 1.5 MiB` length.
-- On **Write-Combined (WC)** Vulkan memory (`Upload` and `Dynamic`), the CPU page attribute (PAT) already routes all stores through Write-Combining Buffers and bypasses L1/L2/L3 regardless of whether `rep movsb`, `vmovdqa`, or `vmovntdq` is executed.
+- On **Write-Combined (WC)** Vulkan memory (`Upload` and `Dynamic`), the CPU page attribute (PAT) routes stores through Write-Combining Buffers and bypasses L1/L2/L3 regardless of whether `rep movsb`, `vmovdqa`, or `vmovntdq` is executed. Actual WC/WB memory-type selection and PCIe/UMA behavior depend on the Vulkan driver and hardware topology; the measurements below cover only `ref-1` (Ryzen 7 7700 Zen 4, RTX 4060 Ti 617.42, Radeon 2-CU 26.8.1).
 
 ---
 
@@ -149,11 +150,11 @@ Notice the crisp step between `1 MiB` (**70.3–72.0 GB/s**) and `2 MiB` (**31.1
   - **RTX 4060 Ti:** `Upload` (`memcpy` 12.37 vs `avx2_nt` 11.95 GB/s), `Streaming` (`memcpy` 11.70 vs `avx2_nt` 12.03 GB/s) — all exact 64 MiB readback.
   - **Radeon 2-CU:** `Upload` (`memcpy` 19.07 vs `avx2_nt` 18.87 GB/s), `Streaming` (`memcpy` 18.02 vs `avx2_nt` 19.31 GB/s) — all exact 64 MiB readback.
 
-### 3.4 L2 & L3 Hot Working-Set Cache Pollution (Section 5)
+### 3.4 L2 & L3 Hot Working-Set Cache Pollution (Section 5 — Indirect Measurement)
 
-Pointer-chasing randomized cache-line rings (`512 KiB` L2 hot set, baseline **2.81–2.82 ns/line**; `8 MiB` L3 hot set fitting inside Zen 4's 3,072-entry L2 DTLB to eliminate TLB noise, baseline **10.83–10.84 ns/line**).
+Pointer-chasing randomized cache-line rings (`512 KiB` L2 hot set, baseline **2.81–2.82 ns/line**; `8 MiB` L3 hot set fitting inside Zen 4's 3,072-entry L2 DTLB to reduce TLB noise, baseline **10.83–10.84 ns/line**).
 
-Note on hardware PMU counters: `wpr -pmcsources` confirmed Zen 4 exposes `DcacheMisses`, `CacheMisses`, `DcacheAccesses`, `TotalCycles`, and `InstructionRetired`, but ETW PMC profiling requires elevated administrator privileges (`Admin=False` in this shell). Cache pressure was therefore measured deterministically via the hot pointer-chase rings plus full in-engine frame-stage timings below.
+**Methodology & PMU limitation:** Pointer chasing is an **indirect** cache-eviction proxy (sensitive to latency shifts of a hot working set after a copy), not a direct hardware cache-miss count. `wpr -pmcsources` confirms Zen 4 exposes `DcacheMisses`, `CacheMisses`, `DcacheAccesses`, `TotalCycles`, and `InstructionRetired`, but ETW PMC sampling requires elevated administrator privileges (`Admin=False` in this shell). **Hardware PMU L2/L3 miss counters therefore remain unverified**; conclusions on cache pressure rely on the indirect `ChaseRing` probe together with full in-engine frame-stage timings in §4.
 
 | Hot set (baseline) | Memory | Copy size | RTX `memcpy` / `avx2_nt` / `avx2_nt_nta` (ns/line) | Radeon `memcpy` / `avx2_nt` / `avx2_nt_nta` (ns/line) |
 |---|---|---|---:|---:|
@@ -243,12 +244,15 @@ Measured with `mt_bench --scenario mixed --pack target/audit/sponza.pack --nav-m
 
 ---
 
-## 5. Decision & Engineering Guidelines
+## 5. Decision, Applicability Boundaries & Engineering Guidelines
 
-**MT-12 closes with a verified negative result for manual runtime NT-store intrinsics:**
+**MT-12 closes with a verified negative result for manual runtime NT-store intrinsics on `ref-1`:**
 
-1. **No runtime changes to `engine_render`, `engine_video`, `engine_streaming`, or `engine_core`.** Replacing `copy_from_slice` / `PlaneUpload::stage` with manual SSE2/AVX2 streaming stores adds `unsafe` x86-specific maintenance and per-copy `sfence` overhead (`−3.5%` to `−14%` on `16–64 KiB` copies) while producing **0%** real-frame or audio improvement on the engine's actual WC staging mappings.
-2. **Preserve the WC vs WB memory split (`engine_rhi::MemoryLocation`):**
+1. **No runtime changes to `engine_render`, `engine_video`, `engine_streaming`, or `engine_core`.** Replacing `copy_from_slice` / `PlaneUpload::stage` with manual SSE2/AVX2 streaming stores adds `unsafe` x86-specific maintenance and per-copy `sfence` overhead (`−3.5%` to `−14%` on `16–64 KiB` copies) while producing **0%** real-frame or audio improvement on the engine's actual WC staging mappings on `ref-1`.
+2. **Scope & limits of this conclusion:**
+   - Verified on `ref-1` (Ryzen 7 7700 Zen 4, Windows 11 dynamic `VCRUNTIME140.dll` MSVC 14.51, RTX 4060 Ti 617.42, Radeon 2-CU 26.8.1). Other CPUs (e.g. Intel hybrid P/E, older DDR4 platforms), static CRT builds, or drivers that expose `HOST_CACHED` on `Upload` buffers could exhibit different thresholds or RFO behavior.
+   - Cache pressure was assessed via indirect pointer-chasing (`ChaseRing`) and in-engine CPU stages; direct hardware PMU L2/L3 miss counters remain unverified until measured under an elevated ETW session.
+3. **Preserve the WC vs WB memory split (`engine_rhi::MemoryLocation`):**
    - **Write-once CPU -> GPU staging** (`TexturePool::add`, `GeometryPool::record_uploads`, `PlaneUpload`, `UploadRing`, `GpuScene`) MUST stay on `MemoryLocation::Upload` or `Dynamic` (WC). This is especially valuable on UMA integrated GPUs (Radeon 2-CU), where WC avoids RFO DRAM contention automatically.
    - **CPU read-back / decompression buffers** (`TexturePool::staging` ring for `zstd` per ADR 0057, `decode_mesh_level` `AlignedBuffer`, `Readback`) MUST stay on `MemoryLocation::Streaming` / `Readback` (WB `HOST_CACHED`) or process RAM and MUST NOT use NT stores (2.3–7.5× immediate read-back penalty; 25–40× `zstd` slowdown).
-3. **Future trigger to revisit:** Only if a new subsystem must perform high-frequency write-once sequential CPU copies in the `256 KiB–1.5 MiB` chunk size band into a `HOST_CACHED` WB buffer (below `VCRUNTIME140.dll`'s 1.5 MiB `vmovntdq` cutoff) where `MemoryLocation::Upload` (WC) cannot be used. Re-run `nt_store_bench` and `mt_bench --upload-stress` before adding any NT intrinsics.
+4. **Future trigger to revisit:** If a new subsystem must perform high-frequency write-once sequential CPU copies in the `256 KiB–1.5 MiB` chunk size band into a `HOST_CACHED` WB buffer (below the observed `VCRUNTIME140.dll` cutoff) where `MemoryLocation::Upload` (WC) cannot be used, or if COMP-4 testing reveals a target GPU/driver where `Upload` maps as WB `HOST_CACHED`, re-run `nt_store_bench` and `mt_bench --upload-stress` (and elevated PMU counters if needed) before adding NT intrinsics.

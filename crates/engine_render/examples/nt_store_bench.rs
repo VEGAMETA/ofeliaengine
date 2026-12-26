@@ -363,9 +363,11 @@ mod x86 {
     /// Dispatches copy variant `kind`.
     ///
     /// # Safety
-    /// `src` and `dst` must be valid for `len` bytes and non-overlapping.
+    /// Caller must verify `kind.supported()`; `src` and `dst` must be valid for `len` bytes
+    /// and non-overlapping.
     unsafe fn run_copy(kind: CopyKind, dst: *mut u8, src: *const u8, len: usize, fence: bool) {
-        // SAFETY: CPU features checked before calling target-feature routines.
+        debug_assert!(kind.supported(), "unsupported copy kind `{}`", kind.name());
+        // SAFETY: CPU features verified by caller.
         unsafe {
             match kind {
                 CopyKind::Memcpy => copy_memcpy(dst, src, len),
@@ -544,7 +546,9 @@ mod x86 {
     }
 
     /// AVX2 video plane staging (either temporal or non-temporal stores + single `sfence`).
+    /// Caller must verify `is_x86_feature_detected!("avx2")`.
     fn stage_video_avx2(mapped: &mut [u8], p: &VideoPlanes<'_>, nt: bool) {
+        debug_assert!(is_x86_feature_detected!("avx2"));
         let row = p.w * p.sample;
         let dst_base = mapped.as_mut_ptr();
         for y in 0..p.h {
@@ -676,6 +680,11 @@ mod x86 {
             "avx512_nt" => CopyKind::Avx512Nt,
             other => panic!("unknown kind: {other}"),
         };
+        assert!(
+            kind.supported(),
+            "copy kind `{}` is not supported on this CPU",
+            kind.name()
+        );
         let loc = match args[1].as_str() {
             "upload" => Some(MemoryLocation::Upload),
             "dynamic" => Some(MemoryLocation::Dynamic),
@@ -1054,6 +1063,8 @@ mod x86 {
                     );
                 }
             }
+        } else {
+            println!("| N/A | N/A | N/A | N/A | N/A |");
         }
         println!();
 
@@ -1100,15 +1111,15 @@ mod x86 {
             };
             let t_mc = measure(CopyKind::Memcpy);
             let t_s2 = measure(CopyKind::Sse2Nt);
-            let t_a2 = if CopyKind::Avx2Nt.supported() {
-                measure(CopyKind::Avx2Nt)
-            } else {
-                t_s2
-            };
+            let t_a2 = CopyKind::Avx2Nt
+                .supported()
+                .then(|| measure(CopyKind::Avx2Nt));
+            let a2_str = t_a2.map_or_else(|| String::from("N/A"), |v| format!("{v:.2}"));
+            let ratio_str =
+                t_a2.map_or_else(|| String::from("N/A"), |v| format!("{:.2}x", v / t_mc));
             println!(
-                "| {} | {t_mc:.2} | {t_s2:.2} | {t_a2:.2} | {:.2}x |",
+                "| {} | {t_mc:.2} | {t_s2:.2} | {a2_str} | {ratio_str} |",
                 format_size(size),
-                t_a2 / t_mc
             );
         }
         println!();
@@ -1167,19 +1178,20 @@ mod x86 {
                     };
                     let mc = test_kind(CopyKind::Memcpy);
                     let s2 = test_kind(CopyKind::Sse2Nt);
-                    let a2 = if CopyKind::Avx2Nt.supported() {
-                        test_kind(CopyKind::Avx2Nt)
-                    } else {
-                        s2
-                    };
-                    let nta = if CopyKind::Avx2NtNta.supported() {
-                        test_kind(CopyKind::Avx2NtNta)
-                    } else {
-                        a2
-                    };
-                    let delta_pct = (nta - mc) / mc * 100.0;
+                    let a2 = CopyKind::Avx2Nt
+                        .supported()
+                        .then(|| test_kind(CopyKind::Avx2Nt));
+                    let nta = CopyKind::Avx2NtNta
+                        .supported()
+                        .then(|| test_kind(CopyKind::Avx2NtNta));
+                    let a2_str = a2.map_or_else(|| String::from("N/A"), |v| format!("{v:.2}"));
+                    let nta_str = nta.map_or_else(|| String::from("N/A"), |v| format!("{v:.2}"));
+                    let delta_str = nta.map_or_else(
+                        || String::from("N/A"),
+                        |v| format!("{:+.1}%", (v - mc) / mc * 100.0),
+                    );
                     println!(
-                        "| {mem_name} | {} | {mc:.2} | {s2:.2} | {a2:.2} | {nta:.2} | {delta_pct:+.1}% |",
+                        "| {mem_name} | {} | {mc:.2} | {s2:.2} | {a2_str} | {nta_str} | {delta_str} |",
                         format_size(copy_size)
                     );
                 }
@@ -1320,11 +1332,12 @@ mod x86 {
                 chroma_offset,
             };
 
-            // Verify AVX2 scalar parity first.
+            // Verify AVX2 scalar parity first when AVX2 is supported.
+            let has_avx2 = CopyKind::Avx2Temporal.supported() && CopyKind::Avx2Nt.supported();
             let mut ref_out = vec![0u8; total_video];
-            let mut avx_out = vec![0u8; total_video];
             stage_video_scalar(&mut ref_out, &planes);
-            if CopyKind::Avx2Nt.supported() {
+            if has_avx2 {
+                let mut avx_out = vec![0u8; total_video];
                 stage_video_avx2(&mut avx_out, &planes, true);
                 assert_eq!(
                     ref_out, avx_out,
@@ -1348,17 +1361,19 @@ mod x86 {
                     }
                     s_scalar[t] = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
 
-                    let t1 = Instant::now();
-                    for _ in 0..reps {
-                        stage_video_avx2(dst, &planes, false);
-                    }
-                    s_avx_t[t] = t1.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                    if has_avx2 {
+                        let t1 = Instant::now();
+                        for _ in 0..reps {
+                            stage_video_avx2(dst, &planes, false);
+                        }
+                        s_avx_t[t] = t1.elapsed().as_secs_f64() * 1e6 / reps as f64;
 
-                    let t2 = Instant::now();
-                    for _ in 0..reps {
-                        stage_video_avx2(dst, &planes, true);
+                        let t2 = Instant::now();
+                        for _ in 0..reps {
+                            stage_video_avx2(dst, &planes, true);
+                        }
+                        s_avx_nt[t] = t2.elapsed().as_secs_f64() * 1e6 / reps as f64;
                     }
-                    s_avx_nt[t] = t2.elapsed().as_secs_f64() * 1e6 / reps as f64;
                 }
 
                 // Hot L2 working-set chase immediately after staging 1 video frame.
@@ -1371,20 +1386,35 @@ mod x86 {
                     black_box(l2_ring.walk(l2_ring.lines * 2));
                     chase_sc[t] = tc.elapsed().as_secs_f64() * 1e9 / (l2_ring.lines * 2) as f64;
 
-                    black_box(l2_ring.walk(l2_ring.lines));
-                    stage_video_avx2(dst, &planes, true);
-                    let tc2 = Instant::now();
-                    black_box(l2_ring.walk(l2_ring.lines * 2));
-                    chase_nt[t] = tc2.elapsed().as_secs_f64() * 1e9 / (l2_ring.lines * 2) as f64;
+                    if has_avx2 {
+                        black_box(l2_ring.walk(l2_ring.lines));
+                        stage_video_avx2(dst, &planes, true);
+                        let tc2 = Instant::now();
+                        black_box(l2_ring.walk(l2_ring.lines * 2));
+                        chase_nt[t] =
+                            tc2.elapsed().as_secs_f64() * 1e9 / (l2_ring.lines * 2) as f64;
+                    }
                 }
 
+                let avx_t_str = if has_avx2 {
+                    format!("{:.1}", median(&mut s_avx_t))
+                } else {
+                    String::from("N/A")
+                };
+                let avx_nt_str = if has_avx2 {
+                    format!("{:.1}", median(&mut s_avx_nt))
+                } else {
+                    String::from("N/A")
+                };
+                let chase_nt_str = if has_avx2 {
+                    format!("{:.2}", median(&mut chase_nt))
+                } else {
+                    String::from("N/A")
+                };
                 println!(
-                    "| {profile} | {mem_name} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} |",
+                    "| {profile} | {mem_name} | {:.1} | {avx_t_str} | {avx_nt_str} | {:.2} | {chase_nt_str} |",
                     median(&mut s_scalar),
-                    median(&mut s_avx_t),
-                    median(&mut s_avx_nt),
                     median(&mut chase_sc),
-                    median(&mut chase_nt),
                 );
             }
         }

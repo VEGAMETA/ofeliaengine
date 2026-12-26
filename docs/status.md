@@ -14,12 +14,14 @@ Last updated: 2026-12-26.
   under 16 MiB/frame staging load on both RTX 4060 Ti and Radeon 2-CU. All write-once GPU
   uploads (`TexturePool::add`, `GeometryPool::record_uploads`, `PlaneUpload`, `UploadRing`,
   `GpuScene`) already target Write-Combined (`Upload`/`Dynamic`) memory where stores bypass
-  cache without `sfence` overhead, and Windows 11 `VCRUNTIME140.dll!memcpy` already switches
-  to 256-byte unrolled AVX2 `vmovntdq` + `sfence` above 1.5 MiB. Manual NT intrinsics gave
-  0% real-frame/audio gain on WC (and −3.5% to −14% at 16–64 KiB from `sfence`), while
-  Radeon UMA ABBA runs confirmed `Upload` (WC) already eliminates the +25–33% RFO slowdown
-  seen on `Streaming` (WB) < 1.5 MiB. Closed with a verified negative result (no runtime
-  intrinsics added; keep WC for write-once uploads and WB for `zstd`/read-back per ADR 0057).
+  cache without `sfence` overhead, and Windows 11 dynamic `VCRUNTIME140.dll!memcpy` (MSVC 14.51
+  on `ref-1`) already switches to 256-byte unrolled AVX2 `vmovntdq` + `sfence` above 1.5 MiB.
+  Manual NT intrinsics gave 0% real-frame/audio gain on WC (and −3.5% to −14% at 16–64 KiB from
+  `sfence`), while Radeon UMA ABBA runs confirmed `Upload` (WC) already eliminates the +25–33%
+  RFO slowdown seen on `Streaming` (WB) < 1.5 MiB. Cache pressure was measured indirectly via
+  pointer chasing (hardware ETW PMU counters remain unverified without elevation). Closed with
+  a verified negative result on `ref-1` (no runtime intrinsics added; keep WC for write-once
+  uploads and WB for `zstd`/read-back per ADR 0057).
 
 - **Jolt 5.7.0** (ADR 0018). The JoltC ABI and scene components are unchanged.
   Re-cook packs with baked colliders, especially meshes without source triangles.
