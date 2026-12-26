@@ -4,7 +4,10 @@
 //! moment after the text changes; the findings come back with the text's version, so
 //! findings made for older text are known as such.
 
-use engine_luau_analysis::{Analysis, Completion, Diagnostic, ReferenceReport, Solver};
+use engine_luau_analysis::{
+    Analysis, Completion, Diagnostic, PreparedRename, ReferenceReport, RenameBlocked,
+    RenameOptions, RenamePlan, Solver,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -63,6 +66,24 @@ enum Job {
         at: (u32, u32),
         cancel: Arc<AtomicBool>,
     },
+    /// Phase 1 of Rename Symbol (`F2`): validate symbol under cursor and return its span.
+    PrepareRename {
+        id: u64,
+        name: String,
+        text: String,
+        at: (u32, u32),
+        options: RenameOptions,
+    },
+    /// Phase 2 of Rename Symbol: build and virtual-snapshot-verify a cross-file rename plan.
+    PlanRename {
+        id: u64,
+        name: String,
+        text: String,
+        at: (u32, u32),
+        new_name: String,
+        options: RenameOptions,
+        cancel: Arc<AtomicBool>,
+    },
     /// A `.luau` or `.luaurc` file on disk changed (created, edited, or deleted).
     DiskChange(String),
     /// A `.luau` or `.luaurc` file on disk moved or was renamed.
@@ -96,6 +117,16 @@ pub(crate) enum Answer {
     References {
         id: u64,
         report: Option<ReferenceReport>,
+    },
+    /// Result of `PrepareRename` request `id`.
+    PreparedRename {
+        id: u64,
+        result: Result<PreparedRename, RenameBlocked>,
+    },
+    /// Result of `PlanRename` request `id`.
+    PlannedRename {
+        id: u64,
+        result: Result<RenamePlan, RenameBlocked>,
     },
 }
 
@@ -159,6 +190,28 @@ pub(crate) trait Analyzer {
         _cancel: &AtomicBool,
     ) -> Option<ReferenceReport> {
         None
+    }
+    /// Phase 1 of Rename Symbol: check whether `(line, byte)` sits on a renameable symbol.
+    fn prepare_rename(
+        &mut self,
+        _name: &str,
+        _line: u32,
+        _byte: u32,
+        _options: &RenameOptions,
+    ) -> Result<PreparedRename, RenameBlocked> {
+        Err(RenameBlocked::NoSymbol)
+    }
+    /// Phase 2 of Rename Symbol: plan and virtual-snapshot-verify edits for `new_name`.
+    fn plan_rename(
+        &mut self,
+        _name: &str,
+        _line: u32,
+        _byte: u32,
+        _new_name: &str,
+        _options: &RenameOptions,
+        _cancel: &AtomicBool,
+    ) -> Result<RenamePlan, RenameBlocked> {
+        Err(RenameBlocked::NoSymbol)
     }
     /// A file on disk was created, modified, or removed.
     fn notify_disk_change(&mut self, _path: &str) {}
@@ -261,6 +314,30 @@ impl Analyzer for LuauAnalyzer {
             .references_cancellable(name, line, byte, cancel)
     }
 
+    fn prepare_rename(
+        &mut self,
+        name: &str,
+        line: u32,
+        byte: u32,
+        options: &RenameOptions,
+    ) -> Result<PreparedRename, RenameBlocked> {
+        self.analysis
+            .prepare_rename_with_options(name, line, byte, options)
+    }
+
+    fn plan_rename(
+        &mut self,
+        name: &str,
+        line: u32,
+        byte: u32,
+        new_name: &str,
+        options: &RenameOptions,
+        cancel: &AtomicBool,
+    ) -> Result<RenamePlan, RenameBlocked> {
+        self.analysis
+            .plan_rename_with_options(name, line, byte, new_name, options, Some(cancel))
+    }
+
     fn notify_disk_change(&mut self, path: &str) {
         self.analysis.notify_disk_change(path);
     }
@@ -288,6 +365,8 @@ pub(crate) struct Checker {
     thread: Option<JoinHandle<()>>,
     ref_seq: Cell<u64>,
     ref_cancel: RefCell<Option<Arc<AtomicBool>>>,
+    rename_seq: Cell<u64>,
+    rename_cancel: RefCell<Option<Arc<AtomicBool>>>,
 }
 
 impl Checker {
@@ -403,6 +482,44 @@ impl Checker {
                                     return;
                                 }
                             }
+                            Job::PrepareRename {
+                                id,
+                                name,
+                                text,
+                                at,
+                                options,
+                            } => {
+                                analysis.set_source(&name, &text);
+                                let result = analysis.prepare_rename(&name, at.0, at.1, &options);
+                                if finished
+                                    .send(Answer::PreparedRename { id, result })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Job::PlanRename {
+                                id,
+                                name,
+                                text,
+                                at,
+                                new_name,
+                                options,
+                                cancel,
+                            } => {
+                                if cancel.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                analysis.set_source(&name, &text);
+                                let result = analysis
+                                    .plan_rename(&name, at.0, at.1, &new_name, &options, &cancel);
+                                if cancel.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if finished.send(Answer::PlannedRename { id, result }).is_err() {
+                                    return;
+                                }
+                            }
                             Job::Hover {
                                 name,
                                 text,
@@ -441,6 +558,8 @@ impl Checker {
             thread: Some(thread),
             ref_seq: Cell::new(0),
             ref_cancel: RefCell::new(None),
+            rename_seq: Cell::new(0),
+            rename_cancel: RefCell::new(None),
         })
     }
 
@@ -547,6 +666,64 @@ impl Checker {
         }
     }
 
+    /// Starts an asynchronous `prepare_rename` request (`F2`), returning its monotonic id.
+    pub(crate) fn prepare_rename(
+        &self,
+        name: &str,
+        text: String,
+        at: (u32, u32),
+        options: RenameOptions,
+    ) -> u64 {
+        self.cancel_rename();
+        let id = self.rename_seq.get().wrapping_add(1).max(1);
+        self.rename_seq.set(id);
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::PrepareRename {
+                id,
+                name: name.to_owned(),
+                text,
+                at,
+                options,
+            });
+        }
+        id
+    }
+
+    /// Starts an asynchronous `plan_rename` request, cancelling any earlier rename plan.
+    pub(crate) fn plan_rename(
+        &self,
+        name: &str,
+        text: String,
+        at: (u32, u32),
+        new_name: String,
+        options: RenameOptions,
+    ) -> u64 {
+        self.cancel_rename();
+        let id = self.rename_seq.get().wrapping_add(1).max(1);
+        self.rename_seq.set(id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.rename_cancel.borrow_mut() = Some(Arc::clone(&cancel));
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::PlanRename {
+                id,
+                name: name.to_owned(),
+                text,
+                at,
+                new_name,
+                options,
+                cancel,
+            });
+        }
+        id
+    }
+
+    /// Signals cancellation to any in-flight Rename planning request.
+    pub(crate) fn cancel_rename(&self) {
+        if let Some(prev) = self.rename_cancel.borrow_mut().take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Notifies the incremental module index of a disk create/modify/delete event.
     pub(crate) fn notify_disk_change(&self, path: &str) {
         if let Some(jobs) = &self.jobs {
@@ -581,6 +758,7 @@ impl Drop for Checker {
     fn drop(&mut self) {
         // Cancel any in-flight cross-file scan before closing the queue and joining.
         self.cancel_references();
+        self.cancel_rename();
         self.jobs = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

@@ -74,6 +74,9 @@ struct Step {
     before: Vec<Caret>,
     after: Vec<Caret>,
     kind: Kind,
+    /// Shared cross-file transaction id when this step belongs to a coordinated
+    /// `WorkspaceEdit` (ADR 0128 §4, `4A-ii`).
+    tx: Option<u64>,
 }
 
 /// A text open for editing.
@@ -422,7 +425,7 @@ impl Document {
             && self
                 .undo
                 .last()
-                .is_some_and(|s| s.kind == kind && s.after == before)
+                .is_some_and(|s| s.kind == kind && s.tx.is_none() && s.after == before)
             && self.saved != Some(self.undo.len());
         if merges && let Some(last) = self.undo.last_mut() {
             last.changes.extend(changes);
@@ -433,6 +436,7 @@ impl Document {
                 before,
                 after,
                 kind,
+                tx: None,
             });
         }
         self.sealed = false;
@@ -680,6 +684,121 @@ impl Document {
             Some((a, b, piece))
         });
         self.sealed = true;
+    }
+
+    /// Shared transaction id of the top undo step, if it belongs to a coordinated
+    /// `WorkspaceEdit` (ADR 0128 §4).
+    pub(crate) fn peek_undo_tx(&self) -> Option<u64> {
+        self.undo.last().and_then(|s| s.tx)
+    }
+
+    /// Shared transaction id of the top redo step, if it belongs to a coordinated
+    /// `WorkspaceEdit`.
+    pub(crate) fn peek_redo_tx(&self) -> Option<u64> {
+        self.redo.last().and_then(|s| s.tx)
+    }
+
+    /// Whether `tx` is still referenced anywhere on this document's undo or redo stacks.
+    pub(crate) fn has_tx(&self, tx: u64) -> bool {
+        self.undo.iter().any(|s| s.tx == Some(tx)) || self.redo.iter().any(|s| s.tx == Some(tx))
+    }
+
+    /// Undoes the top step strictly when its transaction id equals `tx`.
+    pub(crate) fn undo_tx(&mut self, tx: u64) -> bool {
+        if self.peek_undo_tx() != Some(tx) {
+            return false;
+        }
+        self.undo()
+    }
+
+    /// Redoes the top step strictly when its transaction id equals `tx`.
+    pub(crate) fn redo_tx(&mut self, tx: u64) -> bool {
+        if self.peek_redo_tx() != Some(tx) {
+            return false;
+        }
+        self.redo()
+    }
+
+    /// Applies a set of non-overlapping range replacements as a single atomic undo step
+    /// (optionally tagged with a shared `WorkspaceEdit` transaction id `tx`), preserving
+    /// breakpoint line tracking (`moves` / `origin`) and shifting existing carets cleanly.
+    ///
+    /// Returns `false` (leaving the document untouched) if the document is read-only or if
+    /// any range is out of bounds, overlaps another, or splits a UTF-8 codepoint.
+    pub(crate) fn apply_ranges(&mut self, edits: &[(Pos, Pos, &str)], tx: Option<u64>) -> bool {
+        if self.read_only {
+            self.refused = true;
+            return false;
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        let mut sorted: Vec<(Pos, Pos, &str)> = edits.to_vec();
+        sorted.sort_by_key(|&(a, b, _)| (a, b));
+        for &(a, b, _) in &sorted {
+            if a > b || b.line >= self.lines.len() {
+                return false;
+            }
+            if a.col > self.lines[a.line].len()
+                || b.col > self.lines[b.line].len()
+                || !self.lines[a.line].is_char_boundary(a.col)
+                || !self.lines[b.line].is_char_boundary(b.col)
+            {
+                return false;
+            }
+        }
+        for pair in sorted.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return false;
+            }
+        }
+
+        let before = self.carets.clone();
+        let mut carets = self.carets.clone();
+        let mut changes = Vec::with_capacity(sorted.len());
+        for (a, b, text) in sorted.into_iter().rev() {
+            let removed = self.slice(a, b);
+            let end = self.replace(a, b, text);
+            for c in &mut carets {
+                for p in [&mut c.anchor, &mut c.head] {
+                    if *p >= b {
+                        *p = Self::shift(*p, b, end);
+                    } else if *p > a {
+                        // Caret was inside the replaced identifier: keep relative offset clamped
+                        // to the replacement span.
+                        if a.line == end.line && p.line == a.line {
+                            let rel = p.col.saturating_sub(a.col);
+                            let mut col = (a.col + rel).min(end.col);
+                            while !self.lines[a.line].is_char_boundary(col) {
+                                col -= 1;
+                            }
+                            *p = Pos::new(a.line, col);
+                        } else {
+                            *p = end;
+                        }
+                    }
+                }
+                c.goal = None;
+            }
+            changes.push(Change {
+                start: a,
+                removed,
+                inserted: text.to_owned(),
+            });
+        }
+        self.carets = carets;
+        self.merge_carets();
+        let after = self.carets.clone();
+        self.redo.clear();
+        self.undo.push(Step {
+            changes,
+            before,
+            after,
+            kind: Kind::Other,
+            tx,
+        });
+        self.sealed = true;
+        true
     }
 
     /// Takes back the last step; whether there was one.
@@ -1071,6 +1190,7 @@ impl Document {
             before,
             after,
             kind: Kind::Other,
+            tx: None,
         });
         self.sealed = true;
     }
@@ -1133,6 +1253,7 @@ impl Document {
             before,
             after,
             kind: Kind::Other,
+            tx: None,
         });
         self.sealed = true;
     }
