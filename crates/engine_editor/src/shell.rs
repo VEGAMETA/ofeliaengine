@@ -1095,6 +1095,23 @@ pub struct CompletionView<'a> {
     pub selected: usize,
 }
 
+/// Inline Luau Rename Symbol bar over a script's code (`F2`, ADR 0128 §5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenameBarView<'a> {
+    /// Prompt header (`"Rename 'speed' to:"`).
+    pub prompt: &'a str,
+    /// Current proposed identifier text in the field.
+    pub value: &'a str,
+    /// Live validation/blocker message (empty when valid or idle).
+    pub status: &'a str,
+    /// True when `status` is an error/blocker (colored as error instead of muted hint).
+    pub error: bool,
+    /// True while an async `plan_rename` is in flight on the `Checker`.
+    pub busy: bool,
+    /// Give focus to the input field on the first frame after `F2`.
+    pub focus: bool,
+}
+
 /// The find bar over a script's code (ADR 0107 E8-2), while it is open.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FindView<'a> {
@@ -1235,6 +1252,8 @@ pub struct CodeView<'a> {
     pub current: usize,
     /// The find bar, while open.
     pub find: Option<FindView<'a>>,
+    /// The inline Luau Rename Symbol bar (`F2`), while open.
+    pub rename_bar: Option<RenameBarView<'a>>,
     /// What it found in view: a line, the first and last columns, and whether it is the
     /// match it is on.
     pub matches: &'a [(usize, usize, usize, bool)],
@@ -1464,6 +1483,12 @@ pub struct ShellResponse {
     pub show_slang: bool,
     /// The find bar's query field was used (`Ui::edited_text` while it changes).
     pub find_query: Option<TextFieldResponse>,
+    /// The inline Luau Rename bar's identifier field was used.
+    pub rename_input: Option<TextFieldResponse>,
+    /// The inline Luau Rename bar's "Rename" button was clicked.
+    pub rename_submit: bool,
+    /// The inline Luau Rename bar's "Cancel" button was clicked.
+    pub rename_cancel: bool,
     /// Its replace field was.
     pub find_replace: Option<TextFieldResponse>,
     /// Its match case toggle was clicked.
@@ -2158,6 +2183,9 @@ fn center(
             });
             if let Some(find) = &view.find {
                 find_bar(ui, find, p, out);
+            }
+            if let Some(rename) = &view.rename_bar {
+                rename_bar(ui, rename, p, out);
             }
             out.code = code_view(ui, view, p, out);
             file_browser(ui, model, p, out);
@@ -3572,6 +3600,79 @@ fn completion_list(
                 *out_row = Some(i);
             }
             ui.pop_id();
+        }
+    });
+}
+
+/// Inline Luau Rename Symbol bar (`F2`, ADR 0128 §5): prompt, identifier text field,
+/// Rename / Cancel buttons, and unbypassable semantic validation feedback.
+fn rename_bar(ui: &mut Ui, view: &RenameBarView<'_>, p: &Palette, out: &mut ShellResponse) {
+    let bar = Style {
+        direction: Direction::Column,
+        size: [Size::Grow(1.0), Size::Fit],
+        padding: [6.0, 4.0, 6.0, 4.0],
+        gap: 3.0,
+        background: Some(p.dock),
+        ..Style::default()
+    };
+    let row = Style {
+        size: [Size::Grow(1.0), Size::Fit],
+        gap: 6.0,
+        align_cross: Align::Center,
+        ..Style::default()
+    };
+    ui.container("rename bar", bar, |ui| {
+        ui.row("rename", row, |ui| {
+            text(ui, "prompt", view.prompt, SMALL, p.text);
+            out.rename_input =
+                find_field(ui, "rename_value", view.value, "New name", view.focus, p);
+            let apply_id = ui.container(
+                "rename_apply",
+                Style {
+                    padding: [10.0, 3.0, 10.0, 3.0],
+                    radius: 3.0,
+                    background: Some(if view.busy { p.field } else { p.accent }),
+                    align_cross: Align::Center,
+                    ..Style::default()
+                },
+                |ui| {
+                    text(
+                        ui,
+                        "label",
+                        if view.busy { "Checking…" } else { "Rename" },
+                        SMALL,
+                        p.text,
+                    );
+                },
+            );
+            if !view.busy && ui.sense(apply_id, false).clicked {
+                out.rename_submit = true;
+            }
+            let cancel_id = ui.container(
+                "rename_cancel",
+                Style {
+                    padding: [8.0, 3.0, 8.0, 3.0],
+                    radius: 3.0,
+                    background: Some(p.field),
+                    align_cross: Align::Center,
+                    ..Style::default()
+                },
+                |ui| {
+                    text(ui, "label", "Cancel", SMALL, p.text);
+                },
+            );
+            if ui.sense(cancel_id, false).clicked {
+                out.rename_cancel = true;
+            }
+        });
+        if !view.status.is_empty() {
+            text(
+                ui,
+                "status",
+                view.status,
+                SMALL,
+                if view.error { p.error } else { p.text_dim },
+            );
         }
     });
 }

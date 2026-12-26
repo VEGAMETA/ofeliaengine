@@ -577,6 +577,59 @@ fn the_editors_frames_do_not_allocate() {
         "{} allocations in 120 frames with populated Luau References panel open",
         after_refs - before_refs
     );
+    // ADR 0128 PR 3: populated cross-file Rename Preview panel (`Apply Rename` / `Cancel`,
+    // `(open)` / `(background)` groups, line previews) must allocate 0 bytes in steady state.
+    game.open_script(
+        player.world(),
+        std::path::Path::new("scripts/lib.luau"),
+        Some((3, 14)),
+    );
+    assert!(game.run_command(player.world_mut(), "scene.rename"));
+    let rename_start = std::time::Instant::now();
+    for n in 0..400 {
+        frame(n, &mut player, &mut game, &mut overlay);
+        if game.luau_rename_bar_open()
+            || rename_start.elapsed() >= std::time::Duration::from_secs(5)
+        {
+            break;
+        }
+        let _ = refs_timer.sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        game.luau_rename_bar_open(),
+        "F2 inline Luau Rename bar should open"
+    );
+    assert!(game.submit_luau_rename("pong"));
+    let preview_start = std::time::Instant::now();
+    for n in 0..400 {
+        frame(n, &mut player, &mut game, &mut overlay);
+        if game.rename_preview_ready()
+            || preview_start.elapsed() >= std::time::Duration::from_secs(5)
+        {
+            break;
+        }
+        let _ = refs_timer.sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        game.rename_preview_ready(),
+        "cross-file Rename Preview should be populated before zero-alloc measurement"
+    );
+    // Close the temporary script tab so we isolate the populated Rename Preview panel itself.
+    assert!(game.run_command(player.world_mut(), "file.close"));
+    for n in 0..120 {
+        frame(n, &mut player, &mut game, &mut overlay);
+    }
+    let before_rename = ALLOCATIONS.load(Ordering::Relaxed);
+    COUNTING.with(|c| c.set(true));
+    for n in 0..120 {
+        frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    let after_rename = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 frames with populated Luau Rename Preview open",
+        after_rename - before_rename
+    );
     assert!(game.run_command(player.world_mut(), "view.references"));
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     if allocations > 0

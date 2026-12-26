@@ -71,6 +71,7 @@ mod tracy;
 mod transform;
 mod undo;
 mod video_view;
+mod workspace_edit;
 
 pub use app::{EditorGame, EditorOverlay, Start, editor, run, run_frames, run_game};
 pub use build::{BUILD_VAR, GameCrate};

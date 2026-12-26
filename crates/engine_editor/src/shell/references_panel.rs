@@ -22,21 +22,56 @@ pub(super) fn draw(ui: &mut Ui, v: &ReferencesPanel, p: &Palette, out: &mut Shel
                 if v.busy { p.warning } else { p.text },
             );
             ui.spacer("fill");
-            let close_id = ui.container(
-                "close",
-                Style {
-                    padding: [8.0, 3.0, 8.0, 3.0],
-                    radius: 3.0,
-                    background: Some(p.field),
-                    align_cross: Align::Center,
-                    ..Style::default()
-                },
-                |ui| {
-                    text(ui, "label", "Close", SMALL, p.text);
-                },
-            );
-            if ui.sense(close_id, false).clicked {
-                out.ref_action = Some(RefAction::Close);
+            if v.has_rename_preview() {
+                let apply_id = ui.container(
+                    "apply_rename",
+                    Style {
+                        padding: [10.0, 3.0, 10.0, 3.0],
+                        radius: 3.0,
+                        background: Some(p.accent),
+                        align_cross: Align::Center,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        text(ui, "label", "Apply Rename", SMALL, p.text);
+                    },
+                );
+                if ui.sense(apply_id, false).clicked {
+                    out.ref_action = Some(RefAction::ApplyRename);
+                }
+                let cancel_id = ui.container(
+                    "cancel_rename",
+                    Style {
+                        padding: [8.0, 3.0, 8.0, 3.0],
+                        radius: 3.0,
+                        background: Some(p.field),
+                        align_cross: Align::Center,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        text(ui, "label", "Cancel", SMALL, p.text);
+                    },
+                );
+                if ui.sense(cancel_id, false).clicked {
+                    out.ref_action = Some(RefAction::CancelRename);
+                }
+            } else {
+                let close_id = ui.container(
+                    "close",
+                    Style {
+                        padding: [8.0, 3.0, 8.0, 3.0],
+                        radius: 3.0,
+                        background: Some(p.field),
+                        align_cross: Align::Center,
+                        ..Style::default()
+                    },
+                    |ui| {
+                        text(ui, "label", "Close", SMALL, p.text);
+                    },
+                );
+                if ui.sense(close_id, false).clicked {
+                    out.ref_action = Some(RefAction::Close);
+                }
             }
         });
         if !v.warning.is_empty() {

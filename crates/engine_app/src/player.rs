@@ -2574,6 +2574,54 @@ impl Player {
         scripts.reload_file(&mut self.runtime.world, &project, &folder, file)
     }
 
+    /// Reloads a coordinated batch of scripts (`files` in the project's `scripts/`) in
+    /// topological dependency order after a multi-file save (ADR 0128 §4).
+    ///
+    /// # Errors
+    ///
+    /// Without a project, when a script is stopped at a breakpoint, or when a file cannot be
+    /// read or fails to run.
+    pub fn reload_scripts(
+        &mut self,
+        files: &[PathBuf],
+    ) -> Result<crate::scripts::Reloaded, String> {
+        let Some(project) = self.settings.project.clone() else {
+            return Err(String::from("scripts need a project folder"));
+        };
+        let folder = project.join("scripts");
+        if self.script_held() {
+            return Err(String::from(
+                "a script is stopped at a breakpoint: saved, it runs again once it goes on",
+            ));
+        }
+        if files.is_empty() {
+            return Ok(crate::scripts::Reloaded::default());
+        }
+        if files.len() == 1 {
+            return self.reload_script(&files[0]);
+        }
+        if self.scripts.is_none() {
+            let started = std::time::Instant::now();
+            let mut added = Vec::new();
+            let mut names = Vec::new();
+            for file in files {
+                added.extend(self.load_script(file)?);
+                let shown = file.strip_prefix(&project).unwrap_or(file);
+                names.push(shown.to_string_lossy().replace('\\', "/"));
+            }
+            return Ok(crate::scripts::Reloaded {
+                file: names.join(", "),
+                added,
+                took: started.elapsed(),
+                ..crate::scripts::Reloaded::default()
+            });
+        }
+        let Some(scripts) = self.scripts.as_deref_mut() else {
+            return Err(String::from("scripts host is not active"));
+        };
+        scripts.reload_files(&mut self.runtime.world, &project, &folder, files)
+    }
+
     /// Gives `entity` script component `name` (a script's `component("Door", …)`), its
     /// props at their defaults: the editor's Add Component. False without that component
     /// or for a dead entity.
