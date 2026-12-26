@@ -149,7 +149,8 @@ impl VideoView {
         };
 
         // Flush only the latest coalesced scrub seek (discarding stale intermediate drags).
-        if let Some(seek_to) = self.take_pending_seek() {
+        let submitted_seek = self.take_pending_seek();
+        if let Some(seek_to) = submitted_seek {
             videos.seek(vid, seek_to);
         }
         if self.looping != self.applied_looping {
@@ -188,7 +189,7 @@ impl VideoView {
                     self.applied_playing = false;
                 }
                 if self.scrub.is_none()
-                    && self.pending_seek.is_none()
+                    && submitted_seek.is_none()
                     && let Some(t) = videos.time(vid)
                 {
                     self.position = t;

@@ -195,6 +195,27 @@ fn edit_mode_shared_poster_cache_play_stop_restore_and_diagnostics() {
         diag_play.duration
     );
 
+    // Pause freezes the live player. A screen already paused stays paused on resume.
+    let live = player.video_id(left).unwrap();
+    player
+        .world_mut()
+        .get_mut::<VideoSource>(right)
+        .unwrap()
+        .playing = false;
+    player.set_simulating(false);
+    let at = player.videos().time(live);
+    for _ in 0..4 {
+        player.frame(&mut game).unwrap();
+        assert_eq!(player.video_id(left), Some(live));
+        assert_eq!(player.video_status(left), VideoStatus::Paused);
+        assert_eq!(player.videos().time(live), at);
+    }
+    player.set_simulating(true);
+    player.frame(&mut game).unwrap();
+    assert_eq!(player.video_id(left), Some(live));
+    assert!(player.videos().is_playing(live));
+    assert!(!player.videos().is_playing(player.video_id(right).unwrap()));
+
     // 4. Stop (Play -> Edit): `end_run` closes live players, authored positions restored,
     // Edit mode immediately re-uses cached posters with 0 live VideoPlayers.
     player.end_run();
@@ -228,12 +249,19 @@ fn edit_mode_shared_poster_cache_play_stop_restore_and_diagnostics() {
         .world_mut()
         .spawn((VideoSource::new(AssetRef::file(clip_id)).with_target(VideoTarget::Fullscreen),));
     player.frame(&mut game).unwrap();
+    // Two currently visible frames exceed the cache budget. Neither may be evicted
+    // until it is no longer needed, even if a different poster finishes decoding.
+    player.set_poster_cache_budget(250_000);
+    for _ in 0..4 {
+        player.frame(&mut game).unwrap();
+        assert_eq!(player.video_status(left), VideoStatus::Ready);
+        assert_eq!(player.video_status(right), VideoStatus::Ready);
+    }
     player.world_mut().despawn(right);
     for _ in 0..4 {
         player.frame(&mut game).unwrap();
     }
     // 320x180x4 = 230_400 bytes per poster -> budget 250_000 keeps 1 and evicts unused 0.4s.
-    player.set_poster_cache_budget(250_000);
     assert_eq!(
         player.poster_cache_entries(),
         1,

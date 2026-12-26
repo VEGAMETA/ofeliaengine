@@ -42,7 +42,10 @@ fn async_prepare_shared_cache_independent_playback_cancel_and_hot_reload() {
     paths.insert(AssetRef::file(clip_id), String::from("videos/clip.webm"));
     player.assets_mut().add_paths(&paths);
 
-    // 1. Open v1 asynchronously; queue pending controls on v2 while loading.
+    // Cancelling the first waiter must not cancel the shared preparation.
+    let first = player
+        .open_video_asset(AssetRef::file(clip_id), VideoDesc::default())
+        .unwrap();
     let v1 = player
         .open_video_asset(
             AssetRef::file(clip_id),
@@ -54,6 +57,18 @@ fn async_prepare_shared_cache_independent_playback_cancel_and_hot_reload() {
         )
         .unwrap();
     assert_eq!(player.videos().status(v1), Some(VideoLoadStatus::Loading));
+
+    let sibling = player
+        .open_video_asset(
+            AssetRef::file(clip_id),
+            VideoDesc {
+                sound: false,
+                autoplay: false,
+                ..VideoDesc::default()
+            },
+        )
+        .unwrap();
+    player.videos_mut().close(first);
 
     // Also test immediate cancellation while loading (must not crash or leak).
     let cancel_id = AssetId::new();
@@ -70,6 +85,12 @@ fn async_prepare_shared_cache_independent_playback_cancel_and_hot_reload() {
         )
         .unwrap();
     player.videos_mut().close(cancelled);
+    let stale = player
+        .open_video_asset(AssetRef::file(cancel_id), VideoDesc::default())
+        .unwrap();
+    player.invalidate_video_asset(cancel_id);
+    assert_eq!(player.videos().status(stale), Some(VideoLoadStatus::Failed));
+    player.videos_mut().close(stale);
 
     // Pump frames until v1 finishes background preparation and opens on the GPU.
     for _ in 0..40 {
@@ -89,6 +110,13 @@ fn async_prepare_shared_cache_independent_playback_cancel_and_hot_reload() {
     assert!(player.videos().texture_index(v1).is_some());
     assert_eq!(player.videos().cache_entries(), 1);
     let prep1 = Arc::clone(player.videos().prepared(v1).unwrap());
+    assert!(Arc::ptr_eq(
+        &prep1,
+        player.videos().prepared(sibling).unwrap()
+    ));
+    assert!(!player.videos().is_playing(sibling));
+    assert!(player.videos().status(first).is_none());
+    player.videos_mut().close(sibling);
     let kind1 = player.videos().decoder_kind(v1).unwrap();
     println!(
         "v1 opened: decoder={kind1:?}, fallback={:?}, size={:?}, cache_bytes={}",

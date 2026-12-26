@@ -11,8 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 
 use engine_audio::{Audio, BusId};
@@ -60,20 +59,20 @@ pub enum MaterialSlot {
     Emissive,
 }
 
-struct PrepJob {
-    video_id: VideoId,
-    token: u64,
+// Each waiting entry owns one strong reference. A job never keeps itself alive,
+// so closing the first screen cannot cancel another screen's preparation.
+struct Preparation {
     asset: AssetId,
     revision: u64,
+}
+
+struct PrepJob {
+    request: Weak<Preparation>,
     path: PathBuf,
-    cancelled: Arc<AtomicBool>,
 }
 
 struct PrepResult {
-    video_id: VideoId,
-    token: u64,
-    asset: AssetId,
-    revision: u64,
+    request: Weak<Preparation>,
     result: Result<Arc<PreparedVideo>, String>,
 }
 
@@ -93,28 +92,24 @@ impl PrepWorker {
             .name(String::from("video-prep"))
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    if job.cancelled.load(Ordering::Relaxed) {
+                    if job.request.strong_count() == 0 {
                         continue;
                     }
                     let result = std::fs::read(&job.path)
                         .map_err(|e| format!("{}: {e}", job.path.display()))
                         .and_then(|bytes| {
-                            if job.cancelled.load(Ordering::Relaxed) {
+                            if job.request.strong_count() == 0 {
                                 return Err(String::from("cancelled"));
                             }
-                            let data: Arc<[u8]> = bytes.into();
-                            PreparedVideo::prepare(data)
+                            PreparedVideo::prepare(bytes.into())
                                 .map(Arc::new)
                                 .map_err(|e| e.to_string())
                         });
-                    if job.cancelled.load(Ordering::Relaxed) {
+                    if job.request.strong_count() == 0 {
                         continue;
                     }
                     let _ = res_tx.send(PrepResult {
-                        video_id: job.video_id,
-                        token: job.token,
-                        asset: job.asset,
-                        revision: job.revision,
+                        request: job.request,
                         result,
                     });
                 }
@@ -257,10 +252,8 @@ enum State {
     Pending(Arc<[u8]>, VideoDesc),
     /// Background worker is reading the file & preparing its [`PreparedVideo`].
     Loading {
-        token: u64,
-        revision: u64,
+        request: Arc<Preparation>,
         desc: VideoDesc,
-        cancelled: Arc<AtomicBool>,
     },
     /// [`PreparedVideo`] is ready on the CPU; GPU resources open on the next frame.
     Prepared(Arc<PreparedVideo>, VideoDesc),
@@ -320,7 +313,6 @@ pub struct Videos {
     sound_error: Option<String>,
     /// Background preparation worker (lazily started on first [`Self::open_asset`]).
     prep_worker: Option<PrepWorker>,
-    next_token: u64,
     cache: VideoCache,
     /// Shared CPU thread budget across concurrent software (`rav1d`) decoders (MT-2 / MT-10).
     sw_thread_budget: u32,
@@ -358,7 +350,6 @@ impl Videos {
             retired: Vec::new(),
             sound_error: None,
             prep_worker: None,
-            next_token: 1,
             cache: VideoCache::new(DEFAULT_VIDEO_CACHE_BYTES),
             sw_thread_budget: (crate::loading::default_background_workers() as u32).max(1),
             last_frame: 0,
@@ -382,7 +373,8 @@ impl Videos {
     }
 
     /// Sets the shared CPU decoding thread budget across concurrent `rav1d` software
-    /// decoders (minimum 1).
+    /// decoders (minimum 1). This is a target at open time. Each decoder needs at least
+    /// one thread, existing decoders retain their settings and explicit requests override it.
     pub fn set_software_thread_budget(&mut self, threads: u32) {
         self.sw_thread_budget = threads.max(1);
     }
@@ -424,7 +416,16 @@ impl Videos {
     /// evicts the cached [`PreparedVideo`], and causes any stale in-flight preparation for
     /// older generations to be discarded.
     pub fn invalidate_asset(&mut self, asset: AssetId) -> u64 {
-        self.cache.invalidate(asset)
+        let revision = self.cache.invalidate(asset);
+        for entry in self.slots.iter_mut().filter_map(|s| s.entry.as_mut()) {
+            if let State::Loading { request, .. } = &entry.state
+                && request.asset == asset
+                && request.revision < revision
+            {
+                entry.state = State::Failed(String::from("video asset changed during preparation"));
+            }
+        }
+        revision
     }
 
     /// Current hot-reload revision for `asset`.
@@ -513,16 +514,31 @@ impl Videos {
         {
             return self.open_prepared(prepared, desc);
         }
-        let token = self.next_token;
-        self.next_token = self.next_token.wrapping_add(1).max(1);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let video_id = self.alloc_slot(Entry {
-            state: State::Loading {
-                token,
+        let waiting = self
+            .slots
+            .iter()
+            .filter_map(|s| s.entry.as_ref())
+            .find_map(|e| {
+                if !asset.is_none()
+                    && !e.closing
+                    && let State::Loading { request, .. } = &e.state
+                    && request.asset == asset
+                    && request.revision == effective_rev
+                {
+                    return Some(Arc::clone(request));
+                }
+                None
+            });
+        let submit = waiting.is_none();
+        let request = waiting.unwrap_or_else(|| {
+            Arc::new(Preparation {
+                asset,
                 revision: effective_rev,
-                desc,
-                cancelled: Arc::clone(&cancelled),
-            },
+            })
+        });
+        let job = Arc::downgrade(&request);
+        let video_id = self.alloc_slot(Entry {
+            state: State::Loading { request, desc },
             controls: Controls::default(),
             prepared: None,
             texture: None,
@@ -531,6 +547,9 @@ impl Videos {
             events: VecDeque::with_capacity(EVENTS_KEPT),
             closing: false,
         });
+        if !submit {
+            return video_id;
+        }
         if self.prep_worker.is_none() {
             match PrepWorker::start() {
                 Ok(worker) => self.prep_worker = Some(worker),
@@ -543,14 +562,7 @@ impl Videos {
             }
         }
         if let Some(worker) = &self.prep_worker
-            && let Err(why) = worker.submit(PrepJob {
-                video_id,
-                token,
-                asset,
-                revision: effective_rev,
-                path,
-                cancelled,
-            })
+            && let Err(why) = worker.submit(PrepJob { request: job, path })
             && let Some(entry) = self.entry_mut(video_id)
         {
             entry.state = State::Failed(why);
@@ -562,9 +574,6 @@ impl Videos {
     /// restores bound materials.
     pub fn close(&mut self, id: VideoId) {
         if let Some(entry) = self.entry_mut(id) {
-            if let State::Loading { cancelled, .. } = &entry.state {
-                cancelled.store(true, Ordering::Relaxed);
-            }
             entry.closing = true;
         }
     }
@@ -573,9 +582,6 @@ impl Videos {
     pub(crate) fn close_all(&mut self) {
         for slot in &mut self.slots {
             if let Some(entry) = slot.entry.as_mut() {
-                if let State::Loading { cancelled, .. } = &entry.state {
-                    cancelled.store(true, Ordering::Relaxed);
-                }
                 entry.closing = true;
             }
         }
@@ -782,45 +788,32 @@ impl Videos {
             return;
         };
         while let Ok(done) = worker.rx.try_recv() {
-            // Reject stale hot-reload results before touching the cache or slot.
-            let min_rev = self.cache.current_revision(done.asset);
-            if done.revision < min_rev {
-                continue;
-            }
-            let Some(slot) = self.slots.get_mut(done.video_id.index as usize) else {
+            let Some(completed) = done.request.upgrade() else {
                 continue;
             };
-            if slot.generation != done.video_id.generation {
-                continue;
-            }
-            let Some(entry) = slot.entry.as_mut() else {
-                continue;
-            };
-            if entry.closing {
-                continue;
-            }
-            let State::Loading {
-                token,
-                revision,
-                desc,
-                ..
-            } = &entry.state
-            else {
-                continue;
-            };
-            if *token != done.token || done.revision < *revision {
-                continue;
-            }
-            let desc = *desc;
-            match done.result {
-                Ok(prepared) => {
-                    self.cache
-                        .insert(done.asset, done.revision, Arc::clone(&prepared), frame);
-                    entry.prepared = Some(Arc::clone(&prepared));
-                    entry.state = State::Prepared(prepared, desc);
+            let mut cached = false;
+            for entry in self.slots.iter_mut().filter_map(|s| s.entry.as_mut()) {
+                let State::Loading { request, desc } = &entry.state else {
+                    continue;
+                };
+                if entry.closing || !Arc::ptr_eq(request, &completed) {
+                    continue;
                 }
-                Err(why) => {
-                    entry.state = State::Failed(why);
+                match &done.result {
+                    Ok(prepared) => {
+                        if !cached {
+                            self.cache.insert(
+                                completed.asset,
+                                completed.revision,
+                                Arc::clone(prepared),
+                                frame,
+                            );
+                            cached = true;
+                        }
+                        entry.prepared = Some(Arc::clone(prepared));
+                        entry.state = State::Prepared(Arc::clone(prepared), *desc);
+                    }
+                    Err(why) => entry.state = State::Failed(why.clone()),
                 }
             }
         }
@@ -1091,14 +1084,10 @@ impl Videos {
         mut audio: Option<&mut Audio>,
     ) {
         for slot in &mut self.slots {
-            if let Some(entry) = slot.entry.take() {
-                match entry.state {
-                    State::Open(player) => self.retired.push((player, frame)),
-                    State::Loading { cancelled, .. } => {
-                        cancelled.store(true, Ordering::Relaxed);
-                    }
-                    _ => {}
-                }
+            if let Some(entry) = slot.entry.take()
+                && let State::Open(player) = entry.state
+            {
+                self.retired.push((player, frame));
             }
         }
         self.prep_worker = None;

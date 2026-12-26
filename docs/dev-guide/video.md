@@ -170,8 +170,10 @@ Measured on ref-1 (2026-10-16), a 1080p30 and a 2160p30 10-bit stream, each new 
 | Conversion, 2160p 10-bit | 0.17 ms | 4.3 ms |
 | CPU, a frame (update), median / p99 | 1 µs / 0.2 ms | 1 µs / 0.1 ms |
 
-- On the CPU path (rav1d), the decoding runs on worker threads (half the cores, at most
-  eight) and each picture is copied to the GPU: 3 MB at 1080p, 0.2 ms of the frame's CPU
+- On the CPU path (rav1d), the player shares a target of half the physical cores
+  (up to four) across new automatic decoders. Each needs at least one thread and
+  already running decoders keep their allocation. Each picture is copied to the GPU,
+  3 MB at 1080p, 0.2 ms of the frame's CPU
   time and 0.26 ms of the RTX's.
 - A paused video costs nothing; a video with no new picture this frame costs nothing on
   the GPU.

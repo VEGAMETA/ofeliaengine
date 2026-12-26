@@ -685,7 +685,10 @@ impl VideoPlayer {
     /// Plays on (from the start once ended).
     pub fn play(&mut self) {
         if self.ended {
-            self.seek = Some(0.0);
+            // The editor reads status immediately after Play, before the next update.
+            // A seek from the same input frame takes precedence over replay from zero.
+            self.seek.get_or_insert(0.0);
+            self.ended = false;
         }
         self.playing = true;
     }

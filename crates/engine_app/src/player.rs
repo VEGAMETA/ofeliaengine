@@ -4412,7 +4412,6 @@ impl Player {
             &mut self.materials,
             &mut self.scene,
             frame.number,
-            self.simulating,
         );
         marker(
             &mut self.latency,

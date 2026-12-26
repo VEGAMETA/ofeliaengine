@@ -158,12 +158,14 @@ loading screen), as its owner chooses.
   `Videos::open_asset` prepares clips asynchronously on a lazily spawned background worker,
   caches `Arc<PreparedVideo>` by `(AssetId, revision)` under an LRU byte budget (default
   256 MiB; only unreferenced clips are evicted), cancels in-flight loads when closed early,
-  and rejects stale results after `invalidate_asset` on hot reload.
+  and rejects stale results after `invalidate_asset` on hot reload. Concurrent opens
+  of one revision share preparation until the last waiter closes. Invalidation fails
+  pending handles explicitly. Scene sources reopen on the new revision.
 - **Shared CPU software decode budget (MT-2 / MT-10).**
-  Rather than letting each concurrent `rav1d` player spawn up to 8 threads, `Videos`
-  enforces a shared CPU decode budget (`clamp(P / 2, 1, 4)` available physical cores,
-  matching MT-10's background CPU budget) divided across concurrent software decoders, and
-  exposes `VideoDecoderKind::{Gpu, Software}` + `fallback_reason()`.
+  `Videos` divides a target of `clamp(P / 2, 1, 4)` across new automatic decoders
+  after accounting for active software players. Each needs at least one thread.
+  Staggered opens, explicit thread counts and late GPU fallback can exceed the target.
+  `total_software_threads()` reports the current total of configured rav1d threads.
 - **Hardware decode policy (3A) & build integration.**
   - Editor: `PlayerSettings::video_decode = true` always.
   - Built games: `engine_build::plan` discovers `.webm` assets without re-encoding (no new
@@ -221,7 +223,10 @@ loading screen), as its owner chooses.
   instances** (never obscuring the editor viewport with `VideoTarget::Fullscreen`). Multiple
   screens referencing the same clip at the same authored position share one cached poster
   texture; hot reload bumps `revision`; Play transitions to live decoding and Stop restores
-  authored scene state and hits the warm poster cache.
+  authored scene state and hits the warm poster cache. Pause keeps the decoder and
+  current picture. Resume only restarts screens that were playing. Up to four poster
+  jobs can be outstanding. Posters in use stay pinned until the last screen releases
+  them, even if their combined footprint exceeds the cache budget.
 - **`Add → Video Screen`, `.webm` drag-and-drop & inspector (`engine_editor`):**
   Added `FileKind::Video` (`icons::VIDEO`), `Add → Video Screen` (16:9 screen +
   `VideoSource`), undoable `.webm` drag-and-drop onto empty viewport / scene tree (spawning

@@ -501,7 +501,8 @@ struct PosterEntry {
 pub(crate) struct PosterCache {
     worker: Option<PosterWorker>,
     entries: HashMap<PosterKey, PosterEntry>,
-    in_flight: HashSet<PosterKey>,
+    // Last frame requesting each pending key. Discard obsolete results before upload.
+    in_flight: HashMap<PosterKey, u64>,
     total_bytes: usize,
     max_bytes: usize,
 }
@@ -511,7 +512,7 @@ impl PosterCache {
         Self {
             worker: None,
             entries: HashMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             total_bytes: 0,
             max_bytes: max_bytes.max(1),
         }
@@ -545,7 +546,13 @@ impl PosterCache {
             entry.last_used = frame;
             return;
         }
-        if self.in_flight.contains(&key) {
+        if let Some(last) = self.in_flight.get_mut(&key) {
+            *last = frame;
+            return;
+        }
+        // Limit outstanding RGBA buffers and retained clips even during rapid edits.
+        // A visible key waiting for capacity retries next frame.
+        if self.in_flight.len() >= 4 {
             return;
         }
         let Some(rel) = assets.paths().get(asset_ref) else {
@@ -593,7 +600,7 @@ impl PosterCache {
                 prepared,
             }) {
                 Ok(()) => {
-                    self.in_flight.insert(key);
+                    self.in_flight.insert(key, frame);
                 }
                 Err(why) => {
                     self.entries.insert(
@@ -625,9 +632,10 @@ impl PosterCache {
         let Some(worker) = &self.worker else {
             return;
         };
-        let mut uploaded_any = false;
         while let Ok(done) = worker.rx.try_recv() {
-            self.in_flight.remove(&done.key);
+            if self.in_flight.remove(&done.key) != Some(frame) {
+                continue;
+            }
             if let Some(old) = self.entries.remove(&done.key) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
                 if let Some(tid) = old.texture {
@@ -658,7 +666,6 @@ impl PosterCache {
                                     last_used: frame,
                                 },
                             );
-                            uploaded_any = true;
                         }
                         Err(e) => {
                             self.entries.insert(
@@ -692,9 +699,6 @@ impl PosterCache {
                 }
             }
         }
-        if uploaded_any {
-            self.evict_over_budget(textures, bindless, frame);
-        }
     }
 
     fn evict_over_budget(&mut self, textures: &mut TexturePool, bindless: &Bindless, frame: u64) {
@@ -719,10 +723,6 @@ impl PosterCache {
 
     fn get(&self, key: PosterKey) -> Option<&PosterEntry> {
         self.entries.get(&key)
-    }
-
-    fn is_in_flight(&self, key: PosterKey) -> bool {
-        self.in_flight.contains(&key)
     }
 
     /// Removes all cached poster textures from `textures` (called on `Player::drop`).
@@ -778,6 +778,8 @@ struct EntityVideo {
 /// materials, 2D sprites, fullscreen quads, audio routing, saves, Edit-mode poster frames,
 /// and Luau scripts.
 pub(crate) struct SceneVideos {
+    // None until Play and after Stop. Pausing an existing run keeps its decoders.
+    run: Option<RunState>,
     sources: QueryState<(Entity, &'static mut VideoSource)>,
     slots: Vec<Option<EntityVideo>>,
     /// Shared Edit-mode poster-frame cache keyed by `(asset, revision, position_ms)`.
@@ -795,12 +797,19 @@ pub(crate) struct SceneVideos {
     stamp: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    Running,
+    Paused,
+}
+
 impl SceneVideos {
     pub(crate) fn new(world: &mut World) -> Self {
         if world.resource::<VideoBridge>().is_none() {
             world.insert_resource(VideoBridge::default());
         }
         Self {
+            run: None,
             sources: QueryState::new(world),
             slots: Vec::new(),
             posters: PosterCache::new(DEFAULT_POSTER_CACHE_BYTES),
@@ -938,6 +947,7 @@ impl SceneVideos {
         scene: &mut GpuScene,
         frame: u64,
     ) {
+        self.run = None;
         for slot in self.slots.iter_mut().filter_map(Option::take) {
             if let Some(vid) = slot.video_id {
                 videos.close(vid);
@@ -975,8 +985,6 @@ impl SceneVideos {
         simulating: bool,
     ) {
         Self::reclaim_materials(&mut self.retired_materials, materials, frame, in_flight);
-        self.posters
-            .poll_uploads(device, allocator, textures, bindless, frame);
         if runtime.world.resource::<VideoBridge>().is_none() {
             runtime.world.insert_resource(VideoBridge::default());
         }
@@ -990,9 +998,14 @@ impl SceneVideos {
         self.stamp = self.stamp.wrapping_add(1).max(1);
         let stamp = self.stamp;
 
-        // Edit mode (`!simulating`): keep scene videos quiet (sound OFF, 0 `VideoPlayer`s)
-        // and display shared cached poster frames for authored `VideoSource` positions.
-        if !simulating {
+        let resuming = simulating && self.run == Some(RunState::Paused);
+        if simulating {
+            self.run = Some(RunState::Running);
+        } else if self.run.is_some() {
+            self.run = Some(RunState::Paused);
+        }
+        // Only Edit mode uses posters. A paused game keeps the current picture.
+        if self.run.is_none() {
             let Self {
                 sources,
                 slots,
@@ -1067,6 +1080,9 @@ impl SceneVideos {
                     });
                 }
             });
+            // All visible posters are pinned now, including those sharing a texture.
+            posters.poll_uploads(device, allocator, textures, bindless, frame);
+            posters.evict_over_budget(textures, bindless, frame);
             for entry in slots.iter_mut() {
                 let stale = entry.as_ref().is_some_and(|s| s.stamp != stamp);
                 if !stale {
@@ -1092,10 +1108,15 @@ impl SceneVideos {
             sources,
             slots,
             retired_materials,
+            posters,
             warned_buses,
             commands,
             ..
         } = self;
+
+        // Drain outstanding Edit work even during a long Play session.
+        posters.poll_uploads(device, allocator, textures, bindless, frame);
+        posters.evict_over_budget(textures, bindless, frame);
 
         // First pass: walk every live entity with `VideoSource`.
         sources.for_each(&mut runtime.world, |(entity, source)| {
@@ -1264,6 +1285,15 @@ impl SceneVideos {
         for entry in slots.iter_mut() {
             let stale = entry.as_ref().is_some_and(|s| s.stamp != stamp);
             if !stale {
+                if let Some(slot) = entry
+                    && let Some(vid) = slot.video_id
+                {
+                    if !simulating {
+                        videos.pause(vid);
+                    } else if resuming && slot.last_playing {
+                        videos.play(vid);
+                    }
+                }
                 continue;
             }
             let Some(old) = entry.take() else {
@@ -1294,8 +1324,8 @@ impl SceneVideos {
         materials: &mut MaterialTable,
         scene: &mut GpuScene,
         frame: u64,
-        simulating: bool,
     ) {
+        let live = self.run.is_some();
         let Self {
             slots,
             posters,
@@ -1310,7 +1340,7 @@ impl SceneVideos {
                 VideoTarget::MaterialEmissive => Some(MaterialSlot::Emissive),
                 VideoTarget::Sprite | VideoTarget::Fullscreen => None,
             };
-            let active_tex = if simulating {
+            let active_tex = if live {
                 slot.video_id.and_then(|vid| videos.texture(vid))
             } else {
                 slot.poster_key
@@ -1387,7 +1417,7 @@ impl SceneVideos {
             }
 
             // 2. Sync live clock / ended state (Play) or poster state (Edit) to `VideoBridge`.
-            if !simulating {
+            if !live {
                 let (status, duration, size, has_audio, err, ready) = match slot.poster_key {
                     None => (VideoStatus::Empty, 0.0, None, false, None, None),
                     Some(key) => match posters.get(key) {
@@ -1419,10 +1449,7 @@ impl SceneVideos {
                                 ready,
                             )
                         }
-                        None if posters.is_in_flight(key) => {
-                            (VideoStatus::Loading, 0.0, None, false, None, None)
-                        }
-                        None => (VideoStatus::Empty, 0.0, None, false, None, None),
+                        None => (VideoStatus::Loading, 0.0, None, false, None, None),
                     },
                 };
                 slot.ready_texture = ready;
