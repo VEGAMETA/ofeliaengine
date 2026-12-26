@@ -314,7 +314,17 @@ fn sprite_and_fullscreen_targets_render_and_order_before_game_ui() {
         "VideoTarget::Sprite did not decode subsequent frames in time (shown_more={shown_more})"
     );
     let rgba3 = player.capture(&mut game).unwrap().unwrap();
-    assert_ne!(rgba2, rgba3, "VideoTarget::Sprite frame should animate");
+    // Compare the sprite area only. Do not dump two entire 320x240 captures on failure.
+    let changed = (64..176).any(|y| {
+        let start = ((y * width + 60) * 4) as usize;
+        rgba2[start..start + 800] != rgba3[start..start + 800]
+    });
+    assert!(
+        changed,
+        "VideoTarget::Sprite frame should animate ({shown_more} shown, {} colors, decoder {:?})",
+        sprite_colors.len(),
+        player.videos().decoder_kind(sprite_vid)
+    );
 
     let report = player.validation_report();
     assert_eq!(report.errors, 0, "{:#?}", report.first_errors);
@@ -483,13 +493,20 @@ fn despawn_during_load_entity_reuse_and_save_load_restore_position() {
         "expected both clips past 0.35s before save, got {saved_keep_pos}, {saved_restart_pos}"
     );
 
-    // Request save and pump frames until the background save writer flushes to disk.
+    // A fast offscreen render can finish dozens of frames before the writer runs.
     player.saves_mut().unwrap().save("slot1");
-    for _ in 0..20 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
         player.frame(&mut game).unwrap();
-        if engine_save::slot_path(&saves_dir, "slot1").is_file() {
+        if let Some(result) = player.saves_mut().unwrap().last_write() {
+            assert_eq!(result.unwrap().0, "slot1");
             break;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "save writer timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(engine_save::slot_path(&saves_dir, "slot1").is_file());
 

@@ -220,6 +220,14 @@ loading screen), as its owner chooses.
   after unref. Release both, and recheck this contract when upgrading rav1d.
   The isolated `video_memory` test decodes and drops eight 60-picture clips.
   Retained Rust bytes after warmup dropped from 46,464 to zero.
+  The seek channel holds one request. A full channel leaves the latest seek on
+  the player for a later update. Looping uses the same allocation-free path.
+- **Radeon session replacement.** On ref-1 an immediate fullscreen-to-sprite
+  switch reproduced a static green picture in 3 of 25 isolated runs despite
+  advancing decode timestamps. On AMD, queue new opens while a closing hardware
+  session retires through the usual frame fences. Independent players still
+  run concurrently. No CPU wait is introduced. The same test passed 80 of 80
+  runs after this change. The precise driver cause is unknown.
 
 ## Addendum (2026-12-25, E14.6c): Editor tooling, Edit-mode poster cache & `.webm` preview
 

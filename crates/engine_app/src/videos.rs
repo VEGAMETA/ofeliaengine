@@ -871,6 +871,16 @@ impl Videos {
             .filter_map(|s| s.entry.as_ref())
             .filter(|e| !e.closing && matches!(e.state, State::Pending(..) | State::Prepared(..)))
             .count();
+        // On Radeon, replacing an AV1 session before the previous one retires
+        // can produce static green frames despite increasing decode timestamps.
+        // Leave incoming opens queued until retirement. No GPU wait, no delay
+        // for independent players opening together or for ongoing playback.
+        let retiring_decode = remaining_opens != 0
+            && device.adapter().vendor_id == 0x1002
+            && (self.retired.iter().any(|(p, _)| p.decodes_on_gpu())
+                || self.slots.iter().filter_map(|s| s.entry.as_ref()).any(|e| {
+                    e.closing && matches!(&e.state, State::Open(p) if p.decodes_on_gpu())
+                }));
         let latency = sound.latency();
         for index in 0..self.slots.len() {
             let Some(entry) = self.slots[index].entry.as_ref() else {
@@ -886,6 +896,9 @@ impl Videos {
                         self.retired.push((player, frame));
                     }
                 }
+                continue;
+            }
+            if retiring_decode && matches!(entry.state, State::Pending(..) | State::Prepared(..)) {
                 continue;
             }
             let opening = match &entry.state {

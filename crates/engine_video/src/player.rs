@@ -986,7 +986,7 @@ impl VideoPlayer {
                 gpu.next = key;
             }
             #[cfg(feature = "software")]
-            Decoding::Software(software) => software.seek(key)?,
+            Decoding::Software(software) => software.seek(key),
         }
         self.clock = time;
         self.waiting = true;
@@ -1380,7 +1380,7 @@ unsafe fn destroy_decoding(
 mod software {
     use std::collections::VecDeque;
     use std::sync::Arc;
-    use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+    use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
     use std::thread::JoinHandle;
 
     use engine_rhi::{Allocator, Bindless, Device};
@@ -1407,12 +1407,13 @@ mod software {
     pub(super) struct Decoding {
         worker: Worker,
         pub(super) upload: PlaneUpload,
+        pending_seek: Option<Command>,
         generation: u32,
     }
 
     /// The thread and its channels; dropping it stops the thread.
     struct Worker {
-        commands: Sender<Command>,
+        commands: SyncSender<Command>,
         pictures: Option<Receiver<(u32, Message)>>,
         recycle: SyncSender<crate::software::Picture>,
         thread: Option<JoinHandle<()>>,
@@ -1420,7 +1421,7 @@ mod software {
 
     impl Drop for Worker {
         fn drop(&mut self) {
-            let _ = self.commands.send(Command::Stop);
+            let _ = self.commands.try_send(Command::Stop);
             // A thread waiting to hand over a picture wakes when the receiver goes.
             self.pictures = None;
             if let Some(thread) = self.thread.take() {
@@ -1451,7 +1452,7 @@ mod software {
                 [sequence.max_width(), sequence.max_height()],
                 in_flight,
             )?;
-            let (commands, command_rx) = mpsc::channel();
+            let (commands, command_rx) = mpsc::sync_channel(1);
             let (picture_tx, pictures) = mpsc::sync_channel(ahead.max(1));
             // At most a full queue, the player's lookahead and a due picture can
             // come back between sends. Never block the frame waiting for a worker.
@@ -1487,20 +1488,18 @@ mod software {
                 },
                 upload,
                 generation: 0,
+                pending_seek: None,
             })
         }
 
         /// Decoding resumes at unit `unit`; pictures decoded before are dropped as they
         /// come.
-        pub(super) fn seek(&mut self, unit: usize) -> Result<(), VideoError> {
+        pub(super) fn seek(&mut self, unit: usize) {
             self.generation = self.generation.wrapping_add(1);
-            self.worker
-                .commands
-                .send(Command::Seek {
-                    unit,
-                    generation: self.generation,
-                })
-                .map_err(|_| VideoError::Software(String::from("the decoding thread stopped")))
+            self.pending_seek = Some(Command::Seek {
+                unit,
+                generation: self.generation,
+            });
         }
 
         /// rav1d 1.1 allocates inside dav1d_picture_unref. Release on its thread.
@@ -1517,6 +1516,19 @@ mod software {
             clock: f64,
             drained: &mut bool,
         ) -> Result<(), VideoError> {
+            // The decoder may be blocked sending pictures. Never wait here.
+            // Keep the latest seek until the worker has taken the previous one.
+            if let Some(command) = self.pending_seek.take() {
+                match self.worker.commands.try_send(command) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(command)) => self.pending_seek = Some(command),
+                    Err(TrySendError::Disconnected(_)) => {
+                        return Err(VideoError::Software(String::from(
+                            "the decoding thread stopped",
+                        )));
+                    }
+                }
+            }
             let Some(pictures) = &self.worker.pictures else {
                 return Ok(());
             };

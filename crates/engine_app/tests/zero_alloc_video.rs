@@ -78,29 +78,7 @@ fn playing_video_source_steady_state_frames_do_not_allocate() {
             player.videos().decoder_kind(id),
             Some(engine_app::VideoDecoderKind::Software)
         );
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(1500) {
-            player.frame(&mut game).unwrap();
-        }
-        let measured = Instant::now();
-        let before = counting::allocations();
-        let local = counting::local_allocations();
-        let mut frames = 0;
-        while frames < 240 || measured.elapsed() < Duration::from_millis(1200) {
-            if player.frame(&mut game).unwrap().is_some() {
-                frames += 1;
-            }
-        }
-        let frame_allocs = counting::local_allocations() - local;
-        let total = counting::allocations() - before;
-        println!(
-            "rav1d: {frame_allocs} frame-thread allocations, {total} process allocations in {frames} frames"
-        );
-        assert_eq!(
-            frame_allocs, 0,
-            "software video allocated on the frame thread"
-        );
+        counting::assert_frame_thread_steady_state(&mut player, &mut game);
         assert_eq!(player.video_status(screen), VideoStatus::Playing);
     } else {
         counting::assert_steady_state(&mut player, &mut game);
