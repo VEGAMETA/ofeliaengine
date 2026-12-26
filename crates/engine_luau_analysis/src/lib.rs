@@ -32,6 +32,7 @@
 extern crate mlua_sys as _;
 
 mod index;
+mod rename;
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -40,6 +41,10 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use index::{ModuleIndex, is_luaurc, normalize_rel};
+pub use rename::{
+    FileEdit, PreparedRename, RenameBlocked, RenameOptions, RenamePlan, TextEdit, apply_text_edits,
+    validate_luau_identifier,
+};
 
 mod ffi {
     use std::ffi::c_void;
@@ -82,12 +87,29 @@ mod ffi {
     pub(crate) struct EngineSymbolQueryInfo {
         pub(crate) kind: u32,
         pub(crate) flags: u32,
+        pub(crate) cursor_line: u32,
+        pub(crate) cursor_column: u32,
+        pub(crate) cursor_end_line: u32,
+        pub(crate) cursor_end_column: u32,
         pub(crate) symbol: *const u8,
         pub(crate) symbol_len: usize,
         pub(crate) def_module: *const u8,
         pub(crate) def_module_len: usize,
+        pub(crate) comp_name: *const u8,
+        pub(crate) comp_name_len: usize,
         pub(crate) origin_module_count: usize,
     }
+
+    pub(crate) type EngineBindingCallback = unsafe extern "C" fn(
+        user_data: *mut c_void,
+        line: u32,
+        column: u32,
+        end_line: u32,
+        end_column: u32,
+        kind: u32,
+        target: *const u8,
+        target_len: usize,
+    );
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -216,6 +238,41 @@ mod ffi {
             cap: usize,
         ) -> usize;
         pub(crate) fn engine_analysis_free_symbol_query(q: *mut EngineSymbolQuery);
+        pub(crate) fn engine_analysis_has_parse_error(
+            a: *mut EngineAnalysis,
+            mod_name: *const u8,
+            mod_len: usize,
+            line_out: *mut u32,
+            msg_out: *mut *const u8,
+            msg_len: *mut usize,
+        ) -> i32;
+        pub(crate) fn engine_analysis_module_declares_component(
+            a: *mut EngineAnalysis,
+            mod_name: *const u8,
+            mod_len: usize,
+            comp_name: *const u8,
+            comp_len: usize,
+            prop_name: *const u8,
+            prop_len: usize,
+        ) -> i32;
+        pub(crate) fn engine_analysis_check_collision(
+            a: *mut EngineAnalysis,
+            q: *const EngineSymbolQuery,
+            cand_name: *const u8,
+            cand_len: usize,
+            new_name: *const u8,
+            new_len: usize,
+            line_out: *mut u32,
+            detail_out: *mut *const u8,
+            detail_len: *mut usize,
+        ) -> i32;
+        pub(crate) fn engine_analysis_snapshot_bindings(
+            a: *mut EngineAnalysis,
+            mod_name: *const u8,
+            mod_len: usize,
+            cb: EngineBindingCallback,
+            user_data: *mut c_void,
+        );
     }
 }
 
@@ -799,10 +856,16 @@ impl Analysis {
         let mut info = ffi::EngineSymbolQueryInfo {
             kind: 0,
             flags: 0,
+            cursor_line: 0,
+            cursor_column: 0,
+            cursor_end_line: 0,
+            cursor_end_column: 0,
             symbol: core::ptr::null(),
             symbol_len: 0,
             def_module: core::ptr::null(),
             def_module_len: 0,
+            comp_name: core::ptr::null(),
+            comp_name_len: 0,
             origin_module_count: 0,
         };
         // SAFETY: `raw` is live, `name` is valid, `info` is a stack local.
@@ -983,5 +1046,7 @@ unsafe fn text_of(ptr: *const u8, len: usize) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[cfg(test)]
+mod rename_tests;
 #[cfg(test)]
 mod tests;

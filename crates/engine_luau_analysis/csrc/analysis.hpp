@@ -40,16 +40,29 @@ struct ProjectFiles : Luau::FileResolver
     void* resolve_ctx = nullptr;
     EngineResolveFn resolve_cb = nullptr;
 
+    static void stripUtf8Bom(std::string& s)
+    {
+        if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
+            static_cast<unsigned char>(s[1]) == 0xBB && static_cast<unsigned char>(s[2]) == 0xBF)
+            s.erase(0, 3);
+    }
+
     std::optional<std::string> text(const std::string& name) const
     {
         if (auto it = open.find(name); it != open.end())
-            return it->second;
+        {
+            std::string copy = it->second;
+            stripUtf8Bom(copy);
+            return copy;
+        }
         std::ifstream file(root + "/" + name, std::ios::binary);
         if (!file)
             return std::nullopt;
         std::ostringstream out;
         out << file.rdbuf();
-        return out.str();
+        std::string s = out.str();
+        stripUtf8Bom(s);
+        return s;
     }
 
     std::optional<Luau::SourceCode> readSource(const Luau::ModuleName& name) override

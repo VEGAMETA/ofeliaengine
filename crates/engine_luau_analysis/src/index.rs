@@ -79,12 +79,55 @@ impl ModuleIndex {
         }
     }
 
-    /// Reads module `rel`'s text (unsaved buffer first, then disk).
+    /// Project root directory on disk.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Current in-memory unsaved buffer for `rel`, if open.
+    pub(crate) fn open_source(&self, rel: &str) -> Option<&str> {
+        self.open_sources.get(rel).map(String::as_str)
+    }
+
+    /// Reads module `rel`'s BOM-stripped text (unsaved buffer first, then disk), matching
+    /// the line-0 column coordinates Luau's frontend sees.
     pub(crate) fn read_text(&self, rel: &str) -> Option<String> {
         if let Some(open) = self.open_sources.get(rel) {
-            return Some(open.clone());
+            return Some(open.strip_prefix('\u{feff}').unwrap_or(open).to_owned());
         }
-        std::fs::read_to_string(self.root.join(rel)).ok()
+        let s = std::fs::read_to_string(self.root.join(rel)).ok()?;
+        Some(s.strip_prefix('\u{feff}').unwrap_or(&s).to_owned())
+    }
+
+    /// Reads exact raw text, content hash (`state_hash64` of the exact bytes), and whether
+    /// it came from an open in-memory buffer (`true`) or disk (`false`).
+    ///
+    /// Preserves UTF-8 BOM and CRLF/LF line endings so rename plans hash and edit exact
+    /// file content rather than relying on `mtime`.
+    pub(crate) fn read_raw_text(&self, rel: &str) -> Option<(String, u64, bool)> {
+        if let Some(open) = self.open_sources.get(rel) {
+            let hash = engine_core::hash::state_hash64(open.as_bytes());
+            return Some((open.clone(), hash, true));
+        }
+        let bytes = std::fs::read(self.root.join(rel)).ok()?;
+        let hash = engine_core::hash::state_hash64(&bytes);
+        let text = String::from_utf8(bytes).ok()?;
+        Some((text, hash, false))
+    }
+
+    /// Temporarily overlays `text` in `open_sources` during virtual-snapshot verification
+    /// without altering `disk_modules` or require-graph edges.
+    pub(crate) fn set_virtual_source(&mut self, rel: &str, text: String) {
+        self.open_sources.insert(rel.to_owned(), text);
+    }
+
+    /// Restores `open_sources` for `rel` after virtual-snapshot verification.
+    pub(crate) fn restore_virtual_source(&mut self, rel: &str, prev: Option<String>) {
+        if let Some(old) = prev {
+            self.open_sources.insert(rel.to_owned(), old);
+        } else {
+            self.open_sources.remove(rel);
+        }
     }
 
     /// Resolves `spec` (`./wallet`, `../shared/math`, `@self/guard`, `@lib/vec`) from
@@ -168,7 +211,8 @@ impl ModuleIndex {
         }
         let was_known = self.open_sources.contains_key(&rel) || self.disk_modules.contains(&rel);
         self.open_sources.insert(rel.clone(), text.to_owned());
-        let raw = engine_script::requires(text);
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let raw = engine_script::requires(body);
         self.raw_requires.insert(rel.clone(), raw);
         let mut dirty = vec![rel.clone()];
         if self.scanned {
@@ -254,8 +298,9 @@ impl ModuleIndex {
             self.disk_modules.insert(rel.clone());
             if self.scanned && !self.open_sources.contains_key(&rel) {
                 if let Ok(text) = std::fs::read_to_string(self.root.join(&rel)) {
+                    let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
                     self.raw_requires
-                        .insert(rel.clone(), engine_script::requires(&text));
+                        .insert(rel.clone(), engine_script::requires(body));
                 }
                 if !was_on_disk {
                     dirty.extend(self.recompute_all_edges_and_diff());
