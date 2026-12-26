@@ -212,6 +212,66 @@ fn a_2d_view_shows_sprites_exactly_as_painted() {
 /// A sheet cut into slices (ADR 0125's E13-2): a sprite shows a slice by its frame number
 /// or by the slice's name as a part of the image, each at the slice's own size and pivot.
 #[test]
+fn late_sheet_paths_restore_the_named_slice_and_survive_in_flight_reload() {
+    let sheet = |color| image(32, 16, |x, _| if x < 16 { [255, 0, 0, 255] } else { color });
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let import = SpriteImport {
+        slices: vec![SliceImport {
+            name: String::from("right"),
+            rect: [16, 0, 16, 16],
+            pivot: [0.5, 0.5],
+            ..SliceImport::default()
+        }],
+        ..SpriteImport::default()
+    };
+    let (dir, _, ids) = project("late-sheet", &[("sheet.png", sheet(green), import)]);
+    let Some(mut player) = player(&dir, &AssetPaths::new()) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let part = AssetRef::part(ids[0], "right");
+    let world = player.world_mut();
+    camera(world);
+    world.spawn((
+        Transform::IDENTITY,
+        GlobalTransform::IDENTITY,
+        Sprite::new(part),
+    ));
+    let mut game = Slides(None);
+    for _ in 0..3 {
+        player.frame(&mut game).unwrap();
+    }
+    assert_eq!(player.assets().loading(), 0);
+    assert_eq!(player.sprites_recorded().0, 0);
+    let mut paths = AssetPaths::new();
+    paths.insert(part, "art/sheet.png#right");
+    player.assets_mut().add_paths(&paths);
+    assert_eq!(player.assets().loading(), 1);
+    let rgba = capture_with(&mut player, &mut game, 1);
+    assert_eq!(at(&rgba, -0.25, 0.0), green);
+    assert_eq!(at(&rgba, 0.6, 0.0), at(&rgba, 3.0, 0.0));
+
+    // Queue old reads without draining completions. Only the last generation
+    // may publish a texture, even if an old one finishes later.
+    for _ in 0..8 {
+        player.reload_asset(ids[0]);
+    }
+    std::fs::write(dir.join("art/sheet.png"), sheet(blue)).unwrap();
+    player.reload_asset(ids[0]);
+    player.wait_for_assets();
+    for _ in 0..8 {
+        player.frame(&mut game).unwrap();
+    }
+    let rgba = capture_with(&mut player, &mut game, 1);
+    assert_eq!(at(&rgba, -0.25, 0.0), blue);
+    assert_eq!(player.assets().loading(), 0);
+    assert_valid(&player);
+    drop(player);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_sheets_slices_are_drawn_by_frame_and_by_name() {
     // 32 × 16: red on the left 16 pixels, green on the right.
     let sheet = image(32, 16, |x, _| {

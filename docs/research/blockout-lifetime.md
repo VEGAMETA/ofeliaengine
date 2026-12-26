@@ -79,21 +79,41 @@ the fix. Its source and long-term bound remain to be established.
   identity, and skips closing entries. `Videos::update` removes closing entries.
   The prepared video cache has its own byte budget. These are source observations,
   not a simultaneous playback and reload stress measurement.
-- **Open finding, late sprite paths.** `Assets::sprite_slot` stores a missing-path
-  flag in `SpriteImageState::lost`. `add_paths` extends the path table but leaves
-  that flag set, and `load_sprite_image` skips the slot even after `reload`.
-  Verify the sequence “request, register a path, reload, show” before changing
-  the retry policy. Keep truly missing assets from retrying every frame.
 - The memory test intentionally reuses one sprite asset ID. It exercises entity
   ownership, not repeated introduction of distinct assets. Sprite slots are keyed
   by asset and stay for the asset manager's lifetime. Measure that workload
   separately before deciding whether to evict slots and invalidate their handles.
 
+## Late sprite paths and reload
+
+The first reproducer requested a sheet and a named slice before registering
+the file path. Registration queued zero decodes. The slots had cached a missing
+path, and a scene that named only a slice could never supply the whole-file
+entry the loader expected.
+
+- `late_sprite_paths_revive_existing_slots_once` now observes one decode for
+  both slots, stable indices and no duplicate on repeated registration.
+  `late_normal_paths_respect_the_first_lit_request` checks lazy normal maps.
+- `late_sheet_paths_restore_the_named_slice_and_survive_in_flight_reload`
+  renders three frames with no path, registers only `art/sheet.png#right`,
+  checks the green crop, then reloads eight times without draining results.
+  A ninth reload after replacing the image shows blue with zero loads left.
+- `a_scene_loaded_during_play_can_finish_an_image_reload_after_stop`
+  restores the original world and removes the Play entity. The shared asset
+  manager finishes the new 16×16 image instead of publishing the old 32×32 one.
+- `reload_drops_only_unsent_work_for_that_file` models five queued imports
+  and two dispatched jobs. Invalidating three queued imports leaves four
+  outstanding and preserves the order of the other files. Worker results
+  already in transit still go through the generation check.
+- `loader_shutdown_skips_work_waiting_on_the_worker_pool` checks the worker
+  stop flag directly. Already running reads may finish. This test places no
+  time bound on shutdown during a slow disk read.
+
 ## Scope still open
 
-The first pass covers mesh and tint ownership. It does not bound the high-water
-capacity of an editable group's plane storage, the duration of a delayed extraction,
-or the caches of unrelated subsystems. Next stress in-flight asset completions across
-reload, scene replacement during video and audio playback, and cancellation of
-navigation work when a world is replaced. Keep allocator reservations separate from
-live resources in each measurement.
+The first two passes cover mesh and tint ownership, late sprite registration
+and in-flight image reload. They do not bound the high-water capacity of
+editable plane storage, the duration of a delayed extraction or the caches of
+unrelated subsystems. Next stress scene replacement during simultaneous video
+and audio playback, and cancellation of navigation work at world replacement.
+Keep allocator reservations separate from live resources in each measurement.

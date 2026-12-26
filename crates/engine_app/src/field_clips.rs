@@ -903,9 +903,9 @@ fn euler_quat(e: &[f32; 4]) -> [f32; 4] {
     Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll).to_array()
 }
 
-/// Quaternion `q` (x, y, z, w) as Euler angles in degrees as [`euler_quat`] makes them: of
-/// the two sets that make it, the one nearer `near`, each angle a whole number of turns from
-/// where it lands nearest `near`'s.
+/// Converts quaternion `q` (x, y, z, w) to pitch, yaw and roll in degrees
+/// using YXZ rotation order. Chooses the equivalent angles closest to `near`,
+/// including whole turns.
 pub fn euler_near(q: &[f32; 4], near: &[f32; 4]) -> [f32; 4] {
     let (yaw, pitch, roll) = Quat::from_array(*q).normalize().to_euler(EulerRot::YXZ);
     let a = [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()];

@@ -5,6 +5,7 @@ One line per measurement (CLAUDE.md §5). Newest at the top. Hardware refers to 
 
 | Date | Commit | Scene / benchmark | Hardware | Profile | Numbers | Notes |
 |---|---|---|---|---|---|---|
+| 2026-12-26 | `codex/asset-lifetime` | [Late sheet path](../research/blockout-lifetime.md#late-sprite-paths-and-reload) | ref-1 | test | 2 existing slots, 0 → 1 pending decode after registration, still 1 after registering again | Counts unique pending texture keys, excludes timing and memory. |
 | 2026-12-26 | `codex/csg-cook` | [100 Play/Stop cycles](../research/blockout-lifetime.md) | ref-1, RTX and Radeon | test | live GPU allocations and bytes unchanged within each phase, largest live Rust range 45,440 B | `ENGINE_MEMORY_SOAK=1`, 96 samples after 4 warmups. |
 | 2026-12-26 | `codex/csg-cook` | [128 walls with nested door cuts](../research/blockout-lifetime.md) | ref-1 | release | 16.455 ms evaluate, 1.148 ms key and decode, 824,376 B | CPU p50 in memory, 51 samples per path, excludes disk and GPU. |
 | 2026-12-26 | `codex/csg-cook` | `tint_churn_releases_materials_after_the_last_mesh` | ref-1 | test | 4,096 changes, at most 2 extra material slots live during a swap, 0 after final release | Counts live material handles, excluding reserved capacity. |
