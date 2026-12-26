@@ -146,6 +146,118 @@ loading screen), as its owner chooses.
 - Frames are bit-exact against a software decoder, so the decoding itself needs no golden
   images; the conversion and the texture get one.
 
+## Addendum (2026-12-25, E14.6a): Async preparation, shared cache, CPU budget & decode policy
+
+- **Split preparation and opening (`PreparedVideo` / `VideoPlayer::open_prepared`).**
+  Reading WebM bytes, building `FileIndex`, and parsing the AV1 sequence header & metadata
+  run off the render thread in `PreparedVideo::prepare(Arc<[u8]>)`, while the render thread
+  only creates Vulkan textures/decoders via `VideoPlayer::open_prepared`. Multiple players
+  opening the same clip share the immutable `Arc<PreparedVideo>` (bytes + index) while
+  keeping independent playback state.
+- **Bounded clip cache, cancellation & hot-reload generation (`engine_app::Videos`).**
+  `Videos::open_asset` prepares clips asynchronously on a lazily spawned background worker,
+  caches `Arc<PreparedVideo>` by `(AssetId, revision)` under an LRU byte budget (default
+  256 MiB; only unreferenced clips are evicted), cancels in-flight loads when closed early,
+  and rejects stale results after `invalidate_asset` on hot reload. Concurrent opens
+  of one revision share preparation until the last waiter closes. Invalidation fails
+  pending handles explicitly. Scene sources reopen on the new revision.
+- **Shared CPU software decode budget (MT-2 / MT-10).**
+  `Videos` divides a target of `clamp(P / 2, 1, 4)` across new automatic decoders
+  after accounting for active software players. Each needs at least one thread.
+  Staggered opens, explicit thread counts and late GPU fallback can exceed the target.
+  `total_software_threads()` reports the current total of configured rav1d threads.
+- **Hardware decode policy (3A) & build integration.**
+  - Editor: `PlayerSettings::video_decode = true` always.
+  - Built games: `engine_build::plan` discovers `.webm` assets without re-encoding (no new
+    pack format); when `Plan::has_video()` is true, `write_folder` emits `data/build.manifest`
+    (`video_decode = true`) which `engine_app::run` honors automatically.
+  - Manual Rust `Player::new(&settings)` preserves `PlayerSettings::video_decode`.
+  - `ENGINE_VIDEO_DECODE=0` always retains priority and falls back cleanly to `rav1d`.
+- **Left / Future:**
+  - Streaming WebM demuxer for very long videos (reading clusters incrementally without
+    holding the full clip in `Arc<[u8]>`).
+  - HDR video output (`RGBA16F`, PQ/HLG), alpha-channel video, spatial video audio, and
+    subtitles.
+
+## Addendum (2026-12-25, E14.6b): `VideoSource` ECS, private materials, Sprite/Fullscreen, audio routing & Luau
+
+- **Reflected `VideoSource` component (`engine_app::VideoSource`):**
+  Single reflected non-`Pod` component with `video: AssetRef`, `target: VideoTarget`
+  (`MaterialBaseColor`, `MaterialEmissive` default, `Sprite`, `Fullscreen`),
+  `fit: VideoFit` (`Contain` default, `Cover`, `Stretch`), `material_slot: u32`, `playing`,
+  `looping`, `speed`, `sound`, `bus: String` (`"music"` default), `volume: f32` (linear,
+  matching `AudioSource`), `position: f64`, and `restart_on_load: bool`.
+- **Per-entity private material clones:**
+  Binding `MaterialBaseColor` / `MaterialEmissive` clones the entity's resolved
+  `MaterialDesc` into a private `MaterialId` (leaving the shared material untouched so two
+  screens sharing a material play independent clips). On removal, despawn, close, or base
+  material change, the original material is restored and the private `MaterialId` is
+  retired in a deferred queue freed only after GPU `frames-in-flight` complete.
+- **`Sprite` and `Fullscreen` targets:**
+  `VideoTarget::Sprite` feeds the video's bindless texture directly into `Sprites::record`
+  (preserving sorting, flips, color, unlit/lit, and working with no static `Sprite.image`).
+  `VideoTarget::Fullscreen` renders a reusable screen-space `Canvas` after post-processing
+  and before all game UI canvases (`Contain` letterbox, `Cover` UV crop, `Stretch`).
+- **Live audio routing & saves:**
+  Added lock-free `Audio::set_voice_bus` and `VideoPlayer::{set_gain, set_bus,
+  set_sound_enabled}` so changing volume, bus, or mute never restarts the video decoder or
+  resets playback position; unknown bus names fall back to `BusId::MASTER` with a one-time
+  warning. Live playback clocks are written back to `VideoSource.position` each frame and
+  in `before_save`; `after_load` restores at `position` (or `0.0` when `restart_on_load`).
+- **Luau `video.*` API & `.d.luau` types:**
+  Implemented `video.play`, `pause`, `seek`, `is_playing`, `has_ended`, `time`, `duration`,
+  `status` (`Empty | Loading | Ready | Playing | Paused | Ended | Failed`), and `error`
+  backed by a zero-allocation `VideoBridge` resource; commands sent during `Loading` queue
+  until open, `play` after `Ended` restarts from `0.0`, and read/decode errors are reported
+  without crashing. Hardware playback verified `0` steady-state process allocations
+  on RTX 4060 Ti (`1,449` frames) and Radeon 2-CU (`1,076` frames).
+- **Software playback and lifetime checks.** rav1d allocates as it decodes. Even
+  `dav1d_picture_unref` allocates an empty metadata list in rav1d 1.1. Return staged
+  and skipped pictures to the decoder over a bounded channel so the frame thread
+  can stay allocation-free. The forced software test checks that thread separately
+  and reports the process count. The normal test still checks every thread.
+  The C API writes a picture even on EAGAIN and leaves an owning T.35 reference
+  after unref. Release both, and recheck this contract when upgrading rav1d.
+  The isolated `video_memory` test decodes and drops eight 60-picture clips.
+  Retained Rust bytes after warmup dropped from 46,464 to zero.
+  The seek channel holds one request. A full channel leaves the latest seek on
+  the player for a later update. Looping uses the same allocation-free path.
+- **Radeon session replacement.** On ref-1 an immediate fullscreen-to-sprite
+  switch reproduced a static green picture in 3 of 25 isolated runs despite
+  advancing decode timestamps. On AMD, queue new opens while a closing hardware
+  session retires through the usual frame fences. Independent players still
+  run concurrently. No CPU wait is introduced. The same test passed 80 of 80
+  runs after this change. The precise driver cause is unknown.
+
+## Addendum (2026-12-25, E14.6c): Editor tooling, Edit-mode poster cache & `.webm` preview
+
+- **Shared Edit-mode poster-frame cache (`engine_app::video_ecs::PosterCache`):**
+  Keyed by `(AssetId, revision, position_ms)` with a bounded LRU byte budget
+  (`DEFAULT_POSTER_CACHE_BYTES = 64 MiB`). `PreparedVideo::decode_poster_rgba` decodes a
+  single RGBA8 frame on a lazy single-thread `ofelia-video-poster` background worker so
+  Edit mode displays authored poster frames on 3D materials (via per-entity private
+  material clones) and 2D `Sprite`s with **sound OFF** and **0 live `VideoPlayer`
+  instances** (never obscuring the editor viewport with `VideoTarget::Fullscreen`). Multiple
+  screens referencing the same clip at the same authored position share one cached poster
+  texture; hot reload bumps `revision`; Play transitions to live decoding and Stop restores
+  authored scene state and hits the warm poster cache. Pause keeps the decoder and
+  current picture. Resume only restarts screens that were playing. Up to four poster
+  jobs can be outstanding. Posters in use stay pinned until the last screen releases
+  them, even if their combined footprint exceeds the cache budget.
+- **`Add → Video Screen`, `.webm` drag-and-drop & inspector (`engine_editor`):**
+  Added `FileKind::Video` (`icons::VIDEO`), `Add → Video Screen` (16:9 screen +
+  `VideoSource`), undoable `.webm` drag-and-drop onto empty viewport / scene tree (spawning
+  a screen or 2D sprite), onto existing entities (attaching/updating `VideoSource`), and
+  onto `VideoSource.video` fields. Filtered `VideoSource` inspector fields by target and
+  `sound`, and added a zero-allocation `Video Status` diagnostics section displaying live
+  status, actual GPU/CPU decoder + fallback reason, resolution/duration, and audio gain in
+  dB (`Player::video_diagnostics`).
+- **Single active `.webm` inspector preview (`engine_editor::video_view`):**
+  Inspecting a `.webm` file opens a single active preview player (closed on switching
+  selection or entering Play), starting silent until explicit Play, rendering directly via
+  bindless `UiImage`, showing resolution/duration/bit-depth/Opus/decoder+fallback metadata,
+  and coalescing scrub seeks so only the latest requested timestamp reaches the decoder.
+
 ## 8b-1 as built (2026-10-15)
 
 `crates/engine_video`, no GPU yet:

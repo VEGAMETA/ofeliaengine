@@ -68,6 +68,8 @@ pub(crate) enum VoiceChange {
     Position(Vec3, Vec3),
     /// A spatial voice's occlusion (0..1).
     Occlusion(f32),
+    /// Reroute a playing voice to another bus without restarting it (E14.6b).
+    Bus(u16),
 }
 
 #[derive(Clone, Copy)]

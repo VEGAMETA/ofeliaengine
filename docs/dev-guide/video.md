@@ -28,7 +28,55 @@ ffmpeg -i intro.mov -c:v libsvtav1 -preset 6 -crf 30 -g 120 -pix_fmt yuv420p \
   its matrix but without its curve and gamut (ADR 0100).
 - **No transparency yet** (an alpha channel): planned (`docs/status.md`, §6, Video).
 
-## Playing one on the player
+## In the editor and scenes (`VideoSource`)
+
+Place a `.webm` file anywhere in the project; the asset browser tracks it as a `video`
+asset and one-button game builds include it automatically (enabling hardware AV1 decode in
+the built game when the build plan contains `.webm` assets; set `ENGINE_VIDEO_DECODE=0` to
+force the `rav1d` CPU fallback).
+
+- **Add a screen:** use **Add → Video Screen** to spawn a 16:9 screen with a
+  `VideoSource` component, or drag a `.webm` file from the asset browser:
+  - onto empty viewport space or the scene tree to spawn a screen (or a 2D `Sprite` in 2D
+    view);
+  - onto an existing entity or scene tree row to attach or update `VideoSource`;
+  - onto the `VideoSource.video` field in the inspector.
+- **Targets (`VideoTarget`):**
+  - `MaterialEmissive` (default) / `MaterialBaseColor`: binds to a private per-entity
+    material clone on `material_slot` (leaving shared materials untouched so multiple
+    screens play independently).
+  - `Sprite`: plays directly on the entity's 2D `Sprite` (no static `Sprite.image` needed).
+  - `Fullscreen`: draws after post-processing and before game UI using `VideoFit`
+    (`Contain`, `Cover`, or `Stretch`).
+- **Audio & saves:** `sound`, `bus` (default `"music"`, unknown bus falls back to
+  `"master"`), and linear `volume` (matching `AudioSource`, with dB shown in the inspector)
+  update live without restarting the decoder or resetting playback time. Playback
+  `position` is saved automatically; set `restart_on_load = true` to restart from `0.0` on
+  save load.
+- **Edit mode & preview:** in Edit mode, scene videos stay silent (zero live decoders) and
+  display poster frames from a shared `(asset, revision, position)` cache. Selecting a
+  `.webm` file in the asset browser opens a single inspector preview with resolution,
+  duration, bit depth, Opus track, active GPU/CPU decoder (plus fallback reason), Play/Pause
+  (silent until played), Loop, and a coalescing scrub bar.
+
+## Luau scripting (`video.*`)
+
+```luau
+video.play(screen)
+video.pause(screen)
+video.seek(screen, 2.5)
+if video.status(screen) == "Playing" and not video.has_ended(screen) then
+    local t = video.time(screen)
+    local d = video.duration(screen)
+end
+local err = video.error(screen) -- string? when status == "Failed"
+```
+
+Statuses are `"Empty"`, `"Loading"`, `"Ready"`, `"Playing"`, `"Paused"`, `"Ended"`, and
+`"Failed"`. Commands sent while `"Loading"` are queued and applied on open; `video.play`
+after `"Ended"` restarts from `0.0`.
+
+## Playing one directly on the player (low-level Rust API)
 
 Ask the player for the GPU's decode queue (it costs a little device creation; without
 it videos decode on the CPU):
@@ -122,8 +170,10 @@ Measured on ref-1 (2026-10-16), a 1080p30 and a 2160p30 10-bit stream, each new 
 | Conversion, 2160p 10-bit | 0.17 ms | 4.3 ms |
 | CPU, a frame (update), median / p99 | 1 µs / 0.2 ms | 1 µs / 0.1 ms |
 
-- On the CPU path (rav1d), the decoding runs on worker threads (half the cores, at most
-  eight) and each picture is copied to the GPU: 3 MB at 1080p, 0.2 ms of the frame's CPU
+- On the CPU path (rav1d), the player shares a target of half the physical cores
+  (up to four) across new automatic decoders. Each needs at least one thread and
+  already running decoders keep their allocation. Each picture is copied to the GPU,
+  3 MB at 1080p, 0.2 ms of the frame's CPU
   time and 0.26 ms of the RTX's.
 - A paused video costs nothing; a video with no new picture this frame costs nothing on
   the GPU.

@@ -60,6 +60,8 @@ pub const TEXTURE: &str = "\u{F02E9}";
 pub const MESH: &str = "\u{F0831}";
 /// Sound (`md-music_note`).
 pub const AUDIO: &str = "\u{F0387}";
+/// Video file or `VideoSource` screen (`md-video`).
+pub const VIDEO: &str = "\u{F0567}";
 /// A sound in the world, an `AudioSource3D` (`md-speaker`).
 pub const SPEAKER: &str = "\u{F04C3}";
 /// A sound heard as it is, an `AudioSource`: music, the UI (`md-volume_high`).

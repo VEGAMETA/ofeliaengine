@@ -663,6 +663,7 @@ impl Renderer {
                         }
                     }
                     VoiceChange::Occlusion(occlusion) => v.occlusion = occlusion,
+                    VoiceChange::Bus(bus) => v.bus = bus,
                 }
             }
             Command::Bus { bus, change } => {

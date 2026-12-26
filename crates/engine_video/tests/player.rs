@@ -370,6 +370,15 @@ fn loops_and_speed() {
     assert!(run.ended);
     println!("at twice the speed: ended after {} frames", run.frame);
     assert!(run.frame <= 66, "{} frames", run.frame);
+
+    // Scrub and replay in a single editor frame. The old Ended state must not
+    // switch the preview button back to Play before the decoder advances.
+    run.video.seek(0.75);
+    run.video.play();
+    assert!(run.video.is_playing());
+    assert!(!run.video.has_ended());
+    run.frame(&mut bed, None, FRAME, false);
+    assert!((run.video.time() - 0.75).abs() < 1e-6);
     run.destroy(&mut bed, None);
     assert_eq!(bed.finish(&instance), 0, "validation errors");
 }

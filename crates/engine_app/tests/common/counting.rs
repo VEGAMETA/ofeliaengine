@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 pub struct CountingAllocator;
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+// Zero means the normal whole-process assertion. An explicit thread scope is
+// used only by the forced software video test, which also reports process totals.
+static MEASURE_THREAD: AtomicU32 = AtomicU32::new(0);
+static MEASURED: AtomicUsize = AtomicUsize::new(0);
 /// While set, the threads that allocate are noted (the first few).
 static NOTING: AtomicBool = AtomicBool::new(false);
 static THREADS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
@@ -75,6 +80,11 @@ fn count() {
     if NOTING.load(Ordering::Relaxed) {
         // SAFETY: a plain query.
         let id = unsafe { GetCurrentThreadId() };
+        let target = MEASURE_THREAD.load(Ordering::Relaxed);
+        if target != 0 && id != target {
+            return;
+        }
+        MEASURED.fetch_add(1, Ordering::Relaxed);
         for slot in &THREADS {
             match slot.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => break,
@@ -120,6 +130,17 @@ unsafe impl GlobalAlloc for CountingAllocator {
 /// inside) and asserts there are none, naming the threads that allocated.
 pub fn assert_steady_state(player: &mut engine_app::Player, game: &mut crate::common::Cubes) {
     assert_steady_state_once(player, game, |_| true);
+}
+
+/// Exercise the same warmup, frame count and diagnostics with an allocating codec.
+pub fn assert_frame_thread_steady_state(
+    player: &mut engine_app::Player,
+    game: &mut crate::common::Cubes,
+) {
+    // SAFETY: a plain query. The test binary runs one isolated measurement.
+    MEASURE_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+    assert_steady_state(player, game);
+    MEASURE_THREAD.store(0, Ordering::Relaxed);
 }
 
 /// [`assert_steady_state`], the warm-up also lasting until `settled` says the scene has
@@ -170,6 +191,7 @@ pub fn assert_steady_state_each(
         traces.reserve(TRACED);
     }
     TRACE_ASKED.store(0, Ordering::Relaxed);
+    MEASURED.store(0, Ordering::Relaxed);
     NOTING.store(true, Ordering::Relaxed);
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     let measured = Instant::now();
@@ -180,8 +202,14 @@ pub fn assert_steady_state_each(
             rendered += 1;
         }
     }
-    let allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
+    let process = ALLOCATIONS.load(Ordering::Relaxed) - before;
     NOTING.store(false, Ordering::Relaxed);
+    let allocations = if MEASURE_THREAD.load(Ordering::Relaxed) == 0 {
+        process
+    } else {
+        println!("{process} allocations across the process, checking the frame thread");
+        MEASURED.load(Ordering::Relaxed)
+    };
     let threads: Vec<(u32, String)> = THREADS
         .iter()
         .map(|t| t.load(Ordering::Relaxed))
