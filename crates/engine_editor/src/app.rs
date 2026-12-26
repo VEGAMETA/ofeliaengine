@@ -500,6 +500,8 @@ const PROFILER_TAB: usize = 5;
 const SAVES_TAB: usize = 6;
 const LOC_TAB: usize = 7;
 const NET_TAB: usize = 8;
+/// The bottom bar's References tab: cross-file Luau symbol references (ADR 0128).
+const REFERENCES_TAB: usize = 9;
 /// The bottom tab of the script debugger's panel (ADR 0119 E9-1b-3).
 const DEBUGGER_TAB: usize = 2;
 /// The bottom bar's Audio tab: the mixer (E11-1).
@@ -1493,6 +1495,7 @@ struct CommandIds {
     save_inspector: CommandId,
     translations: CommandId,
     multiplayer: CommandId,
+    references: CommandId,
     multiplayer_toggle: CommandId,
     multiplayer_step: CommandId,
     open_tracy: CommandId,
@@ -1790,6 +1793,7 @@ fn commands() -> (Commands, CommandIds) {
         save_inspector: c.register("view.saves", "View", "Save Games and Cloud"),
         translations: c.register("view.translations", "View", "Localization Table"),
         multiplayer: c.register("view.multiplayer", "View", "Multiplayer"),
+        references: c.register("view.references", "View", "References"),
         multiplayer_toggle: c.register(
             "multiplayer.toggle",
             "Multiplayer",
@@ -4576,6 +4580,7 @@ struct Editor {
     save_inspector: crate::data::Saves,
     translations: crate::data::Localization,
     multiplayer: crate::data::Multiplayer,
+    references: crate::references::ReferencesPanel,
     profiler_text: crate::profile::ProfilerText,
     /// The scene dock shows the History (E6-4) instead of the tree; its rows (name, the
     /// scene when another tab's, done, current), made with the frame.
@@ -5789,6 +5794,7 @@ impl Editor {
             save_inspector: crate::data::Saves::default(),
             translations: crate::data::Localization::default(),
             multiplayer: crate::data::Multiplayer::default(),
+            references: crate::references::ReferencesPanel::default(),
             profiler_text: crate::profile::ProfilerText::default(),
             pending_assets: AssetPaths::new(),
             history: {
@@ -9138,6 +9144,7 @@ impl Editor {
                     "Localization"
                 },
                 "Multiplayer",
+                self.references.tab_label.as_str(),
             ],
             active_bottom: self.bottom,
             output: output_view,
@@ -9150,6 +9157,7 @@ impl Editor {
                 Some(NET_TAB) => Some(&self.multiplayer.panel),
                 _ => None,
             },
+            references: (self.bottom == Some(REFERENCES_TAB)).then_some(&self.references),
             mixer: mixer_view,
             animation: animation_view,
             debugger: debugger_view,
@@ -9875,10 +9883,32 @@ impl Editor {
                 SAVES_TAB => self.run(world, self.ids.save_inspector),
                 LOC_TAB => self.run(world, self.ids.translations),
                 NET_TAB => self.run(world, self.ids.multiplayer),
+                REFERENCES_TAB => self.run(world, self.ids.references),
                 _ => self.say(String::from(
                     "Only the Output, the Tasks, the Debugger, the Audio mixer and the Profiler \
                      are there yet (ADR 0107's phases)",
                 )),
+            }
+        }
+        if let Some(action) = response.ref_action {
+            match action {
+                crate::references::RefAction::ToggleGroup(group) => {
+                    self.references.toggle_group(group);
+                }
+                crate::references::RefAction::Jump(row) => {
+                    if let Some((module, line, col)) = self.references.pick(row) {
+                        let path = PathBuf::from(module);
+                        self.open_script(world, &path, Some((line as usize + 1, col as usize + 1)));
+                    }
+                }
+                crate::references::RefAction::Close => {
+                    if self.bottom == Some(REFERENCES_TAB) {
+                        self.bottom = None;
+                    }
+                    if let Some(checker) = self.checkers.of(Language::Luau) {
+                        checker.cancel_references();
+                    }
+                }
             }
         }
         if self.bottom == Some(NET_TAB) {
@@ -10305,6 +10335,19 @@ impl Editor {
         {
             self.history.revert(world, drag.merge);
             self.put_back_files();
+        }
+        // Escape closes the References panel when no popup, text edit, or drag takes it.
+        if self.bottom == Some(REFERENCES_TAB)
+            && self.ui.input().keys.contains(&UiKey::Escape)
+            && self.command_palette.is_none()
+            && self.ui.editing().is_none()
+            && self.drag.is_none()
+            && !self.code_focus
+        {
+            self.bottom = None;
+            if let Some(checker) = self.checkers.of(Language::Luau) {
+                checker.cancel_references();
+            }
         }
         // The shortcuts; while a field is typed in, only saving and Play's and the steps'
         // function keys (the rest are the field's: the Debugger's Evaluate line keeps the
@@ -17061,6 +17104,8 @@ impl Editor {
             ids.find_previous,
             ids.go_to_line,
             ids.go_to_definition,
+            ids.find_references,
+            ids.references,
             ids.find_in_files,
             ids.toggle_breakpoint,
             ids.logpoint,
@@ -17188,6 +17233,20 @@ impl Editor {
                         if chord == Chord::key(Key::Escape) && script.find.is_some() =>
                     {
                         script.find = None;
+                        Effect::Taken
+                    }
+                    // Escape closes the References bottom panel when the code editor has no
+                    // secondary carets or selection to collapse first.
+                    Stroke::Key(chord)
+                        if chord == Chord::key(Key::Escape)
+                            && self.bottom == Some(REFERENCES_TAB)
+                            && script.doc.carets().len() <= 1
+                            && script.doc.primary().is_empty() =>
+                    {
+                        self.bottom = None;
+                        if let Some(checker) = self.checkers.of(Language::Luau) {
+                            checker.cancel_references();
+                        }
                         Effect::Taken
                     }
                     Stroke::Key(chord) => match script::key(&mut script.doc, chord, page) {
@@ -17953,7 +18012,8 @@ impl Editor {
     /// checker a moment after it changed ([`script::CHECK_AFTER`]), and what came back put
     /// with the text it was of; a checker started with its language's first tab.
     fn tick_checker(&mut self, world: &World) {
-        if self.scripts.is_empty() {
+        if self.scripts.is_empty() && self.checkers.luau.is_none() && self.checkers.slang.is_none()
+        {
             return;
         }
         let now = Instant::now();
@@ -17982,6 +18042,10 @@ impl Editor {
                 crate::checker::Answer::Checked(checked) => checked,
                 crate::checker::Answer::Defined(found) => {
                     defined = Some(found);
+                    continue;
+                }
+                crate::checker::Answer::References { id, report } => {
+                    self.references.finish(id, report);
                     continue;
                 }
                 crate::checker::Answer::Signature { stamp, found } => {
@@ -18089,6 +18153,50 @@ impl Editor {
         };
         let pos = at.unwrap_or(s.doc.primary().head);
         checker.definition(&s.module(), s.doc.text(), (pos.line as u32, pos.col as u32));
+    }
+
+    /// Shift+F12 in a Luau tab: starts an asynchronous cross-file Find All References query
+    /// (ADR 0128), cancelling any earlier in-flight request and giving unsaved open buffers
+    /// precedence over disk.
+    fn ask_code_references(&mut self, at: Option<Pos>) {
+        let Some(k) = self.active_script.filter(|&k| k < self.scripts.len()) else {
+            return;
+        };
+        if self.scripts[k].language != Language::Luau {
+            self.say(String::from("Find References works in Luau tabs"));
+            return;
+        }
+        let module = self.scripts[k].module();
+        let text = self.scripts[k].doc.text();
+        let pos = at.unwrap_or(self.scripts[k].doc.primary().head);
+        // Sync all open unsaved Luau tabs and `.luaurc` tabs before querying.
+        let open_overrides: Vec<(String, String)> = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| {
+                i != k
+                    && (s.language == Language::Luau
+                        || s.path
+                            .file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(".luaurc")))
+            })
+            .map(|(_, s)| (s.module(), s.doc.text()))
+            .collect();
+        let Some(checker) = self
+            .checkers
+            .start(Language::Luau, &self.root, &self.script_types)
+        else {
+            self.say(String::from("Luau analyzer is not available"));
+            return;
+        };
+        for (name, src) in open_overrides {
+            checker.set_source(&name, src);
+        }
+        let id = checker.references(&module, text, (pos.line as u32, pos.col as u32));
+        self.references
+            .begin(id, &module, pos.line as u32, pos.col as u32);
+        self.bottom = Some(REFERENCES_TAB);
     }
 
     /// The code bar's count clicked: the caret to the next thing the checker found after
@@ -24106,6 +24214,12 @@ impl Editor {
                 self.multiplayer.open();
                 Some(NET_TAB)
             };
+        } else if id == ids.references {
+            self.bottom = if self.bottom == Some(REFERENCES_TAB) {
+                None
+            } else {
+                Some(REFERENCES_TAB)
+            };
         } else if id == ids.translations {
             self.bottom = if self.bottom == Some(LOC_TAB) {
                 None
@@ -24859,7 +24973,16 @@ impl Editor {
                 }
             }
         } else if id == ids.find_references {
-            self.find_references(world);
+            let in_luau = (self.code_focus || !self.dock_focus)
+                && self
+                    .active_script
+                    .and_then(|k| self.scripts.get(k))
+                    .is_some_and(|s| s.language == Language::Luau);
+            if in_luau {
+                self.ask_code_references(None);
+            } else {
+                self.find_references(world);
+            }
         } else if id == ids.make_prefab {
             self.make_prefab(world);
         } else if id == ids.unpack_prefab {
@@ -25173,6 +25296,22 @@ impl Editor {
                     || folder.is_some_and(|name| {
                         name.eq_ignore_ascii_case(std::ffi::OsStr::new(SETTINGS_FOLDER))
                     });
+                if let Some(luau) = self.checkers.luau.as_ref() {
+                    if event.kind == engine_platform::fs_watch::FileEventKind::Rescan {
+                        luau.notify_disk_change("");
+                    } else if let Ok(rel) = event.path.strip_prefix(&self.root) {
+                        let is_luau = rel
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("luau"));
+                        let is_luaurc = rel
+                            .file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(".luaurc"));
+                        if is_luau || is_luaurc {
+                            let rel_str = rel.to_string_lossy().replace('\\', "/");
+                            luau.notify_disk_change(&rel_str);
+                        }
+                    }
+                }
                 self.assets_changed = Some(Instant::now());
             }
         }
@@ -32333,6 +32472,11 @@ impl Editor {
                 let _ = std::fs::rename(meta_from, meta_to);
             }
         }
+        if (entry.path.ends_with(".luau") || path.ends_with(".luau"))
+            && let Some(luau) = self.checkers.luau.as_ref()
+        {
+            luau.notify_disk_move(&entry.path, path);
+        }
         // The database at once (the folder's watcher would scan it a moment later).
         self.asset_db.scan();
         if let Err(e) = self.asset_db.save() {
@@ -36089,6 +36233,18 @@ impl<G> EditorGame<G> {
             doc.picked.clone(),
             shared.sheet_status.clone(),
         ))
+    }
+
+    /// Opens script `path` (project-relative) in a code tab, optionally placing the caret
+    /// at 1-based `(line, column)`.
+    pub fn open_script(&mut self, world: &World, path: &Path, at: Option<(usize, usize)>) {
+        self.shared.borrow_mut().open_script(world, path, at);
+    }
+
+    /// Whether the References panel holds finished results (not busy and non-empty).
+    pub fn references_ready(&self) -> bool {
+        let shared = self.shared.borrow();
+        !shared.references.busy && !shared.references.rows.is_empty()
     }
 
     /// Runs an editor command by its stable name (`edit.undo`, `edit.redo`, `file.save`,
@@ -54869,6 +55025,141 @@ return Coin
         ed.inspected = None;
         ed.follow_video_view();
         assert!(ed.video_view.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn luau_shift_f12_references_panel_jump_fold_and_stale_cancellation() {
+        let dir =
+            std::env::temp_dir().join(format!("ofelia-editor-luau-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts/shared")).unwrap();
+        std::fs::write(
+            dir.join(".luaurc"),
+            r#"{"aliases":{"Shared":"scripts/shared"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/shared/math.luau"),
+            "--!strict\nlocal M = {}\nfunction M.double(n: number): number\n    return n * 2\nend\nreturn M\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/user.luau"),
+            "--!strict\nlocal M = require(\"@shared/math\")\nlocal x = M.double(4)\nlocal d = M[\"double\"]\nreturn x\n",
+        )
+        .unwrap();
+
+        let mut world = World::new();
+        let mut ed = Editor::new(
+            [1280, 720],
+            dir.clone(),
+            None,
+            AssetId::new(),
+            AssetPaths::new(),
+        )
+        .unwrap();
+        ed.asset_db.scan();
+
+        // Open both scripts; make an unsaved edit in `user.luau` adding a second `M.double(8)` call.
+        ed.open_script(&world, Path::new("scripts/user.luau"), Some((1, 1)));
+        let user_tab = ed.active_script.unwrap();
+        ed.scripts[user_tab].doc = crate::code::Document::new(
+            "--!strict\nlocal M = require(\"@shared/math\")\nlocal x = M.double(4)\nlocal y = M.double(8)\nlocal d = M[\"double\"]\nreturn x + y\n",
+        );
+
+        ed.open_script(&world, Path::new("scripts/shared/math.luau"), Some((3, 12)));
+        assert!(ed.code_focus);
+
+        // Trigger Shift+F12 via actual keyboard chord inside the focused Luau code tab
+        // (verifying `editor_command` passes `ids.find_references` through `code_frame`!).
+        const F12: (u16, u16) = (0x7B, 0x58);
+        chord(&mut ed, &mut world, &[SHIFT, F12]);
+        assert_eq!(ed.bottom, Some(REFERENCES_TAB));
+        assert!(ed.references.busy);
+        let first_id = ed.references.request_id;
+        assert!(first_id > 0);
+
+        // Wait for async Checker reply (bounded loop).
+        let timer = engine_platform::time::HighResTimer::new().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ed.references.busy && Instant::now() < deadline {
+            ed.tick_checker(&world);
+            let _ = timer.sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!ed.references.busy, "async references query should finish");
+        assert!(
+            ed.references.title.contains("double"),
+            "unexpected title: {}",
+            ed.references.title
+        );
+        // Should find 3 semantic matches (1 in math.luau + 2 in unsaved user.luau) and 1 dynamic (`M["double"]`).
+        let match_rows: Vec<(usize, String, u32, engine_luau_analysis::ReferenceKind)> = ed
+            .references
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| match &r.kind {
+                crate::references::RefRowKind::Match {
+                    module, line, kind, ..
+                } => Some((i, module.clone(), *line, *kind)),
+                _ => None,
+            })
+            .collect();
+        let semantic_count = match_rows
+            .iter()
+            .filter(|(_, _, _, k)| *k != engine_luau_analysis::ReferenceKind::PotentialDynamic)
+            .count();
+        let dynamic_count = match_rows
+            .iter()
+            .filter(|(_, _, _, k)| *k == engine_luau_analysis::ReferenceKind::PotentialDynamic)
+            .count();
+        assert_eq!(
+            semantic_count, 3,
+            "unsaved edit must be included: {match_rows:?}"
+        );
+        assert_eq!(
+            dynamic_count, 1,
+            "bracket lookup must be separated: {match_rows:?}"
+        );
+
+        // Fold and unfold group 0 changes visible rows deterministically.
+        let all_visible = ed.references.visible.len();
+        ed.references.toggle_group(0);
+        assert!(ed.references.visible.len() < all_visible);
+        ed.references.toggle_group(0);
+        assert_eq!(ed.references.visible.len(), all_visible);
+
+        // Picking a match row in `scripts/user.luau` jumps to that script and line!
+        let user_row = match_rows
+            .iter()
+            .find(|(_, m, line, k)| {
+                m == "scripts/user.luau"
+                    && *line == 3
+                    && *k != engine_luau_analysis::ReferenceKind::PotentialDynamic
+            })
+            .unwrap()
+            .0;
+        let (target_mod, target_line, target_col) = ed.references.pick(user_row).unwrap();
+        let target_path = PathBuf::from(target_mod);
+        ed.open_script(
+            &world,
+            &target_path,
+            Some((target_line as usize + 1, target_col as usize + 1)),
+        );
+        let active = &ed.scripts[ed.active_script.unwrap()];
+        assert_eq!(active.module(), "scripts/user.luau");
+        assert_eq!(active.doc.primary().head.line, 3);
+
+        // Stale reply (older request_id) must be dropped cleanly.
+        assert!(!ed.references.finish(first_id.wrapping_sub(1), None));
+        assert!(ed.references.title.contains("double"));
+
+        // Drawing one frame with `REFERENCES_TAB` open succeeds cleanly, and Escape closes it.
+        ed.update(&mut world);
+        chord(&mut ed, &mut world, &[ESCAPE]);
+        assert_eq!(ed.bottom, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

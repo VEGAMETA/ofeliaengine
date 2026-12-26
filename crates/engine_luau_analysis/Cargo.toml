@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 engine_core.workspace = true
+# Shared Luau require-by-string resolver (`.luaurc`, `@self`, `init.luau`, `requires` scanner; ADR 0128).
+engine_script.workspace = true
 # The Luau 0.736 libraries Analysis links against (Ast, Config, Compiler, VM), built once
 # by mlua-sys's vendored sources (luau0-src, MIT): the same ones `engine_script` runs, with
 # the features its `mlua/luau-jit` gives them, so no build resolves them otherwise

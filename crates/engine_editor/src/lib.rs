@@ -52,6 +52,7 @@ mod prefabs;
 mod profile;
 mod project_input;
 mod project_physics;
+mod references;
 mod script;
 mod session;
 mod sheet;

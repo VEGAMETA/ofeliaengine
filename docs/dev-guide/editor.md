@@ -179,7 +179,7 @@ editor = ["dep:engine_editor"]
 | Go to a scene object (the palette with `@`) | Ctrl+P |
 | Find an asset (the palette with `#`) | Ctrl+Shift+P, then `#` |
 | Rename the picked file (after a click in the FileSystem dock) | F2 |
-| Where the picked asset is used | Shift+F12 |
+| Where the picked asset is used (FileSystem dock) or cross-file Luau symbol references (code tab) | Shift+F12 |
 | The mixer (the Audio tab), open or closed | Alt+A |
 | Play or stop the picked sound; pick the next file (after a click in the FileSystem dock) | Space; the arrows |
 | Stop the sound playing | Escape |
@@ -1349,7 +1349,8 @@ ones `luau-analyze` and VS Code's luau-lsp use:
 
 **Rest the mouse on a name** for half a second to see its type.
 
-- **F12** (or Ctrl+click) goes to where a name is defined, in another script too.
+- **F12** (or Ctrl+click) goes to where a name is defined, in another script too (resolving `./`, `../`, `@self`, `.luaurc` aliases, and `init.luau` with the same rules as the runtime).
+- **Shift+F12** opens the bottom **References** panel with every semantic occurrence of the symbol under the caret across the project (grouped by file, respecting unsaved open tabs, with a separate **Potential / Dynamic** section for `t["name"]`, `e:send("...")`, and `self:after(_, "...")` matches; click a row to jump, Escape to close).
 - **Ctrl+Shift+F** finds text in every script of the project. The palette lists each line
   that has it; Enter opens one there, the match selected.
 - **Inside a call's parentheses**, its signature shows above the line, the argument you

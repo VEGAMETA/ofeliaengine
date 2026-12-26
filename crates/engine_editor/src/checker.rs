@@ -4,10 +4,12 @@
 //! moment after the text changes; the findings come back with the text's version, so
 //! findings made for older text are known as such.
 
-use engine_luau_analysis::{Analysis, Completion, Diagnostic, Solver};
+use engine_luau_analysis::{Analysis, Completion, Diagnostic, ReferenceReport, Solver};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -45,12 +47,26 @@ enum Job {
         stamp: Stamp,
         at: (u32, u32),
     },
+    /// Module `name` holds `text` in memory without running a full diagnostic check.
+    SetSource { name: String, text: String },
     /// Where what is at a place in it is defined (F12, Ctrl+click).
     Definition {
         name: String,
         text: String,
         at: (u32, u32),
     },
+    /// Every semantic and potential-dynamic reference to the symbol at `at` (Shift+F12).
+    References {
+        id: u64,
+        name: String,
+        text: String,
+        at: (u32, u32),
+        cancel: Arc<AtomicBool>,
+    },
+    /// A `.luau` or `.luaurc` file on disk changed (created, edited, or deleted).
+    DiskChange(String),
+    /// A `.luau` or `.luaurc` file on disk moved or was renamed.
+    DiskMove { old: String, new: String },
 }
 
 /// What the checker answers.
@@ -75,6 +91,11 @@ pub(crate) enum Answer {
     Signature {
         stamp: Stamp,
         found: Option<(String, (usize, usize))>,
+    },
+    /// Every reference found for request `id` (`None` when no symbol sits at the cursor).
+    References {
+        id: u64,
+        report: Option<ReferenceReport>,
     },
 }
 
@@ -129,6 +150,20 @@ pub(crate) trait Analyzer {
     fn definition(&mut self, _name: &str, _line: u32, _byte: u32) -> Option<(String, u32, u32)> {
         None
     }
+    /// Every semantic and potential-dynamic reference to the symbol at `(line, byte)`.
+    fn references(
+        &mut self,
+        _name: &str,
+        _line: u32,
+        _byte: u32,
+        _cancel: &AtomicBool,
+    ) -> Option<ReferenceReport> {
+        None
+    }
+    /// A file on disk was created, modified, or removed.
+    fn notify_disk_change(&mut self, _path: &str) {}
+    /// A file on disk was moved or renamed.
+    fn notify_disk_move(&mut self, _old: &str, _new: &str) {}
     /// The types every module sees are `text`'s definitions from now on.
     fn set_definitions(&mut self, _text: &str) {}
 }
@@ -215,6 +250,25 @@ impl Analyzer for LuauAnalyzer {
         self.analysis.definition(name, line, byte)
     }
 
+    fn references(
+        &mut self,
+        name: &str,
+        line: u32,
+        byte: u32,
+        cancel: &AtomicBool,
+    ) -> Option<ReferenceReport> {
+        self.analysis
+            .references_cancellable(name, line, byte, cancel)
+    }
+
+    fn notify_disk_change(&mut self, path: &str) {
+        self.analysis.notify_disk_change(path);
+    }
+
+    fn notify_disk_move(&mut self, old: &str, new: &str) {
+        self.analysis.notify_disk_move(old, new);
+    }
+
     fn set_definitions(&mut self, text: &str) {
         let Some(mut analysis) = Analysis::new(&self.root, Solver::Old) else {
             return;
@@ -232,6 +286,8 @@ pub(crate) struct Checker {
     jobs: Option<mpsc::Sender<Job>>,
     done: mpsc::Receiver<Answer>,
     thread: Option<JoinHandle<()>>,
+    ref_seq: Cell<u64>,
+    ref_cancel: RefCell<Option<Arc<AtomicBool>>>,
 }
 
 impl Checker {
@@ -312,10 +368,38 @@ impl Checker {
                                     return;
                                 }
                             }
+                            Job::SetSource { name, text } => {
+                                analysis.set_source(&name, &text);
+                            }
+                            Job::DiskChange(path) => {
+                                analysis.notify_disk_change(&path);
+                            }
+                            Job::DiskMove { old, new } => {
+                                analysis.notify_disk_move(&old, &new);
+                            }
                             Job::Definition { name, text, at } => {
                                 analysis.set_source(&name, &text);
                                 let found = analysis.definition(&name, at.0, at.1);
                                 if finished.send(Answer::Defined(found)).is_err() {
+                                    return;
+                                }
+                            }
+                            Job::References {
+                                id,
+                                name,
+                                text,
+                                at,
+                                cancel,
+                            } => {
+                                if cancel.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                analysis.set_source(&name, &text);
+                                let report = analysis.references(&name, at.0, at.1, &cancel);
+                                if cancel.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if finished.send(Answer::References { id, report }).is_err() {
                                     return;
                                 }
                             }
@@ -355,6 +439,8 @@ impl Checker {
             jobs: Some(jobs),
             done,
             thread: Some(thread),
+            ref_seq: Cell::new(0),
+            ref_cancel: RefCell::new(None),
         })
     }
 
@@ -424,6 +510,60 @@ impl Checker {
         }
     }
 
+    /// Updates module `name`'s unsaved source in memory without queuing a diagnostic check.
+    pub(crate) fn set_source(&self, name: &str, text: String) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::SetSource {
+                name: name.to_owned(),
+                text,
+            });
+        }
+    }
+
+    /// Starts an asynchronous Find All References query, cancelling any previous in-flight
+    /// query and returning the monotonically increasing request id.
+    pub(crate) fn references(&self, name: &str, text: String, at: (u32, u32)) -> u64 {
+        self.cancel_references();
+        let id = self.ref_seq.get().wrapping_add(1).max(1);
+        self.ref_seq.set(id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.ref_cancel.borrow_mut() = Some(Arc::clone(&cancel));
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::References {
+                id,
+                name: name.to_owned(),
+                text,
+                at,
+                cancel,
+            });
+        }
+        id
+    }
+
+    /// Signals cancellation to any in-flight Find All References query.
+    pub(crate) fn cancel_references(&self) {
+        if let Some(prev) = self.ref_cancel.borrow_mut().take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Notifies the incremental module index of a disk create/modify/delete event.
+    pub(crate) fn notify_disk_change(&self, path: &str) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::DiskChange(path.to_owned()));
+        }
+    }
+
+    /// Notifies the incremental module index of a disk rename/move event.
+    pub(crate) fn notify_disk_move(&self, old: &str, new: &str) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::DiskMove {
+                old: old.to_owned(),
+                new: new.to_owned(),
+            });
+        }
+    }
+
     /// Module `name` is the folder's again.
     pub(crate) fn forget(&self, name: &str) {
         if let Some(jobs) = &self.jobs {
@@ -439,7 +579,8 @@ impl Checker {
 
 impl Drop for Checker {
     fn drop(&mut self) {
-        // The queue closed, the thread ends after its check.
+        // Cancel any in-flight cross-file scan before closing the queue and joining.
+        self.cancel_references();
         self.jobs = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

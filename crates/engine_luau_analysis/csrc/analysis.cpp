@@ -3,6 +3,8 @@
 // lint warnings), the engine's type definitions loaded into its globals. Nothing throws
 // across: Luau's own exceptions become one diagnostic.
 
+#include "analysis.hpp"
+
 #include "Luau/AstQuery.h"
 #include "Luau/Autocomplete.h"
 #include "Luau/BuiltinDefinitions.h"
@@ -16,120 +18,11 @@
 
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
-#include <unordered_map>
 #include <vector>
-
-namespace
-{
-
-// A module's name is its path from the project's folder, with `/`.
-struct ProjectFiles : Luau::FileResolver
-{
-    std::string root;
-    std::unordered_map<std::string, std::string> open;
-
-    std::optional<std::string> text(const std::string& name) const
-    {
-        if (auto it = open.find(name); it != open.end())
-            return it->second;
-        std::ifstream file(root + "/" + name, std::ios::binary);
-        if (!file)
-            return std::nullopt;
-        std::ostringstream out;
-        out << file.rdbuf();
-        return out.str();
-    }
-
-    std::optional<Luau::SourceCode> readSource(const Luau::ModuleName& name) override
-    {
-        auto source = text(name);
-        if (!source)
-            return std::nullopt;
-        return Luau::SourceCode{*source, Luau::SourceCode::Module};
-    }
-
-    // `require("./door")` and `require("../shared/math")`: by string, from the requiring
-    // module's folder, `name.luau` or `name/init.luau` (Luau's require by string). Aliases
-    // (`@game/…` from `.luaurc`) come with the engine's scripts (ADR 0114).
-    std::optional<Luau::ModuleInfo> resolveModule(
-        const Luau::ModuleInfo* context,
-        Luau::AstExpr* expr,
-        const Luau::TypeCheckLimits&
-    ) override
-    {
-        auto* string = expr ? expr->as<Luau::AstExprConstantString>() : nullptr;
-        if (!string || !context)
-            return std::nullopt;
-        std::string path(string->value.data, string->value.size);
-        if (path.rfind("./", 0) != 0 && path.rfind("../", 0) != 0)
-            return std::nullopt;
-        std::string from = context->name;
-        size_t slash = from.find_last_of('/');
-        std::string joined = slash == std::string::npos ? path : from.substr(0, slash + 1) + path;
-        std::string name = normalize(joined);
-        if (name.empty())
-            return std::nullopt;
-        for (const std::string& candidate : {name + ".luau", name + "/init.luau"})
-        {
-            if (open.count(candidate) || std::ifstream(root + "/" + candidate, std::ios::binary))
-                return Luau::ModuleInfo{candidate};
-        }
-        return std::nullopt;
-    }
-
-    std::string getHumanReadableModuleName(const Luau::ModuleName& name) const override
-    {
-        return name;
-    }
-
-    // `a/./b/../c` → `a/c`; empty when it climbs out of the project.
-    static std::string normalize(const std::string& path)
-    {
-        std::vector<std::string> parts;
-        size_t start = 0;
-        while (start <= path.size())
-        {
-            size_t end = path.find('/', start);
-            if (end == std::string::npos)
-                end = path.size();
-            std::string part = path.substr(start, end - start);
-            if (part == "..")
-            {
-                if (parts.empty())
-                    return {};
-                parts.pop_back();
-            }
-            else if (!part.empty() && part != ".")
-                parts.push_back(part);
-            start = end + 1;
-        }
-        std::string out;
-        for (const std::string& part : parts)
-        {
-            if (!out.empty())
-                out += '/';
-            out += part;
-        }
-        return out;
-    }
-};
-
-} // namespace
 
 extern "C"
 {
-
-struct EngineAnalysis
-{
-    ProjectFiles files;
-    Luau::NullConfigResolver configs;
-    std::unique_ptr<Luau::Frontend> frontend;
-    bool new_solver = true;
-    std::vector<std::string> messages;
-};
 
 struct EngineCompletion
 {
@@ -190,6 +83,21 @@ EngineAnalysis* engine_analysis_new(const char* root, size_t root_len, int new_s
 void engine_analysis_free(EngineAnalysis* a)
 {
     delete a;
+}
+
+void engine_analysis_set_resolver(EngineAnalysis* a, void* user_data, EngineResolveFn cb)
+{
+    if (!a)
+        return;
+    a->files.resolve_ctx = user_data;
+    a->files.resolve_cb = cb;
+}
+
+void engine_analysis_mark_dirty(EngineAnalysis* a, const char* name, size_t name_len)
+{
+    if (!a || !a->frontend)
+        return;
+    a->frontend->markDirty(std::string(name, name_len));
 }
 
 void engine_analysis_set_source(EngineAnalysis* a, const char* name, size_t name_len, const char* text, size_t text_len)
