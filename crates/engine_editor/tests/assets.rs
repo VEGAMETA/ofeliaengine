@@ -1819,20 +1819,8 @@ fn a_skinned_model_picked_in_the_dock_shows_its_clips_under_its_preview() {
     assert!(meta().contains("events.0.name = \"event\""), "{}", meta());
     // E12-3b-3: its sound typed into the row (after a click on its mark picks it); played
     // from a few frames before it, the preview passes it and plays its sound.
-    let mut wav = Vec::new();
-    let samples: Vec<u8> = (0..9600)
-        .flat_map(|i: i32| (((i % 100) - 50) as i16 * 200).to_le_bytes())
-        .collect();
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    for v in [16u32, 1 | (1 << 16), 48_000, 96_000, 2 | (16 << 16)] {
-        wav.extend_from_slice(&v.to_le_bytes());
-    }
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
-    wav.extend_from_slice(&samples);
-    std::fs::write(dir.join("step.wav"), wav).unwrap();
+    // The test observes the file and play state. Keep its 200 ms silent on real devices.
+    std::fs::write(dir.join("step.wav"), silent_wav(9_600)).unwrap();
     let mark = game.text_at("event").expect("its mark");
     for pressed in [None, Some(true), Some(false)] {
         pointer(&mut game, mark, pressed);
