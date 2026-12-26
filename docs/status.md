@@ -8,6 +8,11 @@ Last updated: 2026-12-26.
 
 ## 0. Now (2026-12-26)
 
+- **Asset lifetime** (ADR 0125). Existing sprite slots recover when a scene
+  supplies an image or slice path. Reload discards unsent jobs for that file.
+  The [audit](research/blockout-lifetime.md#late-sprite-paths-and-reload)
+  covers rapid reloads and pending work across editor Stop.
+
 - **CSG cooking** (ADR 0110). The game build packs brush meshes, convex pieces
   and visible surfaces per group. The player falls back to live evaluation on
   edits. Navigation tiles keep the ADR 0127 S5 scene sidecar. The first

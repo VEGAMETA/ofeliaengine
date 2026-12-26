@@ -298,6 +298,28 @@ impl Loader {
         lane.send(&self.root, &self.bg_cpu);
     }
 
+    /// Discard work for a file about to be reloaded, before its new jobs are
+    /// submitted. Jobs already handed to a worker still produce a result.
+    /// The generation check in Assets rejects those results on arrival.
+    pub(crate) fn discard_pending(&mut self, file: AssetId) {
+        for lane in [&mut self.loading, &mut self.compressing, &mut self.cooking] {
+            let before = lane.backlog.len();
+            lane.backlog.retain(|job| {
+                let owner = match job {
+                    Job::Import { file, .. } | Job::Colliders { file, .. } => *file,
+                    Job::Mesh { asset, .. }
+                    | Job::Primitives { asset, .. }
+                    | Job::Skin { asset, .. } => asset.file,
+                    Job::Texture { key, .. }
+                    | Job::Image { key, .. }
+                    | Job::Compress { key, .. } => key.file,
+                };
+                owner != file
+            });
+            lane.in_flight -= before - lane.backlog.len();
+        }
+    }
+
     /// Whether loading jobs are given and not taken back (compression and colliders
     /// aside).
     pub(crate) fn busy(&self) -> bool {
@@ -461,24 +483,21 @@ fn start(root: PathBuf, kind: Kind, bg_cpu: &BackgroundJobs) -> std::io::Result<
         .spawn(move || {
             set_priority(priority);
             let mut batch = Vec::new();
-            loop {
+            while !stopping.load(Ordering::Acquire) {
                 while let Some(job) = incoming.pop() {
                     batch.push(job);
                 }
                 if batch.is_empty() {
-                    if stopping.load(Ordering::Acquire) {
-                        break;
-                    }
+                    // Drop unparks us even if the stop arrives just before park.
                     std::thread::park();
                     continue;
                 }
-                let (root, done) = (&root, &done);
+                let (root, done, stopping) = (&root, &done, &*stopping);
                 match kind {
                     Kind::Load | Kind::Cook => pool.scope(|s| {
                         for job in batch.drain(..) {
                             s.spawn(move || {
-                                // The frame's side gone: nobody to tell.
-                                let _ = done.send(run_caught(job, root, None));
+                                run_if_live(stopping, job, root, None, done);
                             });
                         }
                     }),
@@ -489,7 +508,7 @@ fn start(root: PathBuf, kind: Kind, bg_cpu: &BackgroundJobs) -> std::io::Result<
                             pool.scope(|s| {
                                 for job in batch.drain(..two) {
                                     s.spawn(move || {
-                                        let _ = done.send(run_caught(job, root, Some(pool)));
+                                        run_if_live(stopping, job, root, Some(pool), done);
                                     });
                                 }
                             });
@@ -572,6 +591,21 @@ fn failed(job: &Job, why: &str) -> Done {
             generation: *generation,
             result: Err(why),
         },
+    }
+}
+
+/// The loader can go away while a batch waits on a pool. Skip work the
+/// worker has not started yet. A live loader always receives a completion,
+/// including for failures, to balance the lane's in-flight count.
+fn run_if_live(
+    stopping: &AtomicBool,
+    job: Job,
+    root: &Path,
+    pool: Option<&ThreadPool>,
+    done: &mpsc::Sender<Done>,
+) {
+    if !stopping.load(Ordering::Acquire) {
+        let _ = done.send(run_caught(job, root, pool));
     }
 }
 
@@ -849,6 +883,55 @@ fn set_priority(priority: Priority) {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn loader_shutdown_skips_work_waiting_on_the_worker_pool() {
+        let (tx, rx) = mpsc::channel();
+        let stopping = AtomicBool::new(false);
+        let file = AssetId::new();
+        let job = || Job::Import {
+            file,
+            path: "missing.gltf".into(),
+            generation: 1,
+        };
+        let root = std::env::temp_dir().join(format!("ofelia-missing-{file}"));
+        run_if_live(&stopping, job(), &root, None, &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Done::Imported { result: Err(_), .. })
+        ));
+        stopping.store(true, Ordering::Release);
+        run_if_live(&stopping, job(), &root, None, &tx);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn reload_drops_only_unsent_work_for_that_file() {
+        let mut loader = Loader::new_with_bg_jobs(PathBuf::new(), BackgroundJobs::default());
+        let [a, b, c] = [AssetId::new(), AssetId::new(), AssetId::new()];
+        // Model a full worker queue deterministically. Two results are still
+        // outstanding, one for the invalidated file and one for another file.
+        for file in [a, b, a, c, a] {
+            loader.loading.backlog.push_back(Job::Import {
+                file,
+                path: "model.gltf".into(),
+                generation: 0,
+            });
+        }
+        loader.loading.in_flight = 7;
+        loader.discard_pending(a);
+        loader.discard_pending(a);
+        assert_eq!(loader.loading.in_flight, 4);
+        let mut jobs = loader.loading.backlog.iter();
+        assert!(matches!(jobs.next(),Some(Job::Import{file,..}) if *file==b));
+        assert!(matches!(jobs.next(),Some(Job::Import{file,..}) if *file==c));
+        assert!(jobs.next().is_none());
+        loader.discard_pending(b);
+        loader.discard_pending(c);
+        assert!(loader.busy());
+        assert_eq!(loader.loading.in_flight, 2);
+        assert!(loader.loading.backlog.is_empty());
+    }
 
     #[test]
     fn background_jobs_shares_one_bounded_pool_without_deadlock_or_starvation() {

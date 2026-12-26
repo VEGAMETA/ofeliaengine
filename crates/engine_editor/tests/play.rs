@@ -406,6 +406,73 @@ fn pause_stands_the_game_still_and_a_step_runs_one_tick() {
 }
 
 #[test]
+fn a_scene_loaded_during_play_can_finish_an_image_reload_after_stop() {
+    use engine_scene::AssetRef;
+    let dir = temp_dir("play-late-image");
+    write_scene(&dir);
+    let Some((mut player, settings)) = player(&dir, "Stop during sprite load") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let (mut game, mut overlay) = engine_editor::editor(&mut player, &settings, start).unwrap();
+    player.set_frame_time(Some(1.0 / 60.0));
+    frame(&mut player, &mut game, &mut overlay);
+    assert!(game.run_command(player.world_mut(), "play.play"));
+    frame(&mut player, &mut game, &mut overlay);
+    assert!(game.playing());
+
+    let file = AssetId::new();
+    let image = AssetRef::file(file);
+    let write_image = |side: u32| {
+        let png = engine_render::png::encode_png(
+            side,
+            side,
+            engine_render::png::PngFormat::Rgba,
+            &vec![255; (4 * side * side) as usize],
+        )
+        .unwrap();
+        std::fs::write(dir.join("late.png"), png).unwrap();
+    };
+    // A thumbnail can ask before the scene containing the reference is loaded.
+    assert!(player.sprite_texture(image).is_none());
+    write_image(32);
+    let scene = format!(
+        r#"[scene version=3 id={}]
+[entity 00000000000000000000000000000065]
+Name = "Only in Play"
+Sprite.image = asset("late.png", {file})
+"#,
+        AssetId::new()
+    );
+    std::fs::write(dir.join("late.scene"), scene).unwrap();
+    player.load_scene("late.scene").unwrap();
+    assert!(find_named(player.world_mut(), "Only in Play").is_some());
+    assert!(player.assets().loading() > 0);
+
+    // Invalidate while results are outstanding and stop before the next drain.
+    write_image(16);
+    player.reload_asset(file);
+    assert!(game.run_command(player.world_mut(), "play.stop"));
+    for _ in 0..120 {
+        frame(&mut player, &mut game, &mut overlay);
+        if !game.playing()
+            && player.assets().loading() == 0
+            && player.sprite_texture(image).is_some()
+        {
+            break;
+        }
+    }
+    assert!(!game.playing());
+    assert!(find_named(player.world_mut(), "Only in Play").is_none());
+    assert!(find_named(player.world_mut(), "Crate").is_some());
+    assert_eq!(player.assets().loading(), 0);
+    assert_eq!(player.sprite_texture(image).unwrap().1, [16.0, 16.0]);
+    overlay.destroy(&mut player).unwrap();
+    drop(player);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn restart_plays_again_from_the_scene() {
     let dir = temp_dir("play-restart");
     write_scene(&dir);

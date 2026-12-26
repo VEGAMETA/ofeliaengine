@@ -221,7 +221,7 @@ pub(crate) enum VideoCommand {
 }
 
 /// Read-only runtime diagnostics for a [`VideoSource`] entity (editor inspector & tests,
-/// ADR 0100, E14.6c). Borrows from the world's [`VideoBridge`] with zero allocations.
+/// ADR 0100, E14.6c). Borrows the world's playback data without allocating.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoDiagnostics<'a> {
     /// Current playback/loading status.

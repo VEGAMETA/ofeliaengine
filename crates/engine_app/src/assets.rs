@@ -945,7 +945,7 @@ struct SpriteImageState {
     frames: Vec<SpriteFrame>,
     /// Its clips (E13-2): the `.meta`'s, played by animators of sprites showing the image.
     clips: Vec<SpriteClip>,
-    /// No path is known for it (said once): never drawn.
+    /// Waiting for an asset path. Only registration and reload retry this slot.
     lost: bool,
     /// This frame's: its settings with its texture's bindless index and size, once made.
     shown: Option<SpriteImage>,
@@ -1087,7 +1087,7 @@ impl Assets {
             return slot;
         }
         let slot = self.sprite_images.len() as u32;
-        let lost = self.paths.get(AssetRef::file(asset.file)).is_none() || asset.is_none();
+        let lost = self.sprite_path(asset).is_none();
         if lost && !asset.is_none() {
             log::warn!(
                 target: "engine_app::assets",
@@ -1116,6 +1116,43 @@ impl Assets {
         slot
     }
 
+    fn sprite_path(&self, asset: AssetRef) -> Option<&str> {
+        if asset.is_none() {
+            return None;
+        }
+        file_path(&self.paths, AssetRef::file(asset.file)).filter(|p| !p.is_empty())
+    }
+
+    /// Re-read all import settings in place so the current sprite and tile handles
+    /// stay valid. A graph bound to the old clip list must resolve it again.
+    fn refresh_sprite(&mut self, slot: usize) {
+        let asset = self.sprite_images[slot].asset;
+        if self.sprite_path(asset).is_none() {
+            self.sprite_images[slot].lost = true;
+            return;
+        }
+        let (settings, frames, clips, normal_map) = self.sprite_settings(asset);
+        let state = &mut self.sprite_images[slot];
+        state.lost = false;
+        state.settings = settings;
+        state.frames = frames;
+        let rebind = state.clips != clips;
+        state.clips = clips;
+        state.normal_map = normal_map;
+        state.normal_key = (!normal_map.is_none())
+            .then(|| TextureKey::new(normal_map.file, 0, TextureUsage::Normal));
+        state.normal_size_warned = false;
+        state.normal_requested &= state.normal_key.is_some();
+        let normal_requested = state.normal_requested;
+        if rebind {
+            self.sprite_graphs.retain(|_, g| g.slot as usize != slot);
+        }
+        self.load_sprite_image(slot);
+        if normal_requested {
+            self.load_sprite_normal(slot);
+        }
+    }
+
     /// Image `asset`'s sprite settings from its file's `.meta` (the defaults without one),
     /// with no texture yet, and its frames: the slices, or the one slice its part names.
     fn sprite_settings(
@@ -1123,10 +1160,7 @@ impl Assets {
         asset: AssetRef,
     ) -> (SpriteImage, Vec<SpriteFrame>, Vec<SpriteClip>, AssetRef) {
         // An Aseprite file's frames, tags and slices with its `.meta`'s (E13-2f).
-        let path = self
-            .paths
-            .get(AssetRef::file(asset.file))
-            .map(str::to_owned);
+        let path = self.sprite_path(asset).map(str::to_owned);
         let meta = path
             .map(|path| {
                 let full = self.root.join(&path);
@@ -1373,15 +1407,17 @@ impl Assets {
             return;
         };
         let key = state.key;
-        if state.lost || self.textures.contains_key(&key) || !self.decoding.insert(key) {
+        if state.lost || self.textures.contains_key(&key) || self.decoding.contains(&key) {
             return;
         }
-        let Some(path) = self.paths.get(AssetRef::file(key.file)) else {
+        let Some(path) = self.sprite_path(state.asset) else {
             return;
         };
+        let path = self.root.join(path);
+        self.decoding.insert(key);
         self.loader.give(Job::Image {
             key,
-            path: self.root.join(path),
+            path,
             cache: self.cache.clone(),
             generation: self.generation(key.file),
         });
@@ -2022,16 +2058,33 @@ impl Assets {
     }
 
     /// Learns where assets are (a loaded scene's `LoadReport::assets`).
+    /// Previously unresolved sprite slots are retried once their file is known.
     pub fn add_paths(&mut self, paths: &AssetPaths) {
+        if paths.is_empty() {
+            return;
+        }
         self.paths.extend(paths);
+        for slot in 0..self.sprite_images.len() {
+            let state = &self.sprite_images[slot];
+            if state.lost {
+                self.refresh_sprite(slot);
+            } else if state.normal_requested
+                && let Some(key) = state.normal_key
+                && !self.textures.contains_key(&key)
+                && !self.decoding.contains(&key)
+                && file_path(paths, state.normal_map).is_some_and(|p| !p.is_empty())
+            {
+                // Retry a missing companion only if a lit view already asked for it.
+                self.load_sprite_normal(slot);
+            }
+        }
     }
 
-    /// Material file `file` as the editor holds it (ADR 0120's E10-1c), `written` the paths
-    /// its references were written with: read from now on in place of the file on disk
-    /// (`None`: the file again). Its material, if made, is made again in its place, by the
-    /// next frame: a standard file's values at once; a typed file's parameters laid out
-    /// again ([`Self::make_material_types`]), its previous ones drawn until then, so a
-    /// value dragged in the inspector draws without a frame of its look.
+    /// Uses the editor's material and its reference paths in place of `file`
+    /// on disk (ADR 0120). Pass `None` to return to the disk version.
+    /// Refreshes the material and its variants in place. Standard values
+    /// apply immediately. Typed materials keep their previous parameters
+    /// until the new layout is ready.
     pub fn set_material(
         &mut self,
         file: AssetId,
@@ -2189,6 +2242,7 @@ impl Assets {
             .retain(|m| !stale.values().any(|&id| id == m.material));
         self.typed
             .retain(|t| !stale.values().any(|&id| id == t.material));
+        self.loader.discard_pending(file);
         *self.generations.entry(file).or_default() += 1;
         self.building.retain(|a| a.file != file);
         self.decoding.retain(|k| k.file != file);
@@ -2212,24 +2266,7 @@ impl Assets {
         // Its sprites' images: their settings read again, their textures made again.
         for slot in 0..self.sprite_images.len() {
             if self.sprite_images[slot].asset.file == file {
-                let asset = self.sprite_images[slot].asset;
-                let (settings, frames, clips, normal_map) = self.sprite_settings(asset);
-                let normal_key = (!normal_map.is_none())
-                    .then(|| TextureKey::new(normal_map.file, 0, TextureUsage::Normal));
-                let was_requested = self.sprite_images[slot].normal_requested;
-                self.sprite_images[slot].settings = settings;
-                self.sprite_images[slot].frames = frames;
-                self.sprite_images[slot].clips = clips;
-                self.sprite_images[slot].normal_map = normal_map;
-                self.sprite_images[slot].normal_key = normal_key;
-                self.sprite_images[slot].normal_size_warned = false;
-                if normal_key.is_none() {
-                    self.sprite_images[slot].normal_requested = false;
-                }
-                self.load_sprite_image(slot);
-                if was_requested && normal_key.is_some() {
-                    self.load_sprite_normal(slot);
-                }
+                self.refresh_sprite(slot);
             } else if self.sprite_images[slot].normal_map.file == file {
                 self.sprite_images[slot].normal_size_warned = false;
                 if self.sprite_images[slot].normal_requested {
@@ -2475,9 +2512,8 @@ impl Assets {
         }
     }
 
-    /// The material of the built-in material, a material file or a glTF file's, made on
-    /// first use (a glTF material's textures in the same frame, by
-    /// [`Self::make_textures`]).
+    /// Resolves a built-in, file or glTF material on first use. The player
+    /// creates a glTF material's textures in the same frame.
     pub fn material(&mut self, asset: AssetRef, table: &mut MaterialTable) -> Option<MaterialId> {
         if let Some(&material) = self.materials.get(&asset) {
             return Some(material);
@@ -4913,6 +4949,56 @@ mod tests {
         world.clear();
         assets.prune_graph_holds(&world);
         assert!(assets.held_params.is_empty());
+    }
+
+    #[test]
+    fn late_sprite_paths_revive_existing_slots_once() {
+        let mut assets = Assets::new(PathBuf::new());
+        let file = AssetRef::file(AssetId::new());
+        let part = AssetRef::part(file.file, "idle");
+        let slot = assets.sprite_slot(file);
+        let slice = assets.sprite_slot(part);
+        let _ = assets.sprite_slot(AssetRef::default());
+        assert_eq!(assets.loading(), 0);
+        let mut paths = AssetPaths::new();
+        paths.insert(file, "art/hero.png");
+        assets.add_paths(&paths);
+        assert_eq!(
+            assets.loading(),
+            1,
+            "a single decode for both existing slots"
+        );
+        assert_eq!(assets.sprite_slot(file), slot);
+        assert_eq!(assets.sprite_slot(part), slice);
+        assert!(!assets.sprite_images[slice as usize].lost);
+        assets.add_paths(&paths);
+        assert_eq!(assets.loading(), 1);
+        assets.reload(&mut World::new(), file.file);
+        assert_eq!(assets.loading(), 1);
+    }
+
+    #[test]
+    fn late_normal_paths_respect_the_first_lit_request() {
+        let mut assets = Assets::new(PathBuf::new());
+        let image = AssetRef::file(AssetId::new());
+        let normal = AssetRef::file(AssetId::new());
+        let mut paths = AssetPaths::new();
+        paths.insert(image, "art/hero.png");
+        assets.add_paths(&paths);
+        let slot = assets.sprite_slot(image);
+        let key = TextureKey::new(normal.file, 0, TextureUsage::Normal);
+        let state = &mut assets.sprite_images[slot as usize];
+        state.normal_map = normal;
+        state.normal_key = Some(key);
+        assets.add_paths(&paths);
+        assert!(!assets.decoding.contains(&key));
+        assets.request_sprite_normal(slot);
+        assert!(!assets.decoding.contains(&key));
+        // A scene may name the companion only through a slice, too.
+        paths.insert(AssetRef::part(normal.file, "idle"), "art/hero_n.png#idle");
+        assets.add_paths(&paths);
+        assert!(assets.decoding.contains(&key));
+        assert_eq!(assets.loading(), 2);
     }
 
     #[test]
