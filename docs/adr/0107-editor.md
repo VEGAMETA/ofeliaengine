@@ -1147,11 +1147,25 @@ Two worlds on screen (co-op in one process) will need worlds of their own and co
 
 ## As built (E3-3, 2026-10-22): keeping changes
 
-- **What changed since Play** (`History::changes_since`): the scene's entities whose
-  saved components (reflected, not `hidden` or `skip`) or place differ, by component;
-  the entities made since; the scene's entities despawned since. Computed when asked,
-  from the snapshot Play took. ECS change ticks are per chunk, not per entity, so the
-  tree's per-frame marks on everything changed are left for later.
+- **What changed since Play** (`History::changes_since` and incremental `PlayDiff`): the
+  scene's entities whose saved components (reflected, not `hidden` or `skip`) or place
+  differ, by component; the entities made since (excluding `Derived` and the editor
+  camera); the scene's entities despawned since.
+- **Per-frame tree marks (`PlayDiff`, 2026-12-26):**
+  - `PlayDiff` maintains O(1) slot-indexed snapshot tables, pre-classifies each archetype's
+    saved columns once per archetype, skips unchanged chunks via ECS chunk column versions,
+    and performs zero-allocation in-place byte/line comparison (`memcmp` on POD components
+    first, reusing a TLS path scratch in `engine_scene::write_lines_with` for non-POD
+    components). At 10,000 entities on ref-1 (release): 0.00 µs (0 moving), 3.9–4.2 µs p50
+    (100 moving), 104.5–111.7 µs p50 (2,000 moving); 0 steady-state allocations on both
+    RTX 4060 Ti and Radeon 2-CU.
+  - Changed scene entities show an amber dot in the tree (collapsed parents show a dim
+    dot when any descendant changed); runtime-spawned entities without a `SceneId` appear
+    dimmed with a `New` badge; despawned scene entities stay visible dimmed at their
+    pre-Play parent with a `Removed` badge; kept rows show `Kept` / `Kept −`.
+  - Clicking any changed, `New`, `Removed`, or `Kept` badge toggles keeping that row at
+    Stop; a compact Play changes strip above the tree shows the live count, a `Changed`
+    filter toggle (`play.changed_only`), and `Keep…` (`Ctrl+Shift+K`).
 - **Marking:**
   - Ctrl+K keeps the selection's changes (Unreal's K, with Ctrl: plain letters are the
     game's while it plays); the tree's badge says "Kept";

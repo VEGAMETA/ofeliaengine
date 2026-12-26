@@ -516,6 +516,70 @@ fn the_editors_frames_do_not_allocate() {
         );
     }
     assert!(game.run_command(player.world_mut(), "camera.exit_preview"));
+    // ADR 0107 E3: Play-mode scene tree change marks (Changed dot, New spawned, Removed,
+    // Kept, Play summary strip, and Changed-only filter) with live moving entities every
+    // frame must allocate 0 bytes in steady state.
+    assert!(game.run_command(player.world_mut(), "play.where")); // play in viewport (offscreen)
+    assert!(game.run_command(player.world_mut(), "play.play"));
+    // Let Play start on the next frame, then create live Changed, Spawned, Removed, and Kept items.
+    frame(0, &mut player, &mut game, &mut overlay);
+    assert!(game.playing(), "editor should be in Play mode");
+    let moving_crate = engine_scene::find_named(player.world_mut(), "Crate 3").unwrap();
+    let kept_crate = engine_scene::find_named(player.world_mut(), "Crate 2").unwrap();
+    let gone_crate = engine_scene::find_named(player.world_mut(), "Crate 19").unwrap();
+    player
+        .world_mut()
+        .get_mut::<Transform>(kept_crate)
+        .unwrap()
+        .translation
+        .y = 2.0;
+    game.select(Some(kept_crate));
+    assert!(game.run_command(player.world_mut(), "play.keep"));
+    player.world_mut().despawn(gone_crate);
+    let _spawned = player
+        .world_mut()
+        .spawn((Name::new("PlayBullet"), Transform::from_xyz(0.0, 3.0, 0.0)));
+    let play_frame = |n: usize,
+                      player: &mut Player,
+                      game: &mut engine_editor::EditorGame<NoGame>,
+                      overlay: &mut engine_editor::EditorOverlay| {
+        // Mutate `moving_crate` every frame so `PlayDiff` exercises its dirty-chunk `memcmp`
+        // path on every measured frame!
+        if let Some(t) = player.world_mut().get_mut::<Transform>(moving_crate) {
+            t.translation.y = 1.0 + (n % 60) as f32 * 0.05;
+        }
+        frame(n, player, game, overlay);
+    };
+    for n in 0..120 {
+        play_frame(n, &mut player, &mut game, &mut overlay);
+    }
+    let before_play_marks = ALLOCATIONS.load(Ordering::Relaxed);
+    COUNTING.with(|c| c.set(true));
+    for n in 0..120 {
+        play_frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    let after_play_marks = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 Play frames with live tree change marks",
+        after_play_marks - before_play_marks
+    );
+    assert!(game.run_command(player.world_mut(), "play.changed_only"));
+    for n in 0..120 {
+        play_frame(n, &mut player, &mut game, &mut overlay);
+    }
+    let before_play_filter = ALLOCATIONS.load(Ordering::Relaxed);
+    COUNTING.with(|c| c.set(true));
+    for n in 0..120 {
+        play_frame(n, &mut player, &mut game, &mut overlay);
+    }
+    COUNTING.with(|c| c.set(false));
+    let after_play_filter = ALLOCATIONS.load(Ordering::Relaxed);
+    println!(
+        "{} allocations in 120 Play frames with Changed-only tree filter",
+        after_play_filter - before_play_filter
+    );
+    game.stop_playing(&mut player);
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     if allocations > 0
         && let Ok(traces) = TRACES.lock()
