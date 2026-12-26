@@ -424,6 +424,55 @@ fn a_despawned_source_stops() {
 }
 
 #[test]
+fn a_prepared_stream_dies_with_its_request() {
+    let mut bed = Bed::new(
+        "stream-cancel",
+        AudioSettings {
+            folder: Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine_audio_decode/tests/data"),
+            stream_from: 0.0,
+            ..AudioSettings::default()
+        },
+    );
+    for action in ["despawn", "pause", "stop", "edit", "seek"] {
+        let entity = bed.world.spawn((AudioSource::new("stereo_44100.ogg"),));
+        bed.until(|b| b.track(entity).is_some_and(|t| t.preparing.is_some()));
+        let ready = |b: &Bed| {
+            b.track(entity)
+                .is_some_and(|t| matches!(t.preparing, Some(Preparation::Ready(_))))
+        };
+        // Stop between delivery and the next source update, without racing the loader.
+        for _ in 0..600 {
+            bed.sound.receive();
+            if ready(&bed) {
+                break;
+            }
+            wait_ms(5);
+        }
+        assert!(ready(&bed), "stream never arrived");
+        match action {
+            "despawn" => {
+                bed.world.despawn(entity);
+            }
+            "pause" => bed.source_mut(entity).playing = false,
+            "stop" => bed.sound.stop_all(),
+            "edit" => bed.simulating = false,
+            "seek" => bed.source_mut(entity).position = 0.05,
+            _ => unreachable!(),
+        }
+        if action != "stop" {
+            bed.frame(5);
+        }
+        assert!(!ready(&bed), "{action} retained a stream");
+        assert!(bed.voice(entity).is_none());
+        if action != "despawn" {
+            bed.world.despawn(entity);
+        }
+        bed.simulating = true;
+        bed.frame(5);
+    }
+}
+
+#[test]
 fn a_long_sound_streams_from_its_offset() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine_audio_decode/tests/data");
     let mut bed = Bed::new(

@@ -12,6 +12,8 @@ Last updated: 2026-12-26.
   supplies an image or slice path. Reload discards unsent jobs for that file.
   The [audit](research/blockout-lifetime.md#late-sprite-paths-and-reload)
   covers rapid reloads and pending work across editor Stop.
+  Prepared audio streams now belong to their track (ADR 0105). Stopping
+  a source also releases a stream delivered just before the update.
 
 - **CSG cooking** (ADR 0110). The game build packs brush meshes, convex pieces
   and visible surfaces per group. The player falls back to live evaluation on

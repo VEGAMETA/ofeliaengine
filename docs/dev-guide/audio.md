@@ -39,6 +39,9 @@ world.spawn((
   Opus and FLAC are read.
   - A sound under 10 s is decoded once and kept in memory; a longer one streams
     (`settings.audio.stream_from`).
+  - Pausing, seeking or removing a source during stream preparation cancels
+    its pending play. The loader can finish a read in progress. A late result
+    cannot start the old play or replace a new request.
   - Files load on a thread of their own, so the first play of a sound starts a frame or
     two late. Later plays start at once.
 - **You control a sound through its component:**
